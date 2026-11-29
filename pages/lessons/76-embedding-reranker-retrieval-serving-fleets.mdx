@@ -1,0 +1,582 @@
+# Lesson 76 — Embedding, reranker and retrieval serving fleets: pooling runners in vLLM, batch vs online embedding pools, index-freshness and recall SLOs, vector-store coupling and capacity math, re-embedding migrations, and tenant isolation of indexes and embeddings
+
+*2026-11-29*
+
+[Lesson 75](/lessons/75-structured-outputs-tool-calling-platform) hardened what goes on a generation request. This lesson covers the fleets that sit in front of almost every one of those requests: the **embedding** pool that turns queries and documents into vectors, the **reranker** pool that re-scores candidates, and the **vector store** they're welded to. [L53](/lessons/53-agent-memory-context-infrastructure) covered agent memory on top of Milvus (database vs collection vs partition-key tenancy, RBAC, memory poisoning); this lesson doesn't repeat that. It treats retrieval as a serving platform. The inference side is small models with brutal batching economics. The state side is an index that has to stay fresh, has to keep its recall, and has to be rebuilt from scratch every time someone changes the embedding model. The thing that ties them together, and the thing that breaks silently, is the **embedding space**: model digest, tokenizer, pooling method, normalization, instruction prefix, output dimensions and dtype. Every stored vector belongs to exactly one space. A query from a different space doesn't error. It returns HTTP 200 and plausible-looking wrong neighbors.
+
+> **What's verified here (2026-11-29).** Versions come from GitHub releases: vLLM **v0.34.0** (2026-11-16, still latest), Hugging Face text-embeddings-inference (TEI) **v1.10.0** (2026-11-25), Milvus **v3.0.6** (2026-11-11) and v2.6.27, Qdrant **v1.20.2** (2026-11-16), pgvector **v0.8.7** (2026-10-01). Flags, defaults and metric names come from source at those tags: vLLM `vllm/config/{model,pooler,vllm}.py`, `vllm/tasks.py`, `vllm/engine/arg_utils.py`, `vllm/v1/core/sched/scheduler.py`, `vllm/v1/metrics/loggers.py`, `vllm/entrypoints/pooling/{base,embed,scoring}/`, `vllm/model_executor/models/config.py`, `docs/models/pooling_models/{README,embed,scoring}.md`, `docs/usage/security.md`; TEI `router/src/{main,prometheus,lib}.rs`, `router/src/http/server.rs`, `core/src/{infer,queue}.rs`; Milvus `pkg/metrics/*.go`, `configs/milvus.yaml`; Qdrant `config/config.yaml`, `src/common/metrics/`; pgvector `README.md`, `CHANGELOG.md`. Advisories come from the GitHub security-advisory APIs for vllm-project/vllm, milvus-io/milvus and qdrant/qdrant. **Tests on this box:** `retrieval_lab.py` ran on **real embeddings** from two 384-d models, BAAI/bge-small-en-v1.5 (Qdrant's quantized ONNX export) and sentence-transformers/all-MiniLM-L6-v2, via fastembed 0.9.1 and onnxruntime 1.32.0, over **20,226 sentences** taken from this repo's lessons plus the vLLM and SGLang docs, searched with faiss-cpu 1.16.0 on an 8-vCPU box. `retrieval_capacity.py` is arithmetic with labeled assumptions. The ValidatingAdmissionPolicy ran against a real **kube-apiserver v1.37.3** (etcd v3.7.4, server-side dry run). **Not run:** a vLLM or TEI engine, any GPU, and any Milvus, Qdrant or Postgres server. Engine and database behavior comes from reading source and docs, and is labeled that way.
+
+## What interviewers are really probing
+
+- **Do you know that a pooling pod is a different machine from a generation pod?** vLLM runs one runner per instance (`--runner pooling`). Since v0.21 there's one pooling task per server (`embed`, `classify`, `token_embed`, `token_classify`, `plugin`). The old `score` task is gone: a reranker is a `classify` model with `num_labels == 1`. BERT-style encoder-only models get **no chunked prefill and no prefix caching** (`ModelConfig.is_chunked_prefill_supported` / `is_prefix_caching_supported` return False), so one long input can't be split across steps. Async scheduling is off by default for pooling. The docs still say pooling support is "primarily for convenience" and not guaranteed faster than Sentence Transformers, so benchmark against TEI before you standardize.
+- **Can you separate the online and batch embedding problems?** Online is 20–60-token queries with a p99 budget measured in tens of milliseconds. Batch is millions of 300–8,000-token chunks where only tokens per GPU-hour matter. Put both on one pool and a backfill burst becomes head-of-line blocking for every RAG request. In the worked example, steady document churn needs **0.4 GPU** while a full re-embed needs **486 GPU-hours**. Those aren't the same fleet.
+- **Do you know where retrieval capacity actually goes?** It isn't query embedding. A cross-encoder scores every (query, candidate) pair, so cost is QPS × candidates × pair tokens. At 2,000 QPS with top-50 candidates of about 380 tokens, the reranker eats **633×** the tokens of query embedding. `top_n` and candidate count are the biggest cost lever in the system. The vector store's cost is RAM: 250M × 1024-d float32 × 2 replicas is about **2 TiB** before quantization.
+- **Can you define freshness and recall as SLOs, and measure them?** Neither engine nor store exports "recall" or "freshness". You build them: a canary document written on a schedule and searched until found (lag), and a fixed query set compared against exact search (recall@k). In my lab, with the newest 5% of documents not yet in the store, recall@10 only fell to 0.943, but **44%** of queries were missing at least one true neighbor. A freshness canary searching for its own new document scored **0.0** until the write landed.
+- **Can you run an embedding-model migration without a recall outage?** Changing the model, the pooling or even the instruction prefix creates a new space. In my lab, two 384-d models agreed on only **36%** of top-10 neighbors, and querying the old index with new-model vectors gave **9%** overlap with no error. So you dual-write, backfill from source text, shadow-read, flip an alias, and keep the old index for rollback.
+- **Do you treat vectors as sensitive data?** Embedding inversion (Vec2Text) recovers **92%** of 32-token inputs exactly. ALGEN gets partial inversions from one sample and peaks around 1k. In my lab, the top-1 similarity score an API returns told members from non-members with **AUC 1.00**, and still **0.99** when one word was dropped from the probe. Vectors inherit the source document's ACLs, retention and deletion obligations, and per-tenant isolation applies to indexes, caches and scores as well as to rows.
+
+## Core diagram
+
+![Embedding, reranker and retrieval serving fleets. Top row, the online read path: client, RAG service or agent sends query text with a tenant token; the gateway is the only door in, allowlists /v1/embeddings and /v1/rerank and never /pooling, /classify, /score or /rerank because those skip the vLLM API key, takes tenant from the token, caps inputs per request, documents per rerank and tokens, injects a per-tenant cache_salt, drops scores for external tenants and routes by embedding-space label; the online embed pool runs vLLM with --runner pooling and a pinned pooling type, adds the query instruction prefix, uses latency batching and a bounded max-model-len; BERT-style models get no chunked prefill and no prefix cache, Qwen3-style LAST pooling gets both; TEI caps client batch at 32. The vector store (Milvus, Qdrant or pgvector with HNSW) isolates tenants by database or collection, then partition key plus payload filter; in the lab a 5 percent tenant under a post-filter with ef 40 got 1.98 of 10 results and recall 0.20, iterative scan 0.97, its own index 0.99; consistency levels Strong, Bounded, Session, Eventually; an alias points at collection v3; 250 million 1024-dimensional float32 vectors times two replicas is about 2 TiB. The rerank pool runs a classify model with one label behind /v1/rerank; cost is QPS times candidates times pair tokens, 633 times the query-embedding load in the worked example; vLLM has no documents-per-request cap so the gateway must set one; GHSA-2phq-3phc-84px. Results go back to the caller with HTTP 200 even if the embedding space is wrong. Middle row, the write path: sources and CDC feed chunking, dedupe, tenant tagging and PII scrubbing; a separate batch embed pool on throughput settings and spot capacity (churn of 2 percent per day is about 20k tokens per second, 0.4 GPU; a full re-embed is 87.5 billion tokens, 486 GPU-hours, 15 hours on 32 GPUs at an assumed 50k tokens per second per GPU); upserts carry the space label; Milvus growing segments are searchable with lag equal to time-tick consumption plus the 5 second Bounded default; Qdrant unindexed segments are full-scanned unless indexed_only; pgvector is visible at commit; in the lab with the newest 5 percent not yet in the store, 44 percent of queries miss a true neighbor. The re-embedding migration box: new collection v4, dual-write, backfill from source text, shadow-read and compare recall (two 384-d models agree on only 36 percent of top-10), flip the alias per tenant tier with the query embed pool in the same step, keep v3 for rollback at twice the vector RAM; never run v4 queries on the v3 index (9 percent overlap, HTTP 200); a Procrustes adapter with 8k pairs reached 0.42 overlap. Bottom left, security: signed bundle of weights, tokenizer, pooling, normalize and dense modules and prompts served from a digest-pinned read-only image volume with HF_HUB_OFFLINE; a 10-rule VAP tested on kube-apiserver v1.37.3; patch floors for vLLM, Milvus and Qdrant; inversion and membership-inference results; per-tenant keys; NetworkPolicy. Bottom right, the SLIs: embed latency, queue wait, throughput, freshness lag, recall canary, rerank latency, errors, GPU availability, example SLOs, the SLA angle and burn-rate alerting](/embedding-retrieval-serving-fleets.png)
+
+**How to read it.** The top row is the online read path. The **gateway** is the only component that knows the tenant, so it owns the route allowlist, the per-request caps and the decision to hide raw scores. That matters because vLLM's `/pooling`, `/classify`, `/score` and `/rerank` (non-`/v1`) routes skip `--api-key`. The **online embed pool** is tuned for latency and must apply the same pooling and instruction prefix the documents were embedded with. The **vector store** is where tenancy, freshness and recall actually live. The **rerank pool** is where the GPUs go. The middle row is the write path: a **separate batch pool** feeds upserts that carry an **embedding-space label**, and the store's own pipeline decides when a write becomes searchable. The purple box is the migration, the one operation that touches every stored vector. The bottom row is the part interviewers push on: the vectors are sensitive data, and the SLIs that matter (freshness, recall) are ones you build yourself.
+
+```mermaid
+flowchart TB
+  CL(["Client / RAG / agent<br/>query text + tenant token"])
+  subgraph READ["Online read path"]
+    direction LR
+    GW["Gateway<br/>allowlist /v1/embeddings, /v1/rerank<br/>never /pooling /classify /score /rerank<br/>caps: inputs, docs, tokens<br/>cache_salt, hide scores, route by space label"]
+    OE["Online embed pool<br/>vLLM --runner pooling<br/>pooling_type pinned, query prefix<br/>latency batching"]
+    VS[("Vector store<br/>tenant: db/collection, partition key<br/>HNSW ef, filters, consistency level<br/>alias -> collection_v3")]
+    RR["Rerank pool<br/>classify model, num_labels = 1<br/>cost = QPS x candidates x pair tokens"]
+    GW --> OE --> VS --> RR
+  end
+  subgraph WRITE["Write path"]
+    direction LR
+    SRC["Sources / CDC<br/>chunk, dedupe, tenant tag, PII scrub"]
+    BE["Batch embed pool<br/>throughput tuning, spot OK<br/>separate from online"]
+    UP["Upsert with space label<br/>freshness lag = pipeline + store"]
+    SRC --> BE --> UP
+  end
+  MIG["Re-embed migration v3 to v4<br/>dual-write, backfill from text,<br/>shadow-read recall, alias flip, keep v3"]
+  CL --> GW
+  RR -->|"chunks (200 even if space is wrong)"| CL
+  UP --> VS
+  UP -.-> MIG
+  MIG -.->|"alias flip + query pool switch"| VS
+  VS -. "SLIs: freshness canary, recall@k canary" .-> GW
+```
+
+## Idiosyncrasies / operator depth
+
+### The embedding space is the contract, and nothing enforces it
+
+A stored vector is only comparable to a query vector produced by the **same** model weights, tokenizer, pooling method, normalization, instruction prefix, output dimension and dtype. Nothing in vLLM, TEI or any vector store checks that. Dimensions are the only thing a store validates, and two different 384-d models pass that check. From `retrieval_lab.py` (real embeddings, 20,226 sentences):
+
+| Skew (same corpus) | What changed | Overlap@10 with the correct results | Error raised |
+|---|---|---|---|
+| Model swap | all-MiniLM-L6-v2 queries against a bge-small-en-v1.5 index (both 384-d) | **0.089** | none |
+| Pooling swap | same bge weights, MEAN-pooled queries against a CLS-pooled index (same-text cosine 0.934) | **0.761** | none |
+| Two correct spaces | each model searching its own index, compared with each other | 0.361 | n/a |
+
+So the space needs an identity. I use a label like `qwen3e06b-d1024-last-v3` on the pod, the collection (or alias) and every write, and the gateway refuses to route a query from one space to a collection in another. The admission policy below makes the label mandatory.
+
+What changes the space, in practice:
+- **Pooling resolution.** vLLM resolves `pooling_type` and `use_activation` per field: `--pooler-config` first, then Sentence Transformers metadata (`modules.json` → `1_Pooling/config.json`, `Normalize`), then the architecture or task default (`LAST` for converted sequence models, L2-normalized for `embed`). A checkpoint repackaged without its Sentence Transformers files silently falls through to the architecture default. TEI does the same: `--pooling` overrides, otherwise it reads `1_Pooling/config.json`. **Pin pooling explicitly** on both engines.
+- **`normalize` is gone.** Since the pooler rewrite, `PoolerConfig` rejects `normalize` with "use `use_activation` instead". Old manifests fail at start, which is the good failure mode.
+- **Instruction prefixes are asymmetric.** Qwen3-Embedding's `config_sentence_transformers.json` defines a `query` prompt (`Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:`) and an empty `document` prompt. vLLM's Cohere-style `/v2/embed` maps `input_type` to those prompts, and TEI has `--default-prompt-name`. The OpenAI `/v1/embeddings` route has no `input_type`, so the caller or gateway has to prepend the query instruction. Forgetting it costs recall silently.
+- **Matryoshka dimensions are gated.** vLLM rejects `dimensions` with a 400 unless the HF config has `is_matryoshka` or `matryoshka_dimensions`. Qwen3-Embedding is trained for 32–1024 output dims, but its `config.json` declares neither, so you need `--hf-overrides '{"matryoshka_dimensions": [256, 512, 1024]}'`. A truncated 256-d vector is a **different space** from the 1024-d one.
+- **Truncation.** On vLLM's `/v1/embeddings`, `truncate_prompt_tokens` is unset by default, so an over-length input is rejected. `/v2/embed` defaults to `truncate: END`. TEI defaults to `--auto-truncate true`. Silent truncation is a recall bug (the tail of the chunk never gets embedded). Rejection is an availability bug. Make the chunker respect `max_model_len` and pick one behavior on purpose.
+- **Packaging.** My "bge-small-en-v1.5" is Qdrant's quantized ONNX export, not the original FP32 weights. Same name, different numbers. The model digest belongs in the space ID, and the name doesn't.
+
+### The pooling runner in vLLM v0.34.0
+
+- **One runner, one task.** `--runner pooling` (or `auto`, which logs "Resolved `--runner auto` to `--runner pooling`"). `--convert embed|classify` adapts architectures that don't implement `VllmModelForPooling`: `*ForCausalLM` checkpoints such as Qwen3-Embedding become `embed` models with `LAST` pooling. Multitask pooling was removed in v0.21, so a pod serves one task, set with `--pooler-config.task`.
+- **Rerankers are classifiers.** `score` was removed in v0.21: a cross-encoder is a `classify` model with `num_labels == 1`, which enables `/score`, `/v1/score`, and the Cohere/Jina-compatible `/rerank`, `/v1/rerank` and `/v2/rerank`. LLM-style rerankers need conversion overrides. For example, `Qwen/Qwen3-Reranker-0.6B` needs `--hf-overrides '{"architectures": ["Qwen3ForSequenceClassification"], "classifier_from_token": ["no", "yes"], "is_original_qwen3_reranker": true}'`, and some need a score template (`--chat-template`). `token_embed` models (ColBERT, ColQwen3) score by late interaction (MaxSim).
+- **Scheduling.** Encoder-only (bidirectional) pooling models: no chunked prefill, no prefix caching. When chunked prefill is off, `max_num_batched_tokens` is floored at `max_model_len`, and an input longer than the remaining token budget simply waits. Decoder models with `LAST` pooling support both, so a shared instruction prefix gets prefix-cache hits (pass a per-tenant `cache_salt`; pooling endpoints accept it). Decoder models with `MEAN` or `CLS` support neither. Async scheduling defaults to off for pooling ("negatively impacts performance of pooling models"), and the scheduler reserves no sampled-token slot.
+- **No per-request document cap.** I found no cap on `documents` in v0.34.0's scoring serving path, and `top_n` defaults to 0 (return everything). TEI rejects more texts than `--max-client-batch-size` (default 32) per request, and that covers rerank. On vLLM, the gateway owns that limit.
+- **Metrics.** Pooling requests go through the same output processor, so `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`, `vllm:request_prompt_tokens`, `vllm:prompt_tokens_total` and `vllm:num_requests_waiting` all apply. Generation-token and TPOT metrics stay near zero. Don't build pooling dashboards out of TTFT panels.
+
+### Online vs batch pools
+
+| | Online (query) pool | Batch (document) pool |
+|---|---|---|
+| Inputs | 10–60 tokens + instruction prefix | 300–8,000-token chunks |
+| Objective | p99 latency | tokens per GPU-hour |
+| vLLM knobs | small `--max-num-seqs`, modest `--max-num-batched-tokens`, `--max-model-len 512–2048` | large `--max-num-batched-tokens`, `--max-model-len` = chunker max |
+| TEI knobs | `--max-batch-tokens` sized to latency, `--max-concurrent-requests` low enough to shed | `--max-batch-tokens` as large as fits, `--max-client-batch-size` raised |
+| Scale signal | `vllm:num_requests_waiting`, queue-time p95, `te_queue_size` | backlog depth and age in the ingest queue |
+| Capacity type | on-demand, N+1 across zones | spot/preemptible, idempotent retries |
+| Failure mode if merged | backfill bursts become head-of-line blocking for RAG | online traffic starves the backfill, and freshness slips |
+
+Both pools must serve **the same space**: the same bundle digest and pooling config, enforced by admission. The only differences allowed are batching knobs.
+
+### Rerankers: where the GPUs go
+
+`retrieval_capacity.py` (worked example below) puts query embedding at 60k tokens/s and reranking at **38M tokens/s** for the same 2,000 QPS. The ratio is `candidates × pair_tokens ÷ query_tokens` = 50 × 380 ÷ 30 ≈ 633, whatever the per-GPU throughput. The levers, in order: fewer candidates (`top_n` 50 → 20 cuts about 60%), shorter pairs (rerank passages, not whole chunks), a smaller cross-encoder, skipping rerank when the first-stage scores are already decisive, and caching (query, doc-version) scores for hot queries. Rerank latency also scales with candidates, so the SLO needs a `top_n` bucket label.
+
+### Vector-store coupling: tenancy, filters, freshness
+
+**Filtered search loses results.** HNSW filters are applied during or after graph traversal. pgvector's README is explicit: filtering happens after the index scan, so with `hnsw.ef_search = 40` and a filter matching 10% of rows you get about 4 results. My lab reproduced it on real embeddings:
+
+| Tenant share of the index | Post-filter, ef=40: results returned / recall@10 | Iterative scan: recall@10 (candidates, median / p95) | Tenant's own HNSW index: recall@10 |
+|---|---|---|---|
+| 5% (986 docs) | 1.98 / **0.198** | 0.974 (320 / 320) | 0.986 |
+| 1% (197 docs) | 0.38 / **0.038** | 0.994 (1,280 / 2,560) | 0.999 |
+
+So small tenants in a shared index need one of: iterative scans (pgvector ≥ 0.8.0: `hnsw.iterative_scan = relaxed_order|strict_order`, bounded by `hnsw.max_scan_tuples`, default 20,000), filter-aware graphs (Qdrant `is_tenant: true` keyword index plus `payload_m`; Milvus partition key, with `partition_key_isolation` covered in L53), or their own index or partition. Recall is a **per-tenant** SLI. The fleet average hides exactly the tenants this breaks.
+
+**Freshness is a pipeline property, not an index property.**
+- **Milvus:** growing segments are searchable, and the read path waits for a time tick according to the request's consistency level. `Bounded` (the default) lags by `common.gracefulTime: 5000` ms. Watch `milvus_querynode_consume_tt_lag_ms` and `milvus_proxy_tt_lag_ms`. Index builds (`milvus_datacoord_index_task_count{index_task_status="unissued"}`) affect latency, not visibility.
+- **Qdrant:** points are searchable once the update is applied (`wait=true` on upsert). Segments below `indexing_threshold_kb` (default 10,000 KB, where "1 KB = 1 vector of size 256", so about 2,500 vectors at 1024-d float32) are full-scanned. A query with `indexed_only: true` skips unindexed segments, and those points show up in `collection_indexed_only_excluded_points`. Qdrant metric names have **no prefix** unless you set `service.metrics_prefix` (`qdrant_` is the commented example).
+- **pgvector:** visible at commit, like any row. HNSW inserts are synchronous, so heavy ingest shows up as write latency and index bloat (`VACUUM` repairs the graph, and 0.8.3/0.8.4 fixed HNSW vacuum corruption bugs).
+
+In all three, the dominant lag is usually upstream: CDC, chunking, the embed backlog and the upsert batcher. That's why the SLI is an end-to-end canary, not a store metric.
+
+**Quantization trades RAM for recall** (lab, recall@10 vs exact float32):
+
+| Representation | Bytes per 384-d vector | Recall@10 |
+|---|---|---|
+| float32 | 1,536 | 1.000 (exact) |
+| int8 scalar quantization | 384 | **0.989** |
+| binary (sign bits), Hamming top-10 | 48 | 0.463 |
+| binary top-100 → float32 rescoring | 48 in RAM + float32 on disk | **0.878** |
+
+HNSW at M=16 hit 0.948 at `ef=40` (78 µs/query, single thread) and 0.992 at `ef=128` (210 µs). ef is your recall-vs-latency dial. pgvector limits indexed `vector` to 2,000 dims and `halfvec` to 4,000, so Qwen3-Embedding-8B's 4,096-d output can't be HNSW-indexed at full width in pgvector without binary quantization or a Matryoshka cut. Check that before you pick the model.
+
+### Re-embedding migrations
+
+The embedding model **will** change: better models, a new language, a pooling bug fix, a quantized export. Each one is a full migration:
+
+1. **New space, new collection.** `collection_v4` with its own space label. Never write v4 vectors into v3.
+2. **Dual-write.** Ingest writes both spaces from the moment v4 exists, so the backfill has a fixed end.
+3. **Backfill from source text,** not from v3 vectors. Run it on the batch pool, hottest data first (Airtable's production Milvus deck describes re-embedding in order of most recent query, and on demand for anything requested before its turn). Budget it: 87.5B tokens is 486 GPU-hours at the assumed 50k tokens/s/GPU.
+4. **Shadow-read.** Send the same queries to both spaces and compare recall@10 against exact search in each space and against a labeled eval set ([L31](/lessons/31-evaluation-release-gating-canary-weights), [L32](/lessons/32-offline-online-eval-consistency-llm-judge)). Neighbor agreement between spaces is expected to be low (0.36 in my lab), so don't gate on agreement. Gate on each space's recall and on task quality.
+5. **Flip the alias and the query pool together,** per tenant tier. The query-embed pool and the collection alias must switch in one change. Otherwise you're running the 0.089 row of the skew table.
+6. **Keep v3 until the rollback window ends.** That's 2× vector RAM (about 2 TiB extra in the worked example) unless you migrate shard by shard.
+
+**Adapters aren't free migrations.** Drift-Adapter (arXiv 2509.23471) maps new-model queries into the old space and reports 95–99% of full re-embedding recall on its benchmarks. On my pair, an orthogonal Procrustes map from MiniLM to bge-small, trained on 500 / 2,000 / 8,000 pairs, reproduced only **0.348 / 0.404 / 0.416** of the old model's top-10. Measure on your own corpus before you plan around an adapter. It's a bridge for a few weeks, not a destination.
+
+## Concrete commands & config
+
+### Serve: one space, two pools, explicit everything
+
+```bash
+# vLLM v0.34.0, ONLINE query pool. Weights come from a digest-pinned read-only image volume (L68), never the hub.
+# HF_HUB_OFFLINE=1 and VLLM_API_KEY come from the pod spec (the key from a Secret); vLLM reads VLLM_API_KEY itself.
+vllm serve /models/qwen3-embedding-0.6b \
+  --runner pooling --convert embed \
+  --pooler-config.pooling_type LAST \
+  --hf-overrides '{"matryoshka_dimensions": [256, 512, 1024]}' \
+  --served-model-name embed-qwen3e06b-v3 \
+  --max-model-len 2048 --max-num-seqs 128 --max-num-batched-tokens 16384
+# Qwen3-Embedding is decoder + LAST pooling: chunked prefill and prefix caching stay ON (shared instruction prefix hits).
+# Not set, on purpose: --trust-remote-code, --runner auto, any hub model ID.
+
+# BATCH document pool: same image digest, same weights digest, same pooling. Only batching differs.
+vllm serve /models/qwen3-embedding-0.6b --runner pooling --convert embed \
+  --pooler-config.pooling_type LAST --hf-overrides '{"matryoshka_dimensions": [256, 512, 1024]}' \
+  --served-model-name embed-qwen3e06b-v3 \
+  --max-model-len 8192 --max-num-seqs 512 --max-num-batched-tokens 131072
+
+# RERANK pool: LLM-style reranker converted to a 1-label classifier (overrides from vLLM's scoring docs)
+vllm serve /models/qwen3-reranker-0.6b --runner pooling \
+  --hf-overrides '{"architectures": ["Qwen3ForSequenceClassification"], "classifier_from_token": ["no", "yes"], "is_original_qwen3_reranker": true}' \
+  --served-model-name rerank-qwen3r06b-v2 --max-model-len 4096 --max-num-batched-tokens 65536
+# Classic cross-encoder (XLM-RoBERTa, encoder-only: no chunked prefill, so --max-model-len bounds the batch floor):
+# vllm serve /models/bge-reranker-v2-m3 --runner pooling --max-model-len 1024
+```
+
+```bash
+# TEI v1.10.0 equivalents (single Rust binary; pooling read from 1_Pooling/config.json unless overridden)
+text-embeddings-router --model-id /models/qwen3-embedding-0.6b --pooling last-token \
+  --max-batch-tokens 16384 --max-concurrent-requests 256 --max-client-batch-size 64 \
+  --auto-truncate false \
+  --default-prompt-name document \
+  --prometheus-port 9000 --json-output
+# API key: the API_KEY env var from a Secret (same as --api-key, but not visible in the process args).
+# --auto-truncate false: refuse over-length inputs (and refuse to START if max input > --max-batch-tokens) instead of
+#   silently embedding a prefix. --default-prompt-name: documents on the batch pool; the query pool uses "query".
+# --prometheus-port moves /metrics off the API port. TEI's --api-key covers every route except /health, /, /ping, /metrics.
+```
+
+### Requests: what the gateway sends
+
+```bash
+# 1) Query embedding on vLLM's OpenAI route: the gateway prepends the query instruction (no input_type here)
+curl -s $EMBED/v1/embeddings -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "model": "embed-qwen3e06b-v3",
+  "input": ["Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery: rotate milvus root password"],
+  "dimensions": 1024, "encoding_format": "base64", "cache_salt": "t-4821-salt-from-gateway-secret"
+}'
+# base64 = little-endian float32 by default (embed_dtype/endianness extras exist); ~25% of the JSON-float size.
+
+# 2) Cohere-style route: input_type maps to the checkpoint's prompts (query / document)
+curl -s $EMBED/v2/embed -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "model": "embed-qwen3e06b-v3", "input_type": "query", "texts": ["rotate milvus root password"],
+  "embedding_types": ["float"], "truncate": "NONE"
+}'
+
+# 3) Rerank: the gateway caps documents (vLLM has no cap) and always sets top_n (default 0 = return all)
+curl -s $RERANK/v1/rerank -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "model": "rerank-qwen3r06b-v2", "query": "rotate milvus root password", "top_n": 8,
+  "documents": ["Use UpdateCredential to rotate root...", "adminAuthEnabled gates /management...", "..."]
+}'
+```
+
+### Benchmark both pools before you size them
+
+```bash
+# Embeddings: random 40-token queries, 16 inputs per request (read from vllm/benchmarks source; not run here)
+vllm bench serve --backend openai-embeddings --endpoint /v1/embeddings --model embed-qwen3e06b-v3 \
+  --dataset-name random --random-input-len 40 --random-batch-size 16 --num-prompts 20000 --request-rate 400
+# Rerank: random-rerank dataset; --random-batch-size = documents per query (the bench sets truncate_prompt_tokens=-1)
+vllm bench serve --backend vllm-rerank --endpoint /v1/rerank --model rerank-qwen3r06b-v2 \
+  --dataset-name random-rerank --random-input-len 380 --random-batch-size 50 --num-prompts 2000 --request-rate 20
+```
+
+Feed the measured tokens/s into `retrieval_capacity.py` in place of its assumed 50k.
+
+### Vector stores: tenancy, aliases, freshness knobs
+
+```bash
+# Qdrant v1.20: shared collection, tenant-aware HNSW (no global graph), int8 with rescoring, alias for migrations
+curl -s -X PUT $QDRANT/collections/docs_qwen3e06b_d1024_last_v3 -H "api-key: $QDRANT_KEY" -H 'Content-Type: application/json' -d '{
+  "vectors": {"size": 1024, "distance": "Cosine", "on_disk": true},
+  "hnsw_config": {"payload_m": 16, "m": 0},
+  "quantization_config": {"scalar": {"type": "int8", "always_ram": true}}
+}'
+curl -s -X PUT $QDRANT/collections/docs_qwen3e06b_d1024_last_v3/index -H "api-key: $QDRANT_KEY" -H 'Content-Type: application/json' \
+  -d '{"field_name": "tenant_id", "field_schema": {"type": "keyword", "is_tenant": true}}'
+# Migration cutover: one atomic alias swap (delete + create in one request)
+curl -s -X POST $QDRANT/collections/aliases -H "api-key: $QDRANT_KEY" -H 'Content-Type: application/json' -d '{"actions": [
+  {"delete_alias": {"alias_name": "docs"}},
+  {"create_alias": {"collection_name": "docs_qwen3e06b_d1024_last_v4", "alias_name": "docs"}}]}'
+# config.yaml: service.api_key + read_only_api_key (or jwt_rbac: true); cluster.p2p.enable_tls: true;
+# enforce_internal_auth stays at its v1.20 default (true); cluster.p2p.host = internal IP.
+```
+
+```python
+# Milvus 3.0 (pymilvus MilvusClient): alias cutover and an explicit consistency level per query
+from pymilvus import MilvusClient
+c = MilvusClient(uri="https://milvus-proxy.retrieval.svc:19530", token=read_secret("milvus-reader"))
+c.alter_alias(collection_name="docs_qwen3e06b_d1024_last_v4", alias="docs")      # atomic repoint
+hits = c.search("docs", data=[qvec], limit=10, filter='tenant_id == "t-4821"',
+                search_params={"params": {"ef": 128}}, consistency_level="Bounded")  # 5 s gracefulTime default
+# Freshness-sensitive reads (the user just uploaded a doc) use "Session" from the writer's client, not "Strong" fleet-wide.
+```
+
+```sql
+-- pgvector 0.8.7: list-partition by tenant (index per partition), RLS as defence in depth, iterative scans for filters
+CREATE TABLE chunks (tenant_id bigint NOT NULL, id bigint NOT NULL, space text NOT NULL,
+                     body_sha256 bytea NOT NULL, embedding halfvec(1024) NOT NULL,
+                     PRIMARY KEY (tenant_id, id)) PARTITION BY LIST (tenant_id);
+CREATE TABLE chunks_t4821 PARTITION OF chunks FOR VALUES IN (4821);
+CREATE INDEX ON chunks USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64);
+ALTER TABLE chunks ENABLE ROW LEVEL SECURITY;  ALTER TABLE chunks FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_rls ON chunks USING (tenant_id = current_setting('app.tenant_id')::bigint);
+-- per query (inside the request's transaction):
+SET LOCAL app.tenant_id = '4821';  SET LOCAL hnsw.ef_search = 100;  SET LOCAL hnsw.iterative_scan = relaxed_order;
+SELECT id FROM chunks WHERE tenant_id = 4821 AND space = 'qwen3e06b-d1024-last-v3'
+ORDER BY embedding <=> $1 LIMIT 10;
+-- The explicit tenant_id predicate prunes to one partition; RLS alone is a post-filter and loses recall like the lab table.
+```
+
+### `retrieval_lab.py`: recall, filters, freshness, skew, quantization, membership (ran here)
+
+```python
+# Excerpt. Full script: 20,226 real sentences, model A = bge-small-en-v1.5, model B = all-MiniLM-L6-v2 (both 384-d),
+# 500 held-out queries (non-members), 500 indexed probes (members), faiss-cpu 1.16.0, exact search = ground truth.
+_, GT = exact(A, I, A[Q])                                      # what a correct system returns
+h = faiss.IndexHNSWFlat(d, 16, faiss.METRIC_INNER_PRODUCT); h.hnsw.efConstruction = 100; h.add(A[I])
+# tenant filter: candidates = HNSW top-40, keep only the tenant's rows (pgvector-style post-filter)
+post = [[c for c in row if c in tenant][:10] for row in I[h.search(A[Q], 40)[1]]]
+# freshness: newest 5% of docs not in the store yet; canary = search for the new doc's own vector
+_, Lc = exact(A, stale, A[newest[:300]], 1); canary_hit = (Lc[:, 0] == newest[:300]).mean()
+# model skew: B queries on the A index; Procrustes adapter B->A trained on paired docs
+U, _, Vt = np.linalg.svd(B[tr].T @ A[tr]); W = U @ Vt
+# membership: the top-1 similarity an API would return, members vs held-out, plus members with one word dropped
+s_mem, s_drop, s_non = top1(A[MEM]), top1(embed(drop_one_word(MEM))), top1(A[Q])
+```
+
+```text
+CPU embed throughput (8 vCPU, ONNX):  bge-small 170.7 docs/s = 4,827 tok/s;  MiniLM-L6 353.7 docs/s = 10,000 tok/s
+HNSW M=16 recall@10 / us per query:   ef=10 0.762/32  ef=16 0.847/46  ef=40 0.948/78  ef=64 0.974/113  ef=128 0.992/210  ef=256 0.998/386
+Tenant 5%:  post-filter 1.98 results, recall 0.198 | iterative 0.974 (320 cand) | own index 0.986
+Tenant 1%:  post-filter 0.38 results, recall 0.038 | iterative 0.994 (1,280 median / 2,560 p95 cand) | own index 0.999
+Freshness:  5% unindexed -> recall@10 0.943, 44.4% of queries miss >= 1 true neighbour, canary top-1 hit 0.0
+Model skew: dims match; B-on-A overlap@10 0.089; A vs B agreement 0.361; Procrustes 500/2k/8k pairs -> 0.348/0.404/0.416
+Pooling:    CLS reimpl == fastembed (cos 1.0000); CLS vs MEAN same text cos 0.934; MEAN queries on CLS index 0.761
+Quant:      SQ8 0.989 (384 B) | binary 0.463 (48 B) | binary top-100 + float rescore 0.878
+Membership: top-1 sim median member 1.000 / one-word-dropped 0.987 / non-member 0.792; AUC 1.000 / 0.990;
+            83.4% of one-word-dropped probes score above the non-member p99 (0.959)
+```
+
+These are small models on a 20k-sentence corpus. Absolute recall at a given ef will be lower on 100M vectors, and bigger models may be more robust to pooling skew. The **shapes** carry over: post-filter recall collapses in proportion to tenant share, a wrong space returns no error, binary needs rescoring, and similarity scores leak membership.
+
+### `retrieval_capacity.py`: one cell, worked example (assumptions labeled in the script)
+
+```text
+vector store  : 954 GiB raw f32 + 30 GiB HNSW L0 graph -> x2 replicas = 1,967 GiB RAM
+  halfvec/fp16                        : 1,013 GiB RAM
+  int8 SQ                             : 536 GiB RAM
+  binary (+f32 on disk for rescoring) : 119 GiB RAM
+online embed  : 60,000 tok/s -> 2 GPU replica(s)
+online rerank : 38,000,000 tok/s -> 1267 GPU replicas (633x the query-embedding load)
+ingest (churn): 20,255 tok/s average -> 0.41 GPU; freshness is a pipeline problem, not a GPU problem
+re-embed all  : 87.5 B tokens = 486 GPU-hours -> 15.2 h on 32 GPUs (+ index build; dual-index window needs 1,967 GiB extra RAM unless cut over per shard)
+  rerank top_n= 20: 507 GPU replicas
+  rerank top_n=100: 2534 GPU replicas
+```
+
+Inputs: 250M chunks × 350 tokens, 2%/day churn, 1024-d float32, HNSW M=16, 2 replicas, 2,000 QPS, 30-token queries, 50 rerank candidates × 380-token pairs, 60% target utilization, and an **assumed** 50k tokens/s per GPU for both 0.6B models. The GPU counts move with that assumption. The ratios don't: rerank ≫ query embed, churn ≪ backfill, and RAM is set by dims × bytes × replicas. The rerank line is the one that should start an argument about `top_n`, a smaller reranker and caching, before anyone orders GPUs.
+
+## Failures & fixes
+
+| Symptom | Likely cause | Check | Fix |
+|---|---|---|---|
+| RAG answers got worse after a "routine" embed-pool rollout; every dashboard green | New image or checkpoint resolved a different pooling (Sentence Transformers files missing or changed) or a different model build; queries now live in another space | Embed a fixed probe set on old and new pods and compare cosine per item (should be ≈ 1.0); diff resolved `pooling_type` in startup logs | Pin `--pooler-config.pooling_type` (VAP rule 2); space label on pods and collections; probe-set cosine as a rollout gate |
+| Recall fell off a cliff right after a model upgrade, no errors | Query pool switched to v4 while the alias still points at v3 (or the reverse) | Space label on the serving pod vs the collection behind the alias | Flip alias and query pool in one change; gateway refuses cross-space routing (lab: 0.089 overlap otherwise) |
+| One tenant says search "returns almost nothing"; others are fine | Small tenant in a shared HNSW index with post-filtering (lab: 5% tenant → 1.98 of 10 results) | Results returned per query by tenant size; `ef_search`; filter selectivity | Iterative scans (pgvector), `is_tenant` + `payload_m` (Qdrant), partition key (Milvus), or a dedicated partition; recall SLI per tenant tier |
+| Online embed p99 spikes every night | Backfill or re-index traffic sharing the online pool; long inputs on an encoder-only model with no chunked prefill | `vllm:request_queue_time_seconds` p99 vs ingest backlog; `vllm:request_prompt_tokens` distribution | Separate batch pool; bound `--max-model-len` on online pools; priority or admission at the gateway |
+| 400s on long documents after moving from TEI to vLLM | TEI auto-truncated silently (`--auto-truncate` defaults to true); vLLM `/v1/embeddings` rejects over-length when `truncate_prompt_tokens` is unset | 400 rate by input length bucket | Fix the chunker to respect `max_model_len`; choose truncation deliberately; never truncate silently on documents |
+| `dimensions` requests fail with "does not support matryoshka representation" | vLLM only allows `dimensions` when the HF config declares `is_matryoshka` / `matryoshka_dimensions` (Qwen3-Embedding doesn't) | Error text; `config.json` | `--hf-overrides '{"matryoshka_dimensions": [...]}'`; treat each dimension as its own space |
+| Reranker GPU bill is 10× the plan | Candidates per query (`top_n`, first-stage `k`) drifted up; whole chunks reranked instead of passages | Pair tokens/s at the rerank pool ÷ QPS; documents per request at the gateway | Gateway caps documents and pair length; `top_n` 50 → 20 (≈ 60% fewer GPUs in the worked example); smaller reranker; score cache |
+| A single huge rerank request stalls the pool | vLLM scoring path has no documents cap and `top_n=0` returns all | Max documents per request in gateway logs | Gateway limit (TEI: `--max-client-batch-size`, 32 by default) |
+| "I just uploaded it and search can't find it" | Pipeline lag (CDC, embed backlog, batcher) or `Bounded` consistency (5 s `gracefulTime`) | Freshness canary lag; `milvus_querynode_consume_tt_lag_ms`; ingest backlog age | `Session` consistency for read-your-writes; freshness SLO on the pipeline; scale the batch pool on backlog age |
+| Qdrant search latency jumps for new collections | Segments below `indexing_threshold_kb` are full-scanned; optimizer behind | `collection_running_optimizations`, `collection_indexed_only_excluded_points` | Expected for small segments; use `indexed_only` for latency-critical reads and accept the freshness trade; tune optimizer threads |
+| Dashboards show no Qdrant metrics after enabling a prefix (or vice versa) | Qdrant metric names have no prefix by default; `metrics_prefix` changes every name | Raw `/metrics` output | Pick one naming scheme and generate the rules from it |
+| vLLM engine died on one embeddings request | Negative token ID in `/v1/embeddings` or `/pooling` input tripped a CUDA assert (GHSA-25q3-v2hm-8vpf, fixed 0.28.0) | Engine version; EngineCore death right after a token-ID input | vLLM ≥ 0.28.0 (≥ 0.30.0 for the rerank fix below); gateway rejects token-ID inputs from external tenants |
+| Rerank scores look wrong or error for some callers | Late-interaction scorer cached query embeddings under a caller-controlled request ID (GHSA-2phq-3phc-84px, fixed 0.30.0) | Engine version; client-set `request_id` values | vLLM ≥ 0.30.0; gateway strips and re-sets request IDs |
+| Milvus cluster config changed overnight; auth disabled | Unauthenticated management endpoints on port 9091 (GHSA-v48h-wg8v-4qxq), or REST on the metrics port (GHSA-7ppg-37fh-vcr6) | Who can reach 9091; `common.security.*` values | Milvus ≥ 2.6.25 / ≥ 3.0.4 **and** `managementMetricsOnly: true` (2.6) or `adminAuthEnabled: true` (3.0); NetworkPolicy on 9091 |
+
+## Security & hardening
+
+> **The short version.** An embedding fleet turns private text into vectors that are **nearly as revealing as the text**, and stores them in a database that is often the least-hardened stateful service in the cluster. Harden four things. **The space bundle:** weights, tokenizer, pooling/Normalize/Dense modules and prompts are one signed artifact, served offline from a digest-pinned volume, so nobody can change your vector space without a signature and a policy decision. **The engines:** route allowlists (vLLM's `/pooling`, `/classify`, `/score` and `/rerank` skip the API key), caps on inputs and documents, and patch floors. **The store:** authentication on, management and internal ports unreachable, patch floors plus the settings those patches need, per-tenant isolation strong enough for the tenant's threat model, and encryption with tenant-scoped keys. **The outputs:** no raw vectors or similarity scores to external callers, because inversion and membership inference turn both into data leaks.
+
+### Threat table
+
+| Asset | Attack path | Control (this lesson) |
+|---|---|---|
+| The embedding space (integrity) | Swapped or repackaged checkpoint, changed `modules.json` pooling, edited query prompt, pulling `main` from the hub at start | Signed space bundle (OMS `model_signing` / cosign, [L13](/lessons/13-ml-weights-checkpoint-hardening), [L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate)); `HF_HUB_OFFLINE=1`; pinned pooling; space label (VAP); probe-set cosine gate on rollout |
+| Serving host | `--trust-remote-code` checkpoints (some VL rerankers need it); densified embedding payloads (`VLLM_MAX_EMBED_DECODE_BYTES`, default 2 GiB); prompt-embeds deserialization history (GHSA-mrw7-hf4f-83pf) | VAP forbids remote code outside an exception namespace; cap left on; vLLM ≥ 0.30.0; reject `prompt_embeds` at the gateway |
+| Engine availability | Negative token IDs (GHSA-25q3-v2hm-8vpf), giant rerank requests, long inputs on encoder-only models | Patch floor; gateway caps (inputs, documents, tokens, bytes); bounded `--max-model-len` |
+| Auth boundary | `/pooling`, `/classify`, `/score`, `/rerank`, `/invocations` reachable without `--api-key`; TEI with no `--api-key` answers everyone | Gateway allowlist; NetworkPolicy so only gateway pods reach engine ports; API keys from Secrets |
+| Cross-request integrity | Late-interaction cache keyed by caller request ID (GHSA-2phq-3phc-84px) | vLLM ≥ 0.30.0; gateway sets request IDs |
+| Vector store control plane | Milvus 9091 management writes (GHSA-v48h-wg8v-4qxq, critical), REST on the metrics port (GHSA-7ppg-37fh-vcr6), proxy auth bypass (CVE-2025-64513), unauthenticated streaming gRPC (GHSA-hr46-v5qw-wr2q), import bypassing collection RBAC (GHSA-jh4h-22hq-x74p); Qdrant 6335 internal gRPC unauthenticated before 1.20.0 (GHSA-frc7-44gm-99qq), `/logger` file write (CVE-2026-25628) | Patch floors **plus** the opt-in settings; `authorizationEnabled: true` (default false in milvus.yaml); NetworkPolicy: nobody reaches 9091 or 6335 except the cluster itself |
+| Tenant data (confidentiality) | Shared index + filter bug or missing filter; partition-key mode without per-tenant RBAC (L53); RLS bypass by table owners; cross-tenant prefix-cache timing on decoder embedders | Isolation tier by threat model (below); explicit tenant predicate + `FORCE ROW LEVEL SECURITY`; gateway-injected `cache_salt` per tenant |
+| The vectors themselves | Inversion of leaked or exported vectors (Vec2Text, transferable and few-shot attacks); membership inference from similarity scores (lab AUC 0.99) | Vectors classified like their source text; no vector export APIs; scores hidden or coarsened for external callers; per-tenant rate limits on near-duplicate probes; encryption with tenant keys |
+| Deletion and retention | Source deleted but vectors and snapshots keep a reconstructable copy | Delete vectors with the source (same pipeline, same audit); snapshot and backup retention ≤ source retention; per-tenant keys allow crypto-shredding |
+
+### 1. The space bundle: weights, tokenizer, pooling, prompts, one signature
+
+An embedding model's behavior lives in more files than the weights: `tokenizer.json`, `config.json` (including `matryoshka_dimensions`), `modules.json`, `1_Pooling/config.json`, `2_Normalize`, any `2_Dense*` projection, and `config_sentence_transformers.json` (the query and document prompts). Change any of them and you've changed the space. So the **bundle** is the whole directory plus your vLLM/TEI flags, built into an OCI artifact, signed (OpenSSF `model_signing` for the files, cosign for the image digest, as in L73–L75), with SLSA provenance that names the source revision and the eval run that approved it. Serve it as a read-only `image` volume pinned by digest ([L68](/lessons/68-k8s-136-138-gpu-ai-platforms)) with `HF_HUB_OFFLINE=1`. Bucket IAM follows [L13](/lessons/13-ml-weights-checkpoint-hardening): the hydrate job's workload identity ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)) can read `models/embed/*`, serving pods can't read the bucket at all, and nothing but the release pipeline can write. Rerankers get the same treatment. A swapped reranker doesn't corrupt the index, but it silently reorders every answer.
+
+### 2. Admission: the pooling-pool policy (tested on kube-apiserver v1.37.3)
+
+```yaml
+# 20-vap.yaml (validations; bound with validationActions: [Deny] to namespaces labeled pooling-policy=enforced)
+variables:
+  - name: argv     # ' ' + command + args joined, '=' replaced by ' ', so flags match either spelling
+    expression: "variables.engines.map(c, ' ' + ((has(c.command) ? c.command : []) + (has(c.args) ? c.args : [])).join(' ').replace('=', ' ') + ' ')"
+validations:
+  - expression: "variables.argv.all(a, a.contains(' --runner pooling '))"
+  - expression: "variables.argv.all(a, a.matches(' --pooler-config(\\\\.pooling_type)? ') && a.matches('(CLS|MEAN|LAST)'))"
+  - expression: "variables.argv.all(a, a.matches(' serve /models/'))"
+  - expression: "variables.env.exists(e, e.name == 'HF_HUB_OFFLINE' && has(e.value) && e.value == '1')"
+  - expression: "variables.argv.all(a, !a.contains(' --trust-remote-code '))"
+  - expression: "!variables.env.exists(e, e.name == 'VLLM_MAX_EMBED_DECODE_BYTES' && has(e.value) && e.value == '0')"
+  - expression: "variables.argv.all(a, a.matches(' --max-model-len [0-9]+ ') && int(a.split(' --max-model-len ')[1].split(' ')[0]) <= 8192)"
+  - expression: "'retrieval.example.com/embedding-space' in variables.labels && variables.labels['retrieval.example.com/embedding-space'].matches('^[a-z0-9-]+-d[0-9]+-(cls|mean|last)-v[0-9]+$')"
+  - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+  - expression: "object.spec.containers.all(c, c.image.contains('@sha256:')) && (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath) && (!has(v.image) || v.image.reference.contains('@sha256:'))))"
+```
+
+```text
+pod/embed-qwen3e-0 created (server dry run)                       <- digest-pinned, LAST pinned, offline, labeled
+bad-runner-auto      -> DENIED  pooling pools set --runner pooling explicitly
+bad-no-pooling-type  -> DENIED  pin the pooling method (--pooler-config.pooling_type CLS|MEAN|LAST)
+bad-hub-id           -> DENIED  serve weights from /models/ (signed, digest-pinned image volume)
+bad-online-fetch     -> DENIED  HF_HUB_OFFLINE=1
+bad-remote-code      -> DENIED  --trust-remote-code executes checkpoint Python
+bad-embed-cap-off    -> DENIED  VLLM_MAX_EMBED_DECODE_BYTES=0 disables the densified-embedding-payload cap
+bad-maxlen-32k       -> DENIED  set --max-model-len explicitly (<= 8192 on shared online pools)
+bad-no-space-label   -> DENIED  label retrieval.example.com/embedding-space=<model>-d<dims>-<pooling>-v<n>
+bad-hostnetwork      -> DENIED  no hostNetwork: /pooling, /classify, /score and /rerank skip --api-key
+bad-tag-image        -> DENIED  engine image and model image volumes pinned by digest; no hostPath
+```
+
+Add RBAC on top ([L11](/lessons/11-cluster-security-pss-admission-rbac)): only the release pipeline's identity may create or patch pods in pooling namespaces, and only the migration controller may update collection aliases (an alias flip is a production change to every query).
+
+### 3. The vector store is a database: treat it like one
+
+- **Patch floors and settings (as of 2026-11-29).** Milvus **≥ 2.6.25 or ≥ 3.0.4** (3.0.6 is current), **and** set `common.security.managementMetricsOnly: true` (2.6) or `common.security.adminAuthEnabled: true` (3.0.3+). The advisory is explicit that both default to `false` and upgrading alone doesn't protect you. Set `common.security.authorizationEnabled: true` too, since it also ships `false`. Qdrant **≥ 1.20.0**, where `service.enforce_internal_auth` finally defaults on (it still needs an API key configured to mean anything), plus `cluster.p2p.enable_tls: true` and `cluster.p2p.host` on an internal IP. pgvector **≥ 0.8.4** (HNSW vacuum corruption fixes; 0.8.7 also fixes an IVFFlat build overflow).
+- **Network.** NetworkPolicy ([L9](/lessons/09-networkpolicy-multi-nic-sflow)): only the retrieval service reaches Milvus 19530 or Qdrant 6333/6334; **nothing** outside the database pods reaches Milvus 9091 or Qdrant 6335; Prometheus scrapes through an allowlisted path. The same applies to the embed and rerank engine ports, since half of vLLM's pooling routes ignore the API key.
+- **Identity and secrets.** Per-service credentials from workload identity or a secrets manager ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)): read-only keys for the query path (Qdrant `read_only_api_key` or JWT RBAC; Milvus roles scoped to collections, per L53), and write keys only for the ingest writer. Root credentials stay out of every pod.
+- **Encryption.** Object storage behind Milvus (segments, indexes, snapshots), Qdrant snapshots and Postgres volumes are encrypted with KMS keys. For tenants that need it, use per-tenant keys, so deleting the tenant's key crypto-shreds its backups.
+
+### 4. Tenant isolation of indexes and embeddings
+
+Pick the tier by threat model, not convenience (this extends L53's Milvus tiers to the serving fleet):
+
+| Tier | Index | Embed / rerank | When |
+|---|---|---|---|
+| Shared | One collection, tenant field (Qdrant `is_tenant`, Milvus partition key, pgvector partition) + mandatory tenant predicate injected by the retrieval service | Shared pools, per-tenant `cache_salt` | Many small tenants, same data classification |
+| Dedicated index | Own collection / database / Qdrant dedicated shard, own credentials | Shared pools | Regulated data, large tenants, per-tenant recall SLO |
+| Dedicated cell | Own store cluster, own KMS key | Own pools (no shared batching, no shared caches) | Contractual isolation, BYOK, a real timing-attack threat model |
+
+Two rules apply in every tier. First, **the tenant comes from the token, never the request body**: the retrieval service adds the filter and the caller can't remove it. Second, **vectors inherit the source document's ACL**. Retrieval-time ACL filtering ("can this user read this chunk's source?") is part of the query, not a post-processing step in the LLM prompt.
+
+### 5. Inversion and membership inference: vectors are not anonymized data
+
+- **Inversion.** Vec2Text (Morris et al., EMNLP 2023) recovers **92%** of 32-token inputs exactly from GTR-base embeddings by iteratively re-embedding and correcting, and it recovered full names from clinical notes. Follow-up work removes the comfortable assumptions: a **transfer** attack needs no queries to the victim model (arXiv 2406.10280), and **ALGEN** is partially successful from a single sample, peaks around 1k samples, and found none of the tested defenses effective (arXiv 2502.11308). So a leaked vector table, an "export embeddings" API or a vector-store snapshot in the wrong bucket is a **text** breach. Classify and retain it that way.
+- **Membership inference.** If the API returns similarity scores, the top-1 score answers "is this exact text in your index?" In my lab: members scored a median **1.000**, non-members **0.792**, AUC **1.00**. With one word dropped from the probe, AUC was still **0.99**, and 83% of probes beat the non-member p99. RAG adds an indirect channel: the generated answer reveals whether a passage was retrieved (Anderson et al., arXiv 2405.20446), and that can be done with natural-looking queries ("Riddle Me This!", arXiv 2502.00306).
+- **Controls.** Don't return raw vectors to anyone outside the platform. Hide or coarsen scores for external callers (rank only, or bucketed), and keep exact scores internal. Per-tenant indexes mean a membership probe can only learn about the caller's own data. Rate-limit and alert on near-duplicate probe floods per tenant (route these to security, not SRE). Keep regulated text out of shared indexes entirely. Noise and quantization reduce inversion quality but don't eliminate it, and ALGEN's defense results are the reason not to rely on them.
+- **Deletion.** A deletion request covers the vector, every collection version kept for rollback (v3 **and** v4 during a migration), snapshots and backups. Bake it into the migration runbook.
+
+### 6. Patch floors (as of 2026-11-29)
+
+- **vLLM ≥ 0.30.0** for pooling fleets: GHSA-25q3-v2hm-8vpf (embeddings/pooling negative token ID engine kill, fixed 0.28.0) and GHSA-2phq-3phc-84px (late-interaction rerank cache keyed by caller request ID, fixed 0.30.0). Take ≥ 0.34.0 if the same image also serves generation (L75's floors).
+- **Milvus ≥ 2.6.25 / ≥ 3.0.4,** plus `managementMetricsOnly` or `adminAuthEnabled` set, plus `authorizationEnabled: true`.
+- **Qdrant ≥ 1.20.0,** with an API key configured so internal auth actually enforces.
+- **pgvector ≥ 0.8.4** (0.8.7 current).
+- **TEI:** no published GitHub advisories as of today. That isn't a safety claim. Keep it behind the same gateway and set `--api-key`.
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Retrieval fails quietly. A wrong space, a stale index, a post-filter that drops a small tenant's results, or a reranker that stopped reordering anything: all of them return **HTTP 200 fast**, so availability and latency SLIs stay green while answer quality falls. The latency and queue SLIs come straight from the engines. The two that matter most, **freshness** and **recall**, exist only if you build canaries. See the [SRE playbook](/sre-slis-slos-slas) for method, [L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache) for serving SLIs and [L50](/lessons/50-slo-error-budget-alerting-fleet-scale) for burn-rate alerting at fleet scale.
+
+**What to watch:** embed latency p99 and queue wait per pool (online and batch separately), tokens/s per pool, rerank latency by `top_n` bucket, error ratio by reason, index freshness lag from a canary, recall@k from a canary per collection and space version, per-tenant results-returned ratio, ingest backlog age, vector-store search latency, and ready GPU replicas per pool against plan.
+
+**SLIs an SRE owns here:**
+- **Embed latency (engine):** `vllm:e2e_request_latency_seconds` on pooling pools (label by `model_name` = served name, which encodes the space). On TEI, `te_request_duration` (successful requests only; `batch` requests record total time).
+- **Queue wait (leading indicator):** `vllm:request_queue_time_seconds`, `vllm:num_requests_waiting`; TEI `te_embed_queue_duration` / `te_predict_queue_duration` (per input) and `te_queue_size`.
+- **Throughput:** `rate(vllm:prompt_tokens_total[5m])` (a pooling request has only prompt tokens); TEI has no token counter, so use `te_request_input_length` (`_sum` rate = tokens/s after truncation).
+- **Rerank latency:** gateway histogram on `/v1/rerank` with a `top_n_bucket` label (custom; engine metrics don't know the document count). TEI's `te_predict_duration` is per (query, text) pair.
+- **Errors:** `vllm:request_success_total` vs gateway 4xx/5xx by reason (over-length, too many documents, unsupported `dimensions`, auth); TEI `te_request_failure{err}`. Per the TEI docs, don't divide `te_request_failure` by `te_request_count`: failures are counted per input and on routes that don't increment the request counter.
+- **Index freshness lag (custom canary):** every minute, per collection and shard, write a sentinel chunk with a timestamp through the **real** ingest path, then search for its own vector until it's top-1. Export `retrieval_freshness_lag_seconds` as a histogram. Store-side: `milvus_querynode_consume_tt_lag_ms`, `milvus_proxy_tt_lag_ms`; Qdrant `collection_update_queue_length`, `collection_indexed_only_excluded_points`.
+- **Recall@k (custom canary):** a fixed query set per collection and space version; ANN results compared against exact search over the same snapshot (or known-item sentinels for big collections). Export `retrieval_recall_at_10` by collection, space and tenant tier. Track the per-tenant **results-returned ratio** (results ÷ k) to catch post-filter collapse.
+- **GPU availability:** ready replicas per pool vs plan, DCGM health (L23); a reranker short on GPUs shows up as latency first.
+- **Store health:** `milvus_proxy_sq_latency_bucket{query_type="search"}` (successful searches only, so pair it with a failure ratio), Qdrant `rest_responses_duration_seconds_bucket` / `grpc_responses_duration_seconds_bucket`.
+
+```promql
+# Online embed p99 per space (served model name encodes the space)
+histogram_quantile(0.99, sum by (le, model_name) (rate(vllm:e2e_request_latency_seconds_bucket{pool="embed-online"}[5m])))
+
+# Queue share of latency: when queue p95 approaches e2e p95, add replicas (or the batch pool is leaking in)
+histogram_quantile(0.95, sum by (le) (rate(vllm:request_queue_time_seconds_bucket{pool="embed-online"}[5m])))
+
+# Pooling throughput (tokens/s) per pool
+sum by (pool) (rate(vllm:prompt_tokens_total{pool=~"embed-.*|rerank"}[5m]))
+
+# TEI p99 and failures by reason
+histogram_quantile(0.99, sum by (le) (rate(te_request_duration_bucket[5m])))
+sum by (err) (rate(te_request_failure[5m]))
+
+# Freshness: share of canary probes visible within 5 minutes (custom histogram from the canary job)
+sum(rate(retrieval_freshness_lag_seconds_bucket{le="300"}[30m])) / sum(rate(retrieval_freshness_lag_seconds_count[30m]))
+
+# Recall canary below floor, per collection and space version
+min by (collection, space) (retrieval_recall_at_10) < 0.95
+
+# Small-tenant post-filter collapse: results returned / k (custom gateway histogram)
+histogram_quantile(0.10, sum by (le, tenant_tier) (rate(retrieval_results_returned_ratio_bucket[15m]))) < 0.8
+
+# Milvus time-tick lag (ms), worst channel per collection
+max by (collection_id) (milvus_querynode_consume_tt_lag_ms)
+```
+
+**Example SLOs (examples, not recommendations):**
+
+| SLI (30 d) | Online / premium tier | Batch / best-effort tier |
+|---|---|---|
+| Embed request success (gateway-admitted) | 99.9% | 99.5% |
+| Online embed latency ≤ 50 ms (p99 measured per 5-min window) | 99% of windows | — |
+| Rerank latency ≤ 150 ms for `top_n` ≤ 50 | 99% of windows | — |
+| Freshness: canary visible ≤ 5 min | 99% of probes | ≤ 60 min, 95% |
+| Recall@10 canary ≥ 0.95 (per collection and space) | 99% of evaluations | ≥ 0.90 |
+| Results-returned ratio ≥ 0.8 for p10 of tenant queries | 99% of windows | — |
+| Batch backlog age ≤ 2 h (re-embed or churn) | — | 95% of windows |
+
+**SLA angle:** sell **availability and latency of the embed and rerank APIs** for a named space version, and for a managed retrieval product, availability of search. Freshness can go in writing as a **target with exclusions** (bulk imports, migrations, tenant-initiated reindexing). Never put **recall or answer quality** in a contract. Recall depends on the corpus, filters and queries, and quality is an eval property ([L31](/lessons/31-evaluation-release-gating-canary-weights)), not an SLA. Do promise, in writing, that a space version is **stable** (same inputs → same vectors) for its published lifetime, and give a deprecation window before any migration that forces customers to re-embed. Exclude requests over published limits (input length, documents per rerank, `dimensions` values). Compute credits per tenant per calendar month from the gateway SLI, and keep internal SLOs tighter than the SLA (99.9% vs 99.5%).
+
+**Alerting (multi-window burn rate, per pool and per space):**
+
+| Severity | Long / short window | Burn rate | Notes |
+|---|---|---|---|
+| Page | 1 h / 5 m | 14.4 | Embed availability or latency on the online pool; recall canary drop during a migration step = roll back the alias |
+| Page | 6 h / 30 m | 6 | Freshness on premium tier |
+| Ticket | 1 d / 2 h | 3 | Batch backlog age, rerank latency drift |
+| Ticket | 3 d / 6 h | 1 | Weekly budget review |
+
+```yaml
+# Sloth spec excerpt: freshness SLO generated per collection from the space registry
+version: "prometheus/v1"
+service: "retrieval"
+slos:
+  - name: "freshness-docs-qwen3e06b-v3"
+    objective: 99
+    sli:
+      events:
+        error_query: sum(rate(retrieval_freshness_lag_seconds_count{collection="docs"}[{{.window}}])) - sum(rate(retrieval_freshness_lag_seconds_bucket{collection="docs",le="300"}[{{.window}}]))
+        total_query: sum(rate(retrieval_freshness_lag_seconds_count{collection="docs"}[{{.window}}]))
+    alerting:
+      name: RetrievalFreshnessBudgetBurn
+      page_alert: {labels: {severity: page}}
+      ticket_alert: {labels: {severity: ticket}}
+```
+
+**Toil & on-call signals:** *Page* on online embed burn, a recall canary drop right after an alias flip or embed-pool rollout (roll back first), and freshness burn on premium tier. *Route to security, not SRE:* near-duplicate probe floods from one tenant (membership inference), requests to `/pooling`, `/classify`, `/score` or `/rerank` at the edge, vector export attempts, any access to Milvus 9091 or Qdrant 6335 from outside the database, and alias changes outside the migration controller. *Ticket:* batch backlog growth, rerank token/s per query drifting up (someone raised `top_n`), per-tenant results-returned ratio dropping as tenants grow, Qdrant optimizer lag, Milvus index task queue growth. *Kill the toil:* drive the canary set, the gateway routing table, the VAP label values, the alias map and the Sloth specs from **one space registry**, so a migration is a registry change plus a backfill job, not a week of hand edits.
+
+**Failure signals:** recall canary fine but answer quality down (reranker swapped, or query prefix lost); freshness fine for big tenants and bad for one (its own ingest queue is stuck); embed p99 spikes that line up with backfill windows (pools not separated); `te_queue_size` high with low GPU use (`--max-batch-tokens` too small); store latency up right after a migration (new collection still building indexes, or `ef` reset to a default).
+
+## Interview soundbites
+
+- "A pooling pod isn't a small generation pod. vLLM runs one runner and one pooling task per instance. Rerankers are `classify` models with one label now that `score` is gone. Encoder-only models get no chunked prefill and no prefix cache, so I bound `max-model-len` on the online pool and keep backfill on a separate batch pool."
+- "The embedding space is the contract: weights digest, tokenizer, pooling, normalization, query prefix, dims and dtype. Nothing enforces it, and dims are the only thing the store checks. In my lab a different 384-d model's queries got 9% overlap with no error, and MEAN vs CLS on the same weights got 76%. So every pod, collection and write carries a space label, and admission requires it."
+- "Rerank, not embedding, is where retrieval GPUs go: QPS × candidates × pair tokens. In my worked example it's 633× the query-embedding load, and cutting `top_n` from 50 to 20 removes about 60% of the reranker fleet."
+- "Freshness and recall are SLIs you build. A sentinel doc goes through the real ingest path every minute and I time until it's top-1. A fixed query set compares ANN against exact search per collection and space. With the newest 5% missing, aggregate recall only dropped to 0.94, but 44% of queries lost a true neighbor."
+- "Filtered vector search loses results for small tenants. Post-filtering at ef 40 gave a 5% tenant two results out of ten. Iterative scans or a tenant-aware index got it back to 0.97–0.99. That's why recall is a per-tenant SLI."
+- "An embedding migration is dual-write, backfill from source text, shadow-read on both spaces, then flip the alias and the query pool in one change, and keep the old index through the rollback window. It costs 2× vector RAM for that window, and an adapter isn't a shortcut: a linear map only got 0.42 on my pair."
+- "Vectors are text. Vec2Text recovers 92% of short inputs, ALGEN needs about a thousand samples, and in my lab the similarity score alone told members from non-members at AUC 0.99. So no raw vectors or scores to external callers, per-tenant indexes for sensitive data, and vectors deleted with their source, including the rollback copy."
+- "Vector databases are databases. Milvus's management port could rewrite config to turn auth off, and the fix ships disabled, so I patch **and** set `adminAuthEnabled`. Qdrant's internal gRPC port was unauthenticated before 1.20. NetworkPolicy keeps 9091 and 6335 unreachable from everything but the cluster itself."
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/FY5j3P9tCeA" title="Text Embeddings Reveal (Almost) As Much As Text" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=FY5j3P9tCeA). Why watch: Yannic Kilcher walks through Vec2Text, the iterative correct-and-re-embed loop behind "92% of 32-token inputs recovered exactly", and is honest about the limits (short texts, unquantized vectors). This is the security section's core argument: a vector store full of embeddings is a store full of text, and should be classified and retained that way.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/wPsAShr6S0s" title="The Rise of Vector Databases - Lessons from the Milvus Community - Frank Liu & Charles Xie, Zilliz" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=wPsAShr6S0s). Why watch: Zilliz's founders on what running vector search at billion-vector scale taught them, including why single-node indexes stop being tenable and why query and insert capacity scale separately (Linux Foundation channel). Map it onto this lesson's capacity math and the online-vs-batch split.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/0WdIZarlPYs" title="Milvus 2.0: A Vector Database With Cloud-Native Architecture - Xiaomeng Yi, Zilliz" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=0WdIZarlPYs). Why watch: the KubeCon China 2021 architecture talk (CNCF channel). The log-as-backbone design, time ticks, and the access/coordinator/worker/storage split are exactly why Milvus freshness is "time-tick lag plus consistency level" and why `consume_tt_lag_ms` is a freshness SLI. It's from 2021, so map component names onto 3.0 (coordinators merged into MixCoord, the streaming node replacing the external log in new deployments).
+
+## References
+
+- vLLM pooling models (runner, `--convert`, tasks, pooling types, resolution precedence, removed `score`/`encode`/multitask, "convenience" note): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/models/pooling_models/README.md and https://docs.vllm.ai/en/stable/models/pooling_models/
+- vLLM embedding usage (`/v1/embeddings`, Cohere `/v2/embed` with `input_type`/`truncate`/`embedding_types`, Matryoshka gating and `hf_overrides`): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/models/pooling_models/embed.md
+- vLLM scoring usage (cross-encoder, late interaction, `/score`, `/rerank`, `/v1/rerank`, `/v2/rerank`, reranker conversion overrides): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/models/pooling_models/scoring.md
+- vLLM source at v0.34.0: `vllm/tasks.py`, `vllm/config/pooler.py`, `vllm/config/model.py` (`is_chunked_prefill_supported`, `is_prefix_caching_supported`, `is_matryoshka`), `vllm/config/vllm.py` (async scheduling off for pooling), `vllm/engine/arg_utils.py`, `vllm/v1/core/sched/scheduler.py`, `vllm/entrypoints/pooling/`, `vllm/benchmarks/` (`openai-embeddings`, `vllm-rerank`, `random-rerank`): https://github.com/vllm-project/vllm/tree/v0.34.0
+- vLLM security guide (protected vs unprotected endpoints, `cache_salt` on pooling endpoints, `VLLM_MAX_EMBED_DECODE_BYTES`): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/usage/security.md
+- vLLM advisories: GHSA-25q3-v2hm-8vpf, GHSA-2phq-3phc-84px, GHSA-mrw7-hf4f-83pf: https://github.com/vllm-project/vllm/security/advisories
+- TEI v1.10.0 CLI and metrics (`--pooling`, `--max-batch-tokens`, `--max-client-batch-size`, `--auto-truncate`, `--default-prompt-name`, `--prometheus-port`; `te_*` names, no `_total` suffix, per-input vs per-request counting): https://github.com/huggingface/text-embeddings-inference/blob/v1.10.0/docs/source/en/cli_arguments.md and https://huggingface.co/docs/text-embeddings-inference/metrics
+- Milvus v3.0.6 metrics and config (`pkg/metrics/`, `configs/milvus.yaml`: `gracefulTime`, `authorizationEnabled`, `adminAuthEnabled`): https://github.com/milvus-io/milvus/tree/v3.0.6 ; advisories GHSA-v48h-wg8v-4qxq, GHSA-wmff-wfqp-j3gr, GHSA-7ppg-37fh-vcr6, GHSA-mhjq-8c7m-3f7p (CVE-2025-64513), GHSA-hr46-v5qw-wr2q, GHSA-jh4h-22hq-x74p: https://github.com/milvus-io/milvus/security/advisories
+- Qdrant v1.20.2 config and metrics (`indexing_threshold_kb`, `full_scan_threshold_kb`, `payload_m`, `metrics_prefix`, `enforce_internal_auth`): https://github.com/qdrant/qdrant/blob/v1.20.2/config/config.yaml ; multitenancy guide (`is_tenant`, `payload_m`/`m: 0`, tiered multitenancy): https://qdrant.tech/documentation/guides/multitenancy/ ; advisories GHSA-frc7-44gm-99qq, GHSA-3gph-6c29-p29v, GHSA-f632-vm87-2m2f: https://github.com/qdrant/qdrant/security/advisories
+- pgvector 0.8.7 (filtering after index scan, iterative scans, `hnsw.max_scan_tuples`, dimension limits, tenant partitioning): https://github.com/pgvector/pgvector/blob/v0.8.7/README.md and https://github.com/pgvector/pgvector/blob/v0.8.7/CHANGELOG.md
+- Qwen3-Embedding model card (dims 1024/2560/4096, MRL 32–1024, query instruction): https://huggingface.co/Qwen/Qwen3-Embedding-0.6B
+- Morris et al., "Text Embeddings Reveal (Almost) As Much As Text" (Vec2Text, EMNLP 2023): https://arxiv.org/abs/2310.06816 ; code: https://github.com/jxmorris12/vec2text
+- Song & Raghunathan, "Information Leakage in Embedding Models" (CCS 2020): https://arxiv.org/abs/2004.00053
+- "Transferable Embedding Inversion Attack" (no model queries): https://arxiv.org/abs/2406.10280 ; "ALGEN: Few-shot Inversion Attacks on Textual Embeddings": https://arxiv.org/abs/2502.11308
+- Anderson et al., "Is My Data in Your Retrieval Database? Membership Inference Attacks Against RAG": https://arxiv.org/abs/2405.20446 ; "Riddle Me This! Stealthy Membership Inference for RAG": https://arxiv.org/abs/2502.00306
+- "Drift-Adapter: Near Zero-Downtime Embedding Model Upgrades in Vector Databases": https://arxiv.org/abs/2509.23471
+- Airtable, "Building Semantic Search with Milvus" (production ops: node rotation, re-embed-on-demand DR, offloading cold bases): https://www.slideshare.net/slideshow/airtable-building-semantic-search-with-milvus/283893905
+- GPU perf engineering resources (platform and serving sections used as curriculum fuel): https://github.com/wafer-ai/gpu-perf-engineering-resources
+- Kubernetes ValidatingAdmissionPolicy: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/ ; Sloth: https://sloth.dev/
+- Related lessons: [L75 structured outputs & tool calling](/lessons/75-structured-outputs-tool-calling-platform), [L74 multi-LoRA serving](/lessons/74-multi-lora-adapter-serving-platform), [L73 quantized & speculative serving](/lessons/73-quantized-speculative-serving-platform), [L72 KV-cache tiering & prefix routing](/lessons/72-kv-cache-tiering-prefix-aware-routing), [L68 K8s 1.36–1.38 (ImageVolume, VAP)](/lessons/68-k8s-136-138-gpu-ai-platforms), [L53 agent memory & Milvus tenancy](/lessons/53-agent-memory-context-infrastructure), [L50 SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L48 workload identity, secrets & PKI](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L32 offline/online eval consistency](/lessons/32-offline-online-eval-consistency-llm-judge), [L31 eval & release gating](/lessons/31-evaluation-release-gating-canary-weights), [L28 autoscaling](/lessons/28-inference-autoscaling-scale-to-zero), [L27 weight registries](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L23 GPU observability](/lessons/23-gpu-observability-dcgm-nccl-roofline), [L21 serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L14 inference deploy hardening](/lessons/14-ml-inference-training-deploy-hardening), [L13 weights hardening](/lessons/13-ml-weights-checkpoint-hardening), [L11 admission & RBAC](/lessons/11-cluster-security-pss-admission-rbac), [L9 NetworkPolicy](/lessons/09-networkpolicy-multi-nic-sflow), [SRE playbook](/sre-slis-slos-slas)
+
+> **Not verified (treat as open questions):** no vLLM or TEI engine ran here, and no GPU, so every engine behavior (scheduling flags, metrics on pooling requests, missing rerank document cap, truncation defaults) comes from reading source at the tags above. The lab used two small 384-d ONNX models on a 20k-sentence corpus with faiss, not Milvus, Qdrant or pgvector. Absolute recall numbers will differ at 100M+ vectors and with each store's own HNSW and filter implementation. The "post-filter" and "iterative scan" rows emulate pgvector's documented behavior, not its code. `retrieval_capacity.py` uses an **assumed** 50k tokens/s per GPU for both 0.6B models; replace it with `vllm bench serve` numbers. The membership-inference result assumes the API returns raw top-1 similarity, and RAG-level attacks weren't run. The Procrustes adapter result is for one small model pair and a linear map. The VAP ran on a kube-apiserver with no kubelet, gateway or engine, and parses flags from argv only (not JSON forms of `--pooler-config`). The custom `retrieval_*` metric names, the `pool` label (a scrape-time target label) and the space-label scheme are this lesson's proposal, not an existing exporter.
+
+## Quick self-check
+
+1. What does `--runner pooling` change in a vLLM instance, which pooling tasks exist in v0.34.0, and how do you serve a reranker now that `score` is gone?
+2. Which pooling models get chunked prefill and prefix caching, and what does that mean for `--max-model-len` on an online pool?
+3. List everything that defines an embedding space. Which of those changes would vLLM or the vector store catch, and which return HTTP 200?
+4. From the lab: what overlap did model skew and pooling skew produce, and how would you catch each before a rollout reaches users?
+5. Why split online and batch embedding pools? Give the knobs and the scale signal for each.
+6. Work the reranker line of `retrieval_capacity.py`. Which ratio doesn't depend on per-GPU throughput, and what are your four cost levers?
+7. Why did a 5% tenant get about 2 results out of 10, and what are three fixes across pgvector, Qdrant and Milvus?
+8. Define freshness lag for Milvus, Qdrant and pgvector, then describe the canary that measures it end to end.
+9. Walk through a re-embedding migration. When do you flip the alias, what must flip with it, and what does the rollback window cost?
+10. Why are embeddings sensitive data? Cite the inversion and membership numbers, and give three controls.
+11. Which vLLM pooling routes skip `--api-key`, and which Milvus and Qdrant ports must be unreachable? Which patches need a setting changed to protect you?
+12. Walk the 10 VAP rules. Which would you relax for a TEI pool, and what would you add?
+13. What would you put in an SLA for an embedding API, and what would you refuse to promise?
+
+## Next
+
+Lesson 77: multimodal serving as a platform product. Covers encoder/prefill/decode disaggregation and vision-encoder pools, multimodal processor and encoder caches, image and audio preprocessing CPU budgets, per-modality capacity math and SLOs, and securing media inputs (decompression bombs, SSRF via `image_url`, malformed tensors and embeddings).
