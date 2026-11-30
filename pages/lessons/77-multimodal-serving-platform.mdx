@@ -1,0 +1,540 @@
+# Lesson 77 — Multimodal serving as a platform product: encoder/prefill/decode disaggregation and vision-encoder pools, multimodal processor and encoder caches, image and audio preprocessing CPU budgets, per-modality capacity math and SLOs, and securing media inputs
+
+*2026-11-30*
+
+[Lesson 76](/lessons/76-embedding-reranker-retrieval-serving-fleets) covered fleets where every input is text. This lesson covers the requests where the input is a URL, a base64 blob, or a tensor. A vision-language or audio-language model isn't "an LLM with a bigger prompt". One request uses three different resources: **CPU** in the API server (fetch, decode, resize, normalize, patchify), an **encoder GPU** stage (a ViT or audio tower plus projector), and the **LLM GPU** stage (prefill and decode, with the KV handoff from [L22](/lessons/22-prefill-decode-disagg-moe-serving) and [L71](/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep)). Each one runs out under a different traffic mix. The input is attacker-controlled and grows by about 1000× between the bytes on the wire and the tensor the model sees. The platform problem is to give each modality its own envelope (count, pixels, seconds, bytes, allowed hosts), size each resource separately, and treat every media decoder as native code parsing hostile input.
+
+> **What's verified here (2026-11-30).** Versions come from GitHub releases and tags: vLLM **v0.34.0** (latest release; v0.34.1rc0 is a release candidate) and SGLang **v0.5.23**. Flags, defaults and metric names come from source at those tags. For vLLM: `vllm/config/multimodal.py` (`MultiModalConfig`), `vllm/config/scheduler.py`, `vllm/config/model.py`, `vllm/config/ec_transfer.py`, `vllm/envs.py`, `vllm/engine/arg_utils.py`, `vllm/entrypoints/common/cli_args.py`, `vllm/multimodal/media/connector.py`, `vllm/connections.py`, `vllm/v1/core/encoder_cache_manager.py`, `vllm/v1/metrics/loggers.py`, `vllm/renderers/base.py`, `docs/usage/security.md`, `docs/configuration/{optimization,conserving_memory}.md`, `docs/features/{disagg_encoder,mooncake_ec_connector_usage}.md`, `examples/disaggregated/disaggregated_encoder/` and `requirements/common.txt`. For SGLang: `python/sglang/srt/arg_groups/fields/{mm,disagg}.py`, `python/sglang/srt/utils/common.py`, `python/sglang/srt/environ.py`, `python/sglang/srt/observability/metrics_collector.py` and `python/sglang/srt/multimodal/processors/`. Advisories come from the GitHub security-advisory API for vllm-project/vllm (129 published, about 50 of them multimodal), python-pillow/Pillow and sgl-project/sglang (none published). EPD performance numbers come from the vLLM blog post of 2026-11-11 and are labeled as theirs. **Tests on this box (8 vCPU, CPU only):** `mm_lab.py` ran real decodes with Pillow 13.0.0 on streamed decompression-bomb PNGs, the real Qwen2.5-VL image processor from transformers 5.24.1 (PIL and torchvision backends, one thread), FFmpeg 7.1.5 plus the Whisper-large-v3 feature extractor, a two-server redirect SSRF test using vLLM's v0.34.0 allowlist check and the aiohttp client vLLM uses, and a sparse-tensor expansion check with torch 2.15.0. `mm_capacity.py` is arithmetic over the real Qwen2.5-VL-7B `config.json`, with labeled assumptions. The ValidatingAdmissionPolicy ran against a real **kube-apiserver v1.37.3** (etcd v3.7.4, server-side dry run). **Not run:** any vLLM or SGLang server, any GPU, and any EC connector. Engine behavior comes from reading source and is labeled that way.
+
+## What interviewers are really probing
+
+- **Do you know where a multimodal request spends its time?** In vLLM, media fetch, decode and the Hugging Face processor run in the **API server process**. That's CPU, 8 media-loading threads per API server by default (`VLLM_MEDIA_LOADING_THREAD_COUNT`). The engine core schedules the encoder under an encoder compute budget and an encoder cache. Neither is configurable: both are `max(--max-num-batched-tokens, largest single item)`. Only then does prefill start. TTFT for an image request = fetch + decode + preprocess + encoder + prefill. TPOT is nearly modality-blind. If your only SLI is TTFT, you can't tell a slow customer CDN from a saturated ViT.
+- **Can you turn pixels into tokens and tokens into GPUs?** Qwen2.5-VL uses 14-px patches merged 2×2, so tokens ≈ pixels ÷ 784, capped by `max_pixels`. The checkpoint default is **12,845,056**, so one 12 MP phone photo becomes **15,301 tokens**. With `--mm-processor-kwargs '{"max_pixels":1003520}'` it becomes **1,230**. In the worked cell, the 5% of requests carrying two 4K images take **54%** of encoder GPUs, **58%** of preprocessing cores and **39%** of prefill. Pixel caps are a product decision with an OCR-quality cost. They aren't a tuning detail.
+- **Do you know when EPD (encoder/prefill/decode disaggregation) pays?** It lets encoder GPUs scale with images/s and keeps text-only traffic from queueing behind a ViT. It isn't free. In vLLM's own DeepSeek V4.1 Flash test, EPD cut P90 TTFT by **44–47%** and raised throughput per GPU by **6.6–9.5%** at concurrency 64–128. At concurrency 16 it was *worse* per GPU, and roughly break-even at 32. Start with E+PD, measure, then split P and D.
+- **Can you reason about the caches and their trust model?** There are four: the processor cache (host RAM, in P0 and/or P1), the encoder cache (GPU, per instance), an optional cross-encoder store (Mooncake), and the prefix cache, which folds the media hash into block hashes. Every one of them is keyed by `blake3(media bytes)`, **or by a client-supplied `uuid`**. A shared key across tenants breaks integrity and confidentiality, and a forged `uuid` combined with unsynchronized P0/P1 evictions crashed the engine (GHSA-p92p-rxj5-7p2x, fixed in 0.31.0).
+- **Do you treat media as hostile input?** `image_url` is an SSRF primitive. vLLM checks only the first URL's exact hostname and **follows redirects by default**: in my lab, an allowlisted host's 302 delivered a fake IMDS response. A 481 KB PNG decodes to 484 MB, passes both Pillow's and vLLM's default pixel limits, and takes 663 MB of RSS. A 1,957-byte sparse tensor declares 16 GiB dense. And the decoders are native code: CVE-2026-22778 was RCE in vLLM through a JPEG2000 heap overflow in OpenCV/FFmpeg, reached by sending a video URL.
+
+## Core diagram
+
+![Multimodal serving as a platform product. Top row, the request path: client sends image_url, input_audio, video_url or embeds parts with an optional uuid; the gateway is the media policy point (https from allowlisted hosts plus data URLs, reject file and bare paths and IP literals, caps on count, bytes, pixels and seconds, strip or HMAC the client uuid per tenant, drop per-request processor kwargs and embeds, per-tenant cache salt, route by modality so text skips the encoder, egress through a proxy with no private ranges or metadata endpoint). The vLLM API server does fetch, decode and preprocess on CPU: MediaConnector with aiohttp and trust_env, an exact-hostname allowlist, redirects off, a 178,956,970-pixel default limit, a per-request decode budget of about 683 MiB; in the lab on one core a 1080p JPEG took 12 ms to decode and 51 ms to preprocess, 4K took 77 and 296 ms and became 10,549 tokens; API server scale-out runs 8 media threads per process; the processor cache defaults to 4 GiB. The encoder pool runs a 675M-parameter ViT (Qwen2.5-VL-7B), encoder-only or as an EC producer, data-parallel encoder TP; the GPU encoder cache equals the max of the batched-token budget and the largest item; at 1080p the ViT is 16 TFLOP against 41 for prefill of the image tokens, at 4K 91 against 161 because full-attention layers grow quadratically; SGLang has --encoder-only and encoder metrics; scale encoders on images per second. Prefill and decode receive embeddings through EC connectors (example filesystem, Mooncake, NIXL with CPU) and can use metadata-only requests that carry the grid and no pixels; KV moves P to D via NIXL; the prefix cache is keyed by media hash; TTFT includes fetch, preprocess and encode; vLLM's blog reports EPD P90 TTFT 44 to 47 percent lower at concurrency 64 to 128 and worse per GPU at 16. Middle row: media expansion in the lab (a 481 KB flat PNG becomes a 484 MB raster and passes default limits, a 20000 by 20000 image is rejected at open, 600 seconds of Opus becomes 220 MB of PCM, a 1,957-byte sparse tensor declares 16 GiB, a 12 MP photo is 15,301 tokens by default and 1,230 with max_pixels capped); capacity per modality for a 400 request per second cell (encoder 16.8 GPUs, prefill 41.9, decode 38.0, about 43 preprocessing cores; the 5 percent 4K slice uses 54 percent of encoder GPUs; capping it cuts encoder from 9.1 to 0.7 GPUs); caches and their trust model (processor cache keyed by hash or client uuid, GHSA-p92p crash, GPU encoder cache, Mooncake cross-encoder store, prefix cache with cache salt, shm cache pickle advisory, sha256 hashing for FIPS); SLIs per modality class. Bottom row: security and hardening (SSRF redirect result, SGLang behavior, decoder CVEs and sandboxing, patch floor, tensor inputs, one signed bundle including vision tower, projector, processor config and chat template, an 11-rule admission policy that denied all 11 bad pods) and example SLOs, SLA scope and alerting](/multimodal-serving-platform.png)
+
+**How to read it.** The top row is one request. The **gateway** is the only component that knows the tenant and the product's media envelope, so it owns the URL policy, the size caps and the cache-identity rules. The **orange box** is CPU in the engine's own API server process, not a separate service. This is where media becomes pixels and pixels become `pixel_values`, and where most media CVEs live. The **purple encoder pool** is optional. Colocated (E inside PD) is the default, and EPD makes it a separately scaled tier that hands embeddings to prefill through an **EC connector**. The middle row has the numbers that drive sizing and the caches that save work but carry a trust model. The bottom row is what interviewers push on: media hardening and per-modality SLOs.
+
+```mermaid
+flowchart TB
+  CL(["Client / agent<br/>image_url, input_audio, video_url<br/>optional uuid"])
+  subgraph EDGE["Edge"]
+    GW["Gateway: media policy<br/>https allowlist + data: only<br/>caps: count, bytes, pixels, seconds<br/>uuid HMAC per tenant, cache_salt<br/>route by modality class"]
+    EG["Egress proxy<br/>DNS resolved at proxy<br/>no RFC1918, no 169.254.169.254"]
+  end
+  subgraph ENGINE["Serving cell"]
+    direction LR
+    API["API server CPU<br/>fetch, decode, HF processor<br/>P0 processor cache"]
+    E["Encoder pool E<br/>ViT / audio tower + projector<br/>GPU encoder cache"]
+    P["Prefill P<br/>embeds via EC connector<br/>prefix cache keyed by mm hash"]
+    D["Decode D<br/>KV via NIXL<br/>TPOT mostly modality-blind"]
+    API --> E --> P --> D
+  end
+  ORIG[("Customer media origins")]
+  CL --> GW --> API
+  API -. "media fetch" .-> EG -.-> ORIG
+  GW -->|"text-only: skip E"| P
+  D -->|"tokens"| CL
+```
+
+## Idiosyncrasies / operator depth
+
+### Three resources, three bottlenecks
+
+| Stage | Where it runs (vLLM v0.34.0) | Resource | Scale signal | Typical failure |
+|---|---|---|---|---|
+| Fetch | API server, `MediaConnector` (requests / aiohttp) | egress, sockets | fetch latency by origin | slow customer CDN inflates TTFT; SSRF |
+| Decode + preprocess | API server, `VLLM_MEDIA_LOADING_THREAD_COUNT`=8 threads per API process; HF processor | **CPU + host RAM** | CPU throttling, `vllm:request_queue_time_seconds` flat while TTFT rises | 4K images saturate cores while GPUs idle |
+| Encode | engine core, encoder budget + encoder cache; or a separate E instance | **GPU compute** | images/s, encoder latency (SGLang exports it; vLLM doesn't) | image burst stalls text prefill when colocated |
+| Prefill | engine core | GPU compute | prompt tokens/s (images inflate them) | long image prompts push out text |
+| Decode | engine core | HBM bandwidth | `vllm:inter_token_latency_seconds` | same as text ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache)) |
+
+Things that are easy to get wrong:
+- **The encoder budget isn't a knob.** `SchedulerConfig.max_num_encoder_input_tokens` and `encoder_cache_size` are both set to `--max-num-batched-tokens`, then `compute_mm_encoder_budget()` raises each to the largest single item's token count. The source carries a `TODO: Make this configurable`. With `disable_chunked_mm_input` (forced on for encoder-decoder models), an item larger than `--max-num-batched-tokens` fails at startup.
+- **`--limit-mm-per-prompt` has two jobs.** It caps items per modality (default **999** each) and, in the configurable form `{"image":{"count":4,"width":1024,"height":1024}}`, it shapes memory profiling. The docs warn that the size hints *only* affect profiling: "Encoder cache size is determined by the actual inputs at runtime." `--skip-mm-profiling` speeds up startup and moves the activation-memory estimate onto you.
+- **Disable modalities you don't serve.** `{"audio":0,"video":0}` (or `--language-model-only` for a text pool on a VL checkpoint) shrinks the attack surface and the profile. With limit 0 plus `--enable-mm-embeds`, encoder modules aren't loaded at all.
+- **API server scale-out multiplies CPU and RAM.** `--api-server-count 4` gives 4 × 8 media threads, and the config docstring bounds processor-cache memory at `mm_processor_cache_gb × (api_server_count + data_parallel_size)`. That's **48 GiB** of host RAM at the default 4 GiB with 4 API servers and DP=8. Scale-out also disables the P0↔P1 IPC cache, though not the processor cache.
+
+### Pixels → tokens → GPUs (measured and computed here)
+
+`mm_lab.py`, one thread, Qwen2.5-VL processor from transformers 5.24.1, synthetic photo-like JPEGs at q=90:
+
+| Input | JPEG | Decode | Processor (PIL) | Processor (torchvision) | `image_grid_thw` | LLM tokens | `pixel_values` |
+|---|---|---|---|---|---|---|---|
+| 640×480 | 112 KB | 1.9 ms | 10.7 ms | 4.0 ms | 1×34×46 | 391 | 7.0 MB |
+| 1280×720 | 335 KB | 5.6 ms | 40.5 ms | 13.8 ms | 1×52×92 | 1,196 | 21.5 MB |
+| 1920×1080 | 752 KB | 12.0 ms | 121.1 ms | 51.1 ms | 1×78×138 | 2,691 | 48.3 MB |
+| 3840×2160 | 3,007 KB | 76.5 ms | 589.7 ms | 296.2 ms | 1×154×274 | 10,549 | 189.3 MB |
+
+Two lessons. The torchvision backend is **2–3×** cheaper than PIL for the same output, so make it the pinned choice. In SGLang that's `--image-processor-backend`; on the HF side it's `backend="torchvision"` now that `use_fast` is deprecated. And the CPU cost per image scales with *pixels*, so one core handles about **16 images/s at 1080p** but under **3/s at 4K**. vLLM's `mm_device_do_normalize` (default True) moves normalization onto the GPU to save CPU.
+
+`mm_capacity.py` (parameter counts from the real `config.json`: ViT **675M**, LLM **7.62B**). The FLOPs include the 4 full-attention ViT layers (`fullatt_block_indexes`) and the windowed rest:
+
+| Image | Tokens | ViT TFLOP | Prefill TFLOP for those tokens | Encoder share |
+|---|---|---|---|---|
+| 640×480 | 391 | 2.1 | 6.0 | 26% |
+| 1920×1080 | 2,691 | 16.3 | 41.0 | 28% |
+| 3840×2160 | 10,549 | 91.0 | 160.7 | **36%** |
+
+The encoder share grows with resolution because the full-attention layers are quadratic in patches. That's why the 4K slice dominates the encoder tier.
+
+### Audio and video have their own limits
+
+- **Audio:** the 30 s Whisper window is 3,000 mel frames. The lab's feature extractor output was `[1, 128, 3000]`. In the lab, a 30 s stereo MP3 cost **94 ms** to decode and resample through an FFmpeg subprocess plus **9 ms** for log-mel on one core. vLLM caps compressed size (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`=25), decoded duration (`VLLM_MAX_AUDIO_DECODE_DURATION_S`=600) and decoded bytes (`VLLM_MAX_AUDIO_DECODE_BYTES`=256 MiB, which guards against a forged header sample rate). STT preprocessing uses `VLLM_MAX_AUDIO_PREPROCESS_WORKERS` (default `min(cpus, 2)`).
+- **Video:** tokens = frame groups × per-frame tokens. Qwen2.5-VL merges 2 frames (`temporal_patch_size` 2), so frame count is the multiplier. Server-side frames come from `--media-io-kwargs '{"video":{"num_frames":32}}'`, the loader from `VLLM_VIDEO_LOADER_BACKEND` (`opencv` default), and the fetch timeout from `VLLM_VIDEO_FETCH_TIMEOUT`=30 s (image 5 s, audio 10 s). At least **eight** vLLM advisories since August 2026 are video/frame-count bypasses (GHSA-x6mc, -894j, -vxqj, -4m6g, -58v5, -w4cg, -936p, -pq5c), each a different model's sampler reading a request-controlled value. Enforce duration, frame rate and resolution at the gateway, not just in the engine.
+
+### Caches: what they save and what they trust
+
+| Cache | Lives in | Keyed by | Size knob | Metric |
+|---|---|---|---|---|
+| Processor cache (P0 sender / P1 receiver) | host RAM, API server and/or engine core | `--mm-hasher-algorithm` (`blake3` default; `sha256`/`sha512` for FIPS) of the media, **or the client `uuid`** | `--mm-processor-cache-gb` 4; `--mm-processor-cache-type lru` or `shm` (`--mm-shm-cache-max-object-size-mb` 128) | `vllm:mm_cache_queries`, `vllm:mm_cache_hits` (items, counted in the renderer) |
+| Encoder cache | GPU, per engine | media hash | derived (see above) | none in vLLM v0.34.0; SGLang E: `sglang:encoder_cache_*` |
+| Cross-encoder store | Mooncake Store (EPD) | input identity + model identity + tensor contract | store config | connector logs; blog: images, encoder TP=1, no dynamic LoRA |
+| Prefix cache | GPU KV blocks | token IDs + mm hash (+ `cache_salt`) | KV pool | `vllm:prefix_cache_hits` / `_queries` |
+
+The processor cache helps multi-turn chat (the same image re-sent every turn) and hot assets. It doesn't help unique uploads, so a falling `mm_cache` hit rate isn't an incident on its own. In SGLang the equivalents are `--mm-preprocess-cache-size-mb` (model-specific default), `SGLANG_VLM_CACHE_SIZE_MB` (100), `--enable-mm-global-cache` (cross-request embedding cache) and `--enable-prefix-mm-cache`. The `--trust-mm-content-hashes` flag (default false) lets callers supply SHA-256 hashes so the server skips reading media. Treat it exactly like a client `uuid`.
+
+### EPD: encoder disaggregation as a tier
+
+- **Shapes:** E+PD (encoder separate, prefill/decode together) and E/P/D. The encoder is an `ec_producer` (`--ec-transfer-config`, `ec_role` `ec_producer|ec_consumer|ec_both`). Producer-only instances enter encoder-only mode automatically (`--mm-encoder-only` exists for standalone use). Connectors: `ECExampleConnector` (shared filesystem, safetensors files: for validation, not production), `ECMooncakeConnector` (TCP or RDMA; the producer must run TP=PP=DP=1), and NIXL + CPU EC. KV still moves P→D through the KV connector, as in [L22](/lessons/22-prefill-decode-disagg-moe-serving).
+- **Metadata-only requests:** the encoder publishes the layout (`image_grid_thw`, video timestamps, audio token counts), the proxy replaces the media item with that metadata, and P never re-fetches or re-decodes. vLLM's audio test: 62.2 → 73.1 req/s, mean latency 980 → 853 ms. That makes metadata a **contract**: producers and consumers must be upgraded together (the NIXL EC protocol version changed in this cycle). A consumer holding only metadata can't fall back to local encoding, so a failed transfer must fail *that request*, and the blog says it now does.
+- **When it pays:** independent scaling (encoders on images/s, P/D on tokens), text traffic that never waits behind a ViT, and cross-encoder reuse (vLLM's best-case reassignment test cut TTFT p50 1.21 → 0.82 s). When it doesn't: low concurrency, where the extra GPUs and the hop cost more than the interference they remove. The data points are listed in the bullets above. Encoder-only loading can skip LLM checkpoint shards: in the blog's Kimi-K3 test, 2 of 96 shards were read and weight loading fell from 683 s to 0.31 s. That's a cold-start win for encoder autoscaling ([L28](/lessons/28-inference-autoscaling-scale-to-zero)).
+- **SGLang v0.5.23:** `--encoder-only` on E, `--language-only --encoder-urls ...` on the language side, `--encoder-transfer-backend auto|zmq_to_scheduler|zmq_to_tokenizer|mooncake`, dynamic discovery with `--encoder-register-urls` / `--encoder-bootstrap-port` (8997), and `--enable-adaptive-dispatch-to-encoder` (multi-image requests go to E, single-image requests stay local). `--mm-enable-dp-encoder` is the analogue of vLLM's `--mm-encoder-tp-mode data`.
+- **Kubernetes:** llm-d runs E, P and D as separate pod tiers, and its EPP selects encoder pods ([L68](/lessons/68-k8s-136-138-gpu-ai-platforms) covers InferencePool). Encoders can go on smaller or older GPUs because a ViT doesn't need NVLink-scale HBM.
+
+## Concrete commands & config
+
+### Colocated VLM pool with an explicit media envelope (vLLM v0.34.0)
+
+```bash
+# Weights, processor config and chat template come from a digest-pinned read-only image volume (L68).
+# Env from the pod spec: HF_HUB_OFFLINE=1, VLLM_API_KEY (Secret), and the media limits below.
+export VLLM_MEDIA_URL_ALLOW_REDIRECTS=0          # default 1: vLLM checks only the first URL
+export VLLM_MAX_IMAGE_PIXELS=40000000            # default 178,956,970 (Pillow's 2x bomb threshold); ~40x max_pixels
+export VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=320000000   # default 715,827,880: one max-size image at 4 B/px
+export VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB=20        # default 256 per response
+export VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB=60   # default 256 per request, incl. retries
+export VLLM_IMAGE_FETCH_TIMEOUT=5 VLLM_MEDIA_FETCH_MAX_RETRIES=1
+export HTTPS_PROXY=http://media-egress.platform.svc:3128   # both HTTP clients honor env (aiohttp trust_env=True)
+
+vllm serve /models/qwen2.5-vl-7b \
+  --served-model-name vlm-v2 \
+  --limit-mm-per-prompt '{"image":{"count":4,"width":1280,"height":1280},"video":0,"audio":0}' \
+  --mm-processor-kwargs '{"max_pixels":1003520}' \
+  --allowed-media-domains media.example.com uploads.example.com \
+  --mm-processor-cache-gb 4 \
+  --max-model-len 16384 --max-num-batched-tokens 8192 \
+  --api-server-count 2
+# Not set, on purpose: --allowed-local-media-path, --trust-request-mm-kwargs, --enable-mm-embeds,
+# --trust-remote-code, VLLM_SERVER_DEV_MODE. (Per-request mm_processor_kwargs/media_io_kwargs are rejected by default.)
+```
+
+### E+PD (encoder pool + combined prefill/decode), following vLLM's example layout
+
+```bash
+# Encoder (producer). In production: Mooncake EC over RDMA, not the filesystem example connector.
+vllm serve /models/qwen2.5-vl-7b --port 19534 --enforce-eager --enable-request-id-headers \
+  --disable-prefix-caching --max-num-batched-tokens 16384 \
+  --allowed-media-domains media.example.com \
+  --ec-transfer-config '{"ec_connector":"ECMooncakeConnector","ec_role":"ec_producer"}'
+
+# Prefill/decode (consumer): receives embeddings, never re-encodes; text-only requests come straight here.
+vllm serve /models/qwen2.5-vl-7b --port 8100 --enable-request-id-headers --max-model-len 16384 \
+  --allowed-media-domains media.example.com \
+  --ec-transfer-config '{"ec_connector":"ECMooncakeConnector","ec_role":"ec_consumer","ec_ip":"10.0.12.7","ec_port":14579}'
+# Proxy: examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py (or vLLM Router / llm-d), with
+# --ec-consumer-zmq-addrs for static 1E+1PD and dynamic registration for 1E+1P+1D (see the Mooncake EC guide
+# for the full producer/consumer extra config). Upgrade E and PD together: metadata + EC protocol are a contract.
+```
+
+### SGLang v0.5.23 equivalents
+
+```bash
+python -m sglang.launch_server --model-path /models/qwen2.5-vl-7b --encoder-only --port 30010 \
+  --allowed-media-domains media.example.com --media-url-max-file-size-mb 20 \
+  --encoder-register-urls http://lang-0:8997
+python -m sglang.launch_server --model-path /models/qwen2.5-vl-7b --language-only \
+  --encoder-urls http://enc-0:30010 --encoder-transfer-backend mooncake \
+  --limit-mm-data-per-request '{"image":4,"video":0,"audio":0}' \
+  --allowed-media-domains media.example.com --image-processor-backend torchvision
+# SGLang re-validates each redirect hop (max 5) and streams with a 64 MiB default cap.
+# Its loader opens file:// and absolute paths with no allowlist flag (utils/common.py get_image_bytes):
+# the gateway must forbid both.
+```
+
+### Gateway: what actually reaches the engine
+
+```bash
+# Client uploads; the gateway re-hosts (or transcodes) the media and forwards a normalized request.
+curl -s https://vlm.internal/v1/chat/completions -H "Authorization: Bearer $VLLM_API_KEY" -d '{
+  "model": "vlm-v2",
+  "cache_salt": "<per-tenant secret>",
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "Extract the invoice total."},
+    {"type": "image_url", "image_url": {"url": "https://media.example.com/t/4f1c/ab12.png"},
+     "uuid": "<hex of HMAC-SHA256(tenant_key, sha256(bytes))>"}
+  ]}],
+  "max_tokens": 200 }'
+# Rejected at the gateway: file://, http(s) to IP literals, non-allowlisted hosts, data: over the byte cap,
+# *_embeds parts from external tenants, mm_processor_kwargs / media_io_kwargs, more items than the class allows.
+# The client's own uuid is never forwarded as-is.
+```
+
+### Benchmark the mix you sell, not one resolution
+
+```bash
+vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --model vlm-v2 \
+  --dataset-name random-mm --num-prompts 2000 --max-concurrency 64 \
+  --random-input-len 150 --random-output-len 200 --ignore-eos \
+  --random-mm-base-items-per-request 1 \
+  --random-mm-limit-mm-per-prompt '{"image": 4, "video": 0}' \
+  --random-mm-bucket-config '{(1080, 1920, 1): 0.85, (2160, 3840, 1): 0.15}'
+# Repeat with '{(256, 256, 1): 1.0}' for the text-like floor, and run a text-only bench at the same time
+# to measure interference on a colocated pool (read from the v0.34.0 benchmark docs; not run here).
+```
+
+### `mm_lab.py`: what the media path costs and where the guards are (ran here)
+
+```text
+Decompression bombs (flat RGB PNG, streamed so the raster never existed in the generator):
+  4000x3000    34 KB ->   34 MB raster  decoded 65 ms, RSS 64 MB     -> 15,301 tokens at default max_pixels
+  13000x13000 481 KB ->  484 MB raster  decoded 762 ms, RSS 663 MB   -> passes Pillow AND vLLM default limits
+                                                                     -> then resized to 3584x3584 = 16,384 tokens
+  20000x20000 1.1 MB -> 1144 MB raster  DecompressionBombError at Image.open, RSS 40 MB (header-only check)
+Audio: Opus, 600 s stereo silence = 221 KB -> 220 MB f32 PCM at 48 kHz (under the 256 MiB default cap)
+SSRF, allowlist=["localhost"], vLLM v0.34.0 check + aiohttp:
+  http://localhost:<p>/cat.png, redirects ON  -> check passed -> 302 -> http://127.0.0.2:<q>/latest/meta-data/iam/
+                                               -> 200 "FAKE-IMDS-ROLE-CREDENTIALS"
+  same URL, redirects OFF                      -> 302 returned, nothing fetched
+  http://127.0.0.2:<q>/...                     -> blocked: host '127.0.0.2'
+Parser view (urllib3.parse_url as vLLM uses it; yarl on the normalized URL):
+  https://media.example.com\@evil.test/  -> media.example.com, path %5C@evil.test (normalized: GHSA-v359 fix holds)
+  https://media.example.com@evil.test/   -> evil.test (userinfo) -> blocked by the allowlist
+  https://media.example.com./a.png       -> 'media.example.com.' -> blocked (exact match fails closed)
+  http://0xA9FEA9FE/, http://[::ffff:169.254.169.254]/ -> pass through unchanged when no allowlist is set
+Sparse embedding: COO tensor, declared [1048576, 4096], one value: 1,957 bytes serialized -> 16 GiB dense (8.8e6x);
+  VLLM_MAX_EMBED_DECODE_BYTES (2 GiB) rejects it before to_dense().
+```
+
+The lesson from the bomb rows: the default pixel limit is Pillow's generic **2× decompression-bomb threshold**, set for any application. A VLM pool that resizes everything to ≤ 12.8 MP (or ≤ 1 MP after your cap) has no reason to accept 179 MP. Set `VLLM_MAX_IMAGE_PIXELS` to a small multiple of what the model keeps, and size per-request decode bytes from your item cap.
+
+### `mm_capacity.py`: one cell, worked example (assumptions labeled in the script)
+
+```text
+ASSUME 400 req/s; effective 400 TFLOP/s per H100-class GPU (~40% of dense BF16 peak); decode 2,500 tok/s/GPU;
+       preprocessing workers at 60% CPU target. MEASURED per-image CPU from mm_lab.py (torchvision backend).
+class      qps  prompt_tok  encoder_gpu  prefill_gpu  decode_gpu  preprocess_cores
+text       220      600         0.00         5.03        22.0          0.0
+image_hd   140     2841         5.70        15.14        11.2         14.7
+image_4k    20    21248         9.10        16.18         1.6         24.8     <- 5% of requests
+doc_pages   20     7276         1.99         5.54         3.2          3.9
+total                          16.8         41.9         38.0         ~43
+Cap 4K with max_pixels=1003520: that class drops to 2 x 1,222 tokens -> encoder 9.1 -> 0.68 GPU, prefill 16.2 -> 2.0.
+Host RAM for processor caches: 4 GiB x (4 API servers + DP 8) = 48 GiB per node (docstring upper bound).
+GPU encoder cache: 16,384 tokens x 3,584 (out_hidden_size) x 2 B = 112 MiB per engine. Small: it is not the HBM problem.
+```
+
+### Egress: the allowlist isn't a network control
+
+```yaml
+# Engine pods reach only the egress proxy, DNS and their own tier peers (EC/KV ports). The proxy resolves DNS itself,
+# allows only the media hosts, and refuses private, link-local and metadata ranges after resolution
+# (defeats DNS rebinding and "allowlisted name -> internal IP"). Cilium FQDN policy is the in-cluster alternative (L9, L55).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: vlm-egress, namespace: mm-serving}
+spec:
+  podSelector: {matchLabels: {app: vlm}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: platform-egress}}, podSelector: {matchLabels: {app: media-egress}}}]
+      ports: [{port: 3128, protocol: TCP}]
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to: [{podSelector: {matchLabels: {app: vlm}}}]       # EC (ec_port 14579 default) / KV connector ports between tiers
+```
+
+## Failures & fixes
+
+| Symptom | Likely cause | Check | Fix |
+|---|---|---|---|
+| Image TTFT p95 doubles, GPUs at 40% | Preprocessing CPU-bound in the API server (4K uploads, PIL backend) | `container_cpu_cfs_throttled_periods_total` on the engine container; TTFT rises while `vllm:request_queue_time_seconds` stays flat | `--api-server-count`, more CPU request, torchvision backend, lower `max_pixels`; scale on CPU, not GPU |
+| Text requests slow whenever images spike | Colocated encoder interference: image prefill and ViT share steps with text | TTFT by modality class; image share of prompt tokens | Separate text pool or EPD; text-only route bypasses E |
+| Host OOM after enabling API scale-out | Processor cache replicated per process; 8 media threads per API server holding decoded rasters | RSS per process; `mm_processor_cache_gb × (api + dp)` | Lower cache GB and `VLLM_MEDIA_LOADING_THREAD_COUNT`; tighter per-request decode budget |
+| One tenant gets another tenant's image description | Client `uuid` reused across tenants, so a shared processor/encoder/prefix cache entry | Requests with the same `uuid` and different bytes | Gateway HMACs `uuid` with the tenant key or strips it; `cache_salt`; dedicated instance for regulated tenants |
+| Whole engine crashes from one client | Forged `uuid` + P0/P1 eviction drift (GHSA-p92p), bad `*_embeds` shape, frame-count bypass | Advisory list vs running version; crash logs by request ID | vLLM 0.34.0; `--enable-mm-embeds` off; gateway caps; one tenant per process where required |
+| Startup fails: "max_tokens_per_mm_item … larger than max_num_batched_tokens" | `disable_chunked_mm_input` (encoder-decoder models) with a small batch budget | Startup log | Raise `--max-num-batched-tokens` or lower `max_pixels` |
+| OOM on the first real 4K image although profiling passed | Profiling ran with small size hints, or `--skip-mm-profiling` | Size hints in `--limit-mm-per-prompt` vs real traffic | Profile at the max allowed size; the encoder cache follows real inputs |
+| 4xx spike for one customer | Their origin redirects (CDN, signed-URL hop) and redirects are off; slow origin hits the 5 s image timeout | Rejection reason by origin host | Customers upload to your bucket (pre-signed PUT) and you pass your own URL; don't turn redirects back on |
+| Bill up, quality unchanged after a model upgrade | New checkpoint's processor config raised `max_pixels` / `max_dynamic_patch`; tokens per image jumped | `vllm:request_prompt_tokens` per image class before/after | Pin processor kwargs in the serving bundle; bench gate on tokens per image ([L73](/lessons/73-quantized-speculative-serving-platform)) |
+| EPD consumer returns "unavailable" in bursts | EC transfer failed for metadata-only requests (no local fallback), or E and PD on different releases | Consumer logs; producer/consumer versions | Upgrade tiers together; proxy retries on another E; alert on EC failure rate |
+| EPD looks worse than colocated | Low concurrency: the extra GPUs and the hop cost more than the interference removed | Per-GPU throughput vs concurrency | Keep E+PD only where concurrency and image share justify it; re-test at real load |
+| Audio requests OOM-kill the API server | Older build where chat audio ignored duration/filesize limits (GHSA-hcwq, GHSA-r45p, GHSA-jcq2) | Version; audio size distribution | Patch; gateway duration cap; `VLLM_MAX_AUDIO_DECODE_BYTES` |
+
+## Security & hardening
+
+> **Media is hostile input with a 1000× multiplier, parsed by native code, inside the process that holds your model.** Hardening is four layers: a URL policy at the gateway and at egress, size budgets enforced before decode, decoders treated as an RCE surface, and caches that never trust client identity.
+
+### Threat table
+
+| Threat | Example | Control |
+|---|---|---|
+| SSRF via `image_url` / `audio_url` / `video_url` | Allowlisted host 302 → IMDS (lab); backslash parser differential (GHSA-qh4c, GHSA-v359); a model-specific loader bypassing `MediaConnector` (GHSA-4hhp, MiMoV2 Omni, fixed 0.26.0) | `--allowed-media-domains`, `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0`, egress proxy that blocks private ranges after DNS, NetworkPolicy |
+| Local file read | `file:///etc/...` with `--allowed-local-media-path /`; SGLang's loader opens `file://` and absolute paths | No local media path on tenant pools; gateway allows `https://` + `data:` only |
+| Decompression / allocation bombs | PNG 481 KB → 484 MB; Opus → PCM; sample-rate forgery (GHSA-99f2); many valid images in one request (GHSA-5r3c, fixed 0.33.0) | Pixel, per-request decode, download, duration and byte limits, tightened from defaults; gateway count and size caps |
+| Decoder memory corruption | CVE-2026-22778 (JPEG2000 `cdef` heap overflow in OpenCV/FFmpeg → RCE via video URL, fixed 0.14.1); IAMF audio → PyAV/FFmpeg heap overflow (GHSA-m52c, fixed 0.29.0); Pillow advisories fixed in 13.0.0, incl. bundled libopenjp2 (GHSA-78g4) | Patch floors, pinned decoder libs in the SBOM, sandboxed decode, disable formats you don't need |
+| A processor disables the guard | Nemotron-VL processors set Pillow's bomb limit to None process-wide (vLLM GHSA-mm38, fixed 0.25.0); SGLang v0.5.23's `nano_nemotron_vl.py` still sets `Image.MAX_IMAGE_PIXELS = None` (read in source) | Bundle review greps processors for global-state changes; a gateway pixel cap that doesn't depend on Pillow |
+| Malformed tensors / embeddings | `*_embeds` with the wrong shape (GHSA-wv77, GHSA-mcmc); `prompt_embeds` deserialization (GHSA-mrw7); a sparse tensor declaring 16 GiB (lab) | `--enable-mm-embeds` off for tenants; `VLLM_MAX_EMBED_DECODE_BYTES`; embeddings only from your own encoder tier |
+| Request-controlled preprocessing | `mm_processor_kwargs` / `media_io_kwargs` raising pixels or frames (GHSA-gx7p, fixed 0.31.0) | Rejected by default; never `--trust-request-mm-kwargs` on shared endpoints |
+| Cache poisoning / cross-tenant reads | Client `uuid` collision; EXIF hash aliasing (GHSA-rh6f); forged scale-out features poisoning the encoder cache (GHSA-ph72, fixed 0.30.0); shm handle forgery → `pickle.loads` (GHSA-6757, fixed 0.32.0) | HMAC'd identities, `cache_salt`, patched builds, `lru` cache type unless shm is needed, no public `/inference/v1/generate` |
+| Supply chain: processor and vision weights | Swapped `preprocessor_config.json` changing resolution; remote-code processor; unsigned projector | One signed bundle; offline load; no remote code |
+
+### 1. URL policy: allowlist, no redirects, and egress that enforces it
+
+vLLM's check (`_assert_url_in_allowed_media_domains`) is an exact match of `urllib3.parse_url(url).hostname` against the list. Since the GHSA-v359 fix the **normalized** URL is what gets fetched. It fails closed for odd forms: a trailing dot is rejected, uppercase is lowercased, and userinfo resolves to the real host. But: (a) an **empty list allows every host**, including `169.254.169.254` written in hex or IPv6-mapped form; (b) only the **first** URL is checked, and redirects are followed by default; (c) there's no DNS-resolution check, so an allowlisted name pointing at an internal IP is fetched. The engine flag is one layer. The real control is egress: engine pods talk only to a proxy that resolves names itself and refuses RFC1918, link-local and metadata ranges. Both vLLM HTTP clients honor `HTTPS_PROXY` (requests by default, aiohttp via `trust_env=True`). Better still for uploads: customers PUT to a pre-signed URL in **your** bucket, and the engine fetches only from that host. This is the same egress design as [L55](/lessons/55-browser-computer-use-agent-infra), applied to a different fetcher.
+
+### 2. Budgets before decode
+
+Pillow reads dimensions from the header without decoding (the 20000×20000 case failed at `Image.open` with 40 MB RSS), so a pixel check before `load()` is cheap. Since 0.33.0 (GHSA-5r3c), vLLM charges images at 4 bytes per pixel against `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` *before* decoding. Set every limit from your product envelope: items × max pixels × 4 B, plus headroom. Don't use the generic default. Limits can be lowered but never set to `0`: zero disables the guard, and the VAP below denies it.
+
+### 3. Decoders are native code: sandbox them like a browser does
+
+vLLM decodes in the API server, which is the same container that holds the API key, the weights mount and the network path to peers. Options, strongest first:
+1. A **media sanitizer service** in front of the engine. It decodes under seccomp with no egress and no credentials, re-encodes to a plain RGB PNG/JPEG or PCM WAV inside the envelope, and passes `data:` or your own-bucket URLs downstream. The engine then only ever sees boring, well-formed files.
+2. Run the engine container non-root, with `readOnlyRootFilesystem`, all capabilities dropped, `RuntimeDefault` seccomp, no service-account token, and gVisor/Kata where GPU support allows ([L54](/lessons/54-sandboxed-agent-execution-scale), [L14](/lessons/14-ml-inference-training-deploy-hardening)).
+3. Disable what you don't serve: limit `video: 0` and `audio: 0`, and drop JPEG2000/TIFF/EPS support from the sanitizer.
+
+Track Pillow, OpenCV, FFmpeg/PyAV, libopenjp2, libtiff and PyNvVideoCodec in the image SBOM ([L12](/lessons/12-node-container-hardening-supply-chain)). vLLM v0.34.0 requires `pillow >= 13.0.0` and `opencv-python-headless >= 4.13.0`. Pillow 13.0.0 fixed about 20 advisories, including a bundled libopenjp2 heap overflow (GHSA-78g4).
+
+### 4. Tensors and embeddings aren't "safer than images"
+
+`--enable-mm-embeds` lets callers send `image_embeds` / `audio_embeds`. The config docstring says the engine "may crash if incorrect shape of embeddings is passed. Only enable this flag for trusted users!" In EPD, embeddings should arrive only through the EC connector from **your** encoder tier, over a network path tenants can't reach. Public `/inference/v1/generate` with caller-supplied features was the vector for GHSA-ph72, GHSA-34qw and GHSA-6757. Keep `VLLM_MAX_EMBED_DECODE_BYTES` (2 GiB default) on, because a sparse payload declares its own shape.
+
+### 5. Caches and tenant isolation
+
+vLLM's security guide is explicit: there's no isolation between tenants sharing a process, and options like `cache_salt` "reduce specific cross-tenant risks, but they are not an isolation boundary." Gateway rules: replace any client `uuid` with `HMAC(tenant_key, sha256(bytes))` (or drop it and pay the hash), set a per-tenant `cache_salt`, and route regulated tenants to dedicated instances. `/reset_mm_cache` and `/reset_encoder_cache` exist only under `VLLM_SERVER_DEV_MODE=1`, alongside `/collective_rpc`. Never enable it in production.
+
+### 6. The serving bundle: vision tower, projector, processor, template
+
+A VLM checkpoint is more than LLM weights. It includes:
+- the **vision tower** and **projector** weights;
+- `preprocessor_config.json`, which decides `max_pixels`, mean/std and patching. A one-line change moves cost 12× and silently changes model inputs;
+- the chat template;
+- sometimes remote code.
+
+Sign the whole set as one bundle with provenance to the base checkpoint ([L13](/lessons/13-ml-weights-checkpoint-hardening), [L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L74](/lessons/74-multi-lora-adapter-serving-platform)). Mount it as a digest-pinned image volume and set `HF_HUB_OFFLINE=1`. Don't use `--trust-remote-code`: processors are a common reason to want it, so they go through the exception path. Scope bucket IAM per model with workload identity ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)); encoder-only instances need read access to the vision shards only. Use keyless-signed engine images and admission that verifies signatures ([L12](/lessons/12-node-container-hardening-supply-chain)).
+
+### 7. Admission: the multimodal-pool policy (tested on kube-apiserver v1.37.3)
+
+```yaml
+# 20-vap.yaml (excerpt of the 11 validations; bound with validationActions: [Deny] to namespaces labeled mm-policy=enforced)
+validations:
+  - expression: "variables.argv.all(a, a.matches(' --allowed-media-domains [a-z0-9.-]+'))"
+    message: "set --allowed-media-domains (exact hostnames)"
+  - expression: "variables.env.exists(e, e.name == 'VLLM_MEDIA_URL_ALLOW_REDIRECTS' && has(e.value) && e.value == '0')"
+    message: "VLLM_MEDIA_URL_ALLOW_REDIRECTS=0: vLLM checks only the first URL"
+  - expression: "variables.argv.all(a, !a.contains(' --allowed-local-media-path'))"
+    message: "no --allowed-local-media-path on tenant-facing pools"
+  - expression: "variables.argv.all(a, !a.contains(' --trust-request-mm-kwargs '))"
+    message: "callers must not change pixel/frame budgets per request"
+  - expression: "variables.argv.all(a, !a.contains(' --enable-mm-embeds '))"
+    message: "caller tensors only via the exception namespace"
+  - expression: "variables.argv.all(a, a.matches(' --limit-mm-per-prompt [{]'))"
+    message: "set --limit-mm-per-prompt explicitly: the default is 999 per modality"
+  - expression: "variables.argv.all(a, a.matches(' --mm-processor-kwargs [{][^ ]*max_pixels'))"
+    message: "Qwen-VL family pools pin max_pixels"
+  # + decode limits never '0'; no VLLM_SERVER_DEV_MODE=1; serve /models/ with HF_HUB_OFFLINE=1 and no
+  #   --trust-remote-code; images and image volumes pinned by @sha256, no hostPath, no hostNetwork
+```
+
+```text
+pod/vlm-qwen25vl-0 created (server dry run)
+bad-no-domain-allowlist -> DENIED    bad-redirects-on    -> DENIED    bad-local-media   -> DENIED
+bad-trust-req-kwargs    -> DENIED    bad-mm-embeds       -> DENIED    bad-no-mm-limit   -> DENIED
+bad-no-max-pixels       -> DENIED    bad-pixel-guard-off -> DENIED    bad-dev-mode      -> DENIED
+bad-remote-code         -> DENIED    bad-tag-image       -> DENIED    (11/11 denied; the good pod is admitted)
+```
+
+Pair it with RBAC: only the platform's deploy identity can create pods in `mm-serving`, and tenants never get `pods/exec` ([L11](/lessons/11-cluster-security-pss-admission-rbac)).
+
+### 8. Network isolation between tiers
+
+EC connector ports (vLLM's default `ec_port` is 14579), the Mooncake transfer engine, NIXL/UCX and the KV connector ports carry raw embeddings and KV for every tenant. Like the engine's internal ZMQ sockets, they aren't authenticated. Allow them only pod-to-pod within the cell: NetworkPolicy plus mesh mTLS where the transport allows it, and fabric-level isolation for RDMA paths ([L46](/lessons/46-gpu-cluster-networking-fleet-scale)). Expose only the gateway, never the E or P/D HTTP ports. Watch for request-ID-driven connector targets too: in GHSA-vfp2, an `X-Request-Id` header steered the P2P NCCL connector to attacker endpoints and leaked KV.
+
+### 9. Patch floors (as of 2026-11-30)
+
+- **vLLM ≥ 0.33.0** for the request-wide media budget (GHSA-5r3c), and run **0.34.0**. Multimodal fixes between 0.25 and 0.33 include the shm pickle (0.32.0), the uuid/P0-P1 crash, mm kwargs DoS and EXIF aliasing (0.31.0), and disaggregated feature trust (0.30.0).
+- **Pillow ≥ 13.0.0** and **opencv-python-headless ≥ 4.13.0** (vLLM's own floors). Take FFmpeg/PyAV from a maintained distro channel, and rebuild the image when a decoder CVE lands.
+- **SGLang:** no published GitHub advisories as of today. That isn't a safety claim. The local-path and Nano-Nemotron pixel-guard behavior above comes from reading v0.5.23 source.
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Multimodal breaks the "one TTFT per model" habit. A text request, a single photo, a six-page document and a 30-second clip on the same model have TTFTs that differ by 10×, so one aggregate SLO is either always red or meaningless. Define **modality classes** in a media-envelope registry (text, image-standard, document, audio, video), give each its own SLO, and have the gateway label every request with its class, because the engine metrics don't know the modality. See the [SRE playbook](/sre-slis-slos-slas) for method, [L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache) for TTFT/TPOT/goodput, and [L50](/lessons/50-slo-error-budget-alerting-fleet-scale) for burn-rate alerting at fleet scale.
+
+**What to watch:** TTFT by modality class; TPOT/ITL; queue time vs TTFT (a gap means CPU or fetch, not GPU); encoder latency and queue (SGLang E tier) or a gateway-side estimate (vLLM); preprocessing CPU throttling; media fetch latency and failures by origin; media rejections by reason; processor-cache hit rate; prompt tokens per image (token inflation); goodput per class; EC transfer failures; and ready replicas per tier (E, P, D) against plan.
+
+**SLIs an SRE owns here:**
+- **TTFT per class:** `vllm:time_to_first_token_seconds` from per-class pools or served-model names, or a gateway histogram labeled `class` (custom, `mm_gateway_ttft_seconds`). In vLLM, TTFT includes media fetch and preprocessing because they happen in the API server.
+- **TPOT / ITL:** `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds`. If image classes regress here, image prefill is interfering with decode. That's the EPD signal.
+- **Queue and scheduling:** `vllm:request_queue_time_seconds`, `vllm:num_requests_waiting_by_reason` (`reason` = `capacity` or `deferred`). Queue flat while TTFT rises means the time is being spent upstream of the engine (CPU, fetch).
+- **Encoder stage:** SGLang encoder-only servers export `sglang:encoder_request_e2e_latency_seconds`, `sglang:encoder_queue_wait_seconds`, `sglang:encoder_preprocess_seconds`, `sglang:encoder_model_forward_seconds`, `sglang:encoder_transfer_seconds` and `sglang:encoder_requests_total` (labels `modality`, `status`). vLLM v0.34.0 has no encoder-latency or encoder-cache metric (the EPD blog lists observability as further work). In EPD, use the encoder instance's own `vllm:e2e_request_latency_seconds`, or traces.
+- **Preprocessing CPU:** cAdvisor `container_cpu_cfs_throttled_periods_total` ÷ `container_cpu_cfs_periods_total` on the engine container, plus RSS. This is the leading indicator for image TTFT on colocated pools.
+- **Cache:** `vllm:mm_cache_hits` / `vllm:mm_cache_queries` (processor cache, items); SGLang `sglang:encoder_cache_hit_tokens_total` ÷ `sglang:encoder_cache_total_tokens_total`. Track it, don't promise it.
+- **Errors and rejections:** gateway `mm_media_rejections_total` by `reason` (custom: `host_not_allowed`, `redirect`, `too_many_items`, `pixels`, `bytes`, `duration`, `fetch_timeout`, `decode_error`, `ec_transfer`), engine 4xx/5xx, `vllm:request_success` by `finished_reason`. Split caller-caused rejects (oversize, bad host) from platform-caused failures (fetch to an allowed origin failed, decode crash, EC failure).
+- **Token inflation:** `vllm:request_prompt_tokens` per class. A processor-config change shows up here before it shows up in the bill.
+- **Goodput per class:** requests that met both the class's TTFT and TPOT targets ÷ all admitted requests (custom gateway counter `mm_goodput_requests_total`, by `class`).
+
+```promql
+# TTFT p95 by modality class (gateway histogram; class label set from the media-envelope registry)
+histogram_quantile(0.95, sum by (le, class) (rate(mm_gateway_ttft_seconds_bucket[5m])))
+
+# Engine view for a dedicated image pool: TTFT minus queue time (the gap = fetch/decode/preprocess or encoder)
+histogram_quantile(0.95, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket{pool="vlm-image"}[5m])))
+  - histogram_quantile(0.95, sum by (le) (rate(vllm:request_queue_time_seconds_bucket{pool="vlm-image"}[5m])))
+
+# Decode health is modality-blind: ITL p99 on the same pool
+histogram_quantile(0.99, sum by (le) (rate(vllm:inter_token_latency_seconds_bucket{pool="vlm-image"}[5m])))
+
+# Preprocessing CPU throttling (cAdvisor), engine container
+sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{container="vllm",namespace="mm-serving"}[5m]))
+  / sum by (pod) (rate(container_cpu_cfs_periods_total{container="vllm",namespace="mm-serving"}[5m]))
+
+# Processor cache hit ratio (items)
+sum(rate(vllm:mm_cache_hits_total[15m])) / sum(rate(vllm:mm_cache_queries_total[15m]))
+
+# Prompt tokens per request on the image pool (token inflation after a bundle change)
+sum(rate(vllm:request_prompt_tokens_sum{pool="vlm-image"}[1h])) / sum(rate(vllm:request_prompt_tokens_count{pool="vlm-image"}[1h]))
+
+# SGLang encoder tier: e2e p95 and error ratio by modality
+histogram_quantile(0.95, sum by (le, modality) (rate(sglang:encoder_request_e2e_latency_seconds_bucket[5m])))
+sum by (modality) (rate(sglang:encoder_requests_total{status="error"}[5m])) / sum by (modality) (rate(sglang:encoder_requests_total[5m]))
+
+# Platform-caused media failures (caller-caused reasons excluded)
+sum(rate(mm_media_rejections_total{reason=~"fetch_timeout|decode_error|ec_transfer"}[5m]))
+  / sum(rate(mm_gateway_requests_total{class!="text"}[5m]))
+```
+
+**Example SLOs (examples, not recommendations):**
+
+| SLI (30 d) | Text | Image (≤ 4 items, ≤ 1 MP after cap) | Document (≤ 6 pages) | Audio (≤ 30 s) |
+|---|---|---|---|---|
+| Request success (gateway-admitted, excluding caller-caused rejects) | 99.9% | 99.9% | 99.5% | 99.5% |
+| TTFT p95 ≤ target, per 5-min window | 1.0 s, 99% of windows | 2.5 s, 99% | 6 s, 99% | 1.5 s, 99% |
+| TPOT p95 ≤ 50 ms | 99% of windows | 99% | 99% | 99% |
+| Media fetch + decode success for allowlisted origins | — | 99.9% | 99.9% | 99.9% |
+| Goodput (TTFT and TPOT both met) | 99% | 98% | 97% | 98% |
+| EC transfer success (EPD only) | — | 99.95% | 99.95% | 99.95% |
+
+**SLA angle:** sell availability and latency **for a published media envelope**: item counts, maximum pixels, duration and bytes, formats, and the hosts you fetch from (ideally only your own upload bucket). Put these exclusions in writing: requests outside the envelope; customer-hosted URLs that are slow, unreachable or redirect; misuse of client-supplied `uuid`; and video beyond the published length. You can't promise latency for customer-hosted media at all, because their origin is part of your TTFT. Never put OCR or caption accuracy, cache hit rate, or a fixed tokens-per-image in a contract. Do commit to **stable preprocessing per model version**: the same `max_pixels` and processor config for the version's lifetime, with notice before any change that alters cost or outputs. Compute credits per tenant per month from the gateway SLI, and keep internal SLOs tighter than the SLA (99.9% vs 99.5%).
+
+**Alerting (multi-window burn rate, per modality class and per tier):**
+
+| Severity | Long / short window | Burn rate | Notes |
+|---|---|---|---|
+| Page | 1 h / 5 m | 14.4 | Per class. Separate budgets, so text never pages because images are slow |
+| Page | 6 h / 30 m | 6 | Image/document TTFT on premium tier; EC transfer failures in EPD |
+| Ticket | 1 d / 2 h | 3 | CPU throttling trend, token inflation, cache hit drop |
+| Ticket | 3 d / 6 h | 1 | Weekly budget review |
+
+```yaml
+# Sloth spec excerpt: TTFT SLO per modality class, generated from the media-envelope registry
+version: "prometheus/v1"
+service: "vlm"
+slos:
+  - name: "ttft-image-standard"
+    objective: 99
+    sli:
+      events:
+        error_query: sum(rate(mm_gateway_ttft_seconds_count{class="image"}[{{.window}}])) - sum(rate(mm_gateway_ttft_seconds_bucket{class="image",le="2.5"}[{{.window}}]))
+        total_query: sum(rate(mm_gateway_ttft_seconds_count{class="image"}[{{.window}}]))
+    alerting:
+      name: VLMImageTTFTBudgetBurn
+      page_alert: {labels: {severity: page}}
+      ticket_alert: {labels: {severity: ticket}}
+```
+
+**Toil & on-call signals:**
+- *Page* on per-class TTFT burn, EC transfer failure bursts in EPD, and engine crash loops that correlate with one media digest. Pull that request ID first, because it may be an exploit.
+- *Route to security, not SRE:* fetch attempts to private, link-local or metadata addresses at the egress proxy; redirect rejections from allowlisted hosts (a compromised or misused origin); decoder SIGSEGV/SIGABRT with a reproducible input; repeated `uuid` reuse across tenants; `*_embeds` or `mm_processor_kwargs` attempts at the edge; and any request to `/inference/v1/generate` from outside the cell.
+- *Ticket:* CPU throttling trending up; tokens per image drifting after a bundle change; processor-cache hit-rate drops (often just traffic mix); the encoder-to-PD ratio drifting from plan.
+- *Kill the toil:* keep one **media-envelope registry** per model version (classes, caps, hosts, `max_pixels`, frame and duration limits). Generate the gateway config, vLLM flags and env, VAP values, bench mix and Sloth specs from it, so a pixel-cap change is one reviewed diff, not five.
+
+**Failure signals:**
+- Image TTFT up with flat queue time: CPU or fetch.
+- Text TTFT up only when images spike: colocation interference.
+- ITL up on the image pool: prefill interference, so consider EPD.
+- 4xx up for one tenant: their origin redirects or got slow.
+- Prompt tokens per image up with no traffic change: the processor config drifted.
+- Encoder tier idle while PD is saturated, or the reverse: the E:PD ratio is wrong.
+
+## Interview soundbites
+
+- "A multimodal request uses three resources: API-server CPU for fetch, decode and preprocess, then the encoder GPU, then prefill and decode. I size and alert on each one separately. On one core, a 4K JPEG cost 77 ms to decode and about 300 ms to preprocess, and it turned into 10.5k tokens."
+- "Pixels are the cost knob. Qwen2.5-VL's default `max_pixels` makes a 12 MP photo 15,301 tokens. Capped at about 1 MP it's 1,230. In my worked cell, the 5% of traffic carrying 4K images used over half the encoder GPUs and preprocessing cores. The cap is a product decision because it costs OCR quality, so it lives in the media envelope, not in a flag someone tweaks."
+- "EPD isn't automatically better. vLLM's own numbers show 44–47% lower P90 TTFT at high concurrency and worse per-GPU throughput at low concurrency. I start with E+PD, route text past the encoder, and only split P and D when the interference shows up in ITL."
+- "Every multimodal cache is keyed by a media hash or a client `uuid`. A client-chosen key is a cross-tenant integrity bug, and vLLM had an engine crash from forged uuids. So my gateway HMACs the identity with the tenant key and sets `cache_salt`, and regulated tenants get their own process."
+- "`image_url` is SSRF. vLLM checks one hostname and follows redirects by default. In my lab, an allowlisted host's 302 handed back fake IMDS credentials. So: allowlist, redirects off, and an egress proxy that refuses private and metadata ranges after DNS resolution. Best of all, customers upload to my bucket, and that's the only host the engine fetches from."
+- "Default limits are generic. A 481 KB PNG decoded to 484 MB and passed both Pillow's and vLLM's defaults. I set the pixel and per-request decode limits from what the model keeps after resize, about 40× `max_pixels`, not 179 MP."
+- "Decoders are native code parsing hostile input in the process that holds my model, and vLLM had a JPEG2000-via-video RCE. I pin and patch Pillow, OpenCV and FFmpeg in the SBOM, disable modalities I don't serve, and put a sandboxed sanitizer that re-encodes media in front of the engine."
+- "The vision tower, projector, `preprocessor_config.json` and chat template are one signed bundle. A one-line processor-config change moves cost 12× and changes what the model sees, so it gets the same provenance and gates as the weights."
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/-WqJ8PbnFg8" title="vLLM Office Hours #19 - Multimodal LLMs With vLLM v1 - February 6, 2025" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=-WqJ8PbnFg8). Why watch: the vLLM team's office hours on how multimodal models work in the V1 engine. Watch it for the design behind this lesson's mechanics (encoder budget and cache, media-aware caching, input processing in the API server). It's from February 2025, so map names onto v0.34.0 (processor-cache flags, EPD), and trust the v0.34.0 source over the talk where they differ (Neural Magic channel).
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/glXOTyBfjS8" title="Roblox's Journey to Supporting Multimodality on vLLM | Ray Summit 2024" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=glXOTyBfjS8). Why watch: Roger Wang (Roblox) on the challenges of bringing multimodal models into vLLM, and the lessons learned in production (Ray Summit 2024, about 30 min). It's the origin story behind several flags in this lesson. Treat specific numbers in the talk as 2024-era (Anyscale channel).
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/eXlgMVAm28I" title="How H-Company Optimizes VLM Serving for Computer Use Agents With NVIDIA Dynamo" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=eXlgMVAm28I). Why watch: a 2026 session on deploying H-Company's Holo/Holotron computer-use models with NVIDIA Dynamo. That's screenshot-heavy VLM traffic from agents ([L55](/lessons/55-browser-computer-use-agent-infra)). Use it to practice reasoning about image-heavy request mixes and where disaggregated serving pays (NVIDIA Developer channel).
+
+## References
+
+- vLLM multimodal config at v0.34.0 (`--limit-mm-per-prompt`, `--enable-mm-embeds`, `--mm-processor-kwargs`, `--media-io-kwargs`, `--mm-processor-cache-gb` and `-type`, `--mm-hasher-algorithm`, `--mm-encoder-tp-mode`, `--mm-encoder-only`, `--skip-mm-profiling`, `--language-model-only`): https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/multimodal.py ; multimodal inputs guide (`uuid`, embeddings inputs): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/multimodal_inputs.md
+- vLLM media fetching and limits (`MediaConnector`, `--allowed-media-domains`, redirects, per-request budgets; `VLLM_MAX_IMAGE_PIXELS`, `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`, audio limits, `VLLM_MEDIA_LOADING_THREAD_COUNT`): https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/multimodal/media/connector.py , https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/connections.py , https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/envs.py
+- vLLM scheduler and encoder cache (`max_num_encoder_input_tokens`, `encoder_cache_size`, `disable_chunked_mm_input`): https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/scheduler.py and https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/core/encoder_cache_manager.py
+- vLLM optimization and memory docs (API server scale-out, processor cache sizing, encoder TP mode): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/configuration/optimization.md and https://github.com/vllm-project/vllm/blob/v0.34.0/docs/configuration/conserving_memory.md
+- vLLM encoder disaggregation (`--ec-transfer-config`, EC connectors, proxy examples): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/disagg_encoder.md , https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/mooncake_ec_connector_usage.md , https://github.com/vllm-project/vllm/tree/v0.34.0/examples/disaggregated/disaggregated_encoder
+- vLLM blog, "Encoder Disaggregation in vLLM: Scaling Multimodal Serving with EPD" (2026-11-11; metadata-only requests, MMEncoderModelRunner, Mooncake cross-encoder cache, GB200 results): https://vllm.ai/blog/2026-11-11-encoder-disaggregation-epd
+- vLLM security guide (multi-tenancy, `cache_salt` isn't an isolation boundary, media UUIDs, dev-mode endpoints, media fetching): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/usage/security.md
+- vLLM metrics (`vllm:mm_cache_queries`, `vllm:mm_cache_hits`, TTFT/ITL/queue histograms, `vllm:num_requests_waiting_by_reason`, `vllm:prompt_tokens_by_source`): https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/metrics/loggers.py
+- vLLM benchmark CLI (`random-mm` dataset): https://github.com/vllm-project/vllm/blob/v0.34.0/docs/benchmarking/cli.md
+- vLLM advisories: GHSA-4r2x-xpjr-7cvv (CVE-2026-22778), GHSA-qh4c-xf7m-gxfc, GHSA-v359-jj2v-j536, GHSA-5r3c-5x4v-8gjh, GHSA-p92p-rxj5-7p2x, GHSA-6757-hggm-hp2w, GHSA-ph72-cqr5-qpp7, GHSA-34qw-q2h2-jp3m, GHSA-gx7p-2j49-hfq4, GHSA-rh6f-3x46-j33q, GHSA-mm38-5g96-7j6x, GHSA-4hhp-h66f-j5j7, GHSA-m52c-39rh-f3gp, GHSA-hcwq-8wjf-3gcr, GHSA-r45p-7qwx-qwjw, GHSA-jcq2-4gch-5qhf, GHSA-99f2-hwrc-gvq8, GHSA-wv77-2vpf-vmmg, GHSA-mcmc-2m55-j8jj, GHSA-mrw7-hf4f-83pf, GHSA-vfp2-c8pq-v6h6: https://github.com/vllm-project/vllm/security/advisories
+- Pillow security advisories (13.0.0 fixes, incl. bundled libopenjp2): https://github.com/python-pillow/Pillow/security/advisories ; Pillow decompression-bomb protection (`Image.MAX_IMAGE_PIXELS`): https://pillow.readthedocs.io/en/stable/reference/Image.html
+- SGLang v0.5.23 multimodal and EPD args (`--encoder-only`, `--language-only`, `--encoder-transfer-backend`, `--allowed-media-domains`, `--media-url-max-file-size-mb`, `--limit-mm-data-per-request`): https://github.com/sgl-project/sglang/tree/v0.5.23/python/sglang/srt/arg_groups/fields ; encoder metrics: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/observability/metrics_collector.py ; media loader: https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/utils/common.py
+- Qwen2.5-VL-7B-Instruct (`config.json`, `preprocessor_config.json`: patch 14, merge 2, `max_pixels`): https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct ; Whisper large-v3 feature extractor: https://huggingface.co/openai/whisper-large-v3
+- Kubernetes ValidatingAdmissionPolicy: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/ ; NetworkPolicy: https://kubernetes.io/docs/concepts/services-networking/network-policies/ ; Sloth: https://sloth.dev/
+- Google SRE workbook, alerting on SLOs (multi-window burn rates): https://sre.google/workbook/alerting-on-slos/
+- GPU perf engineering resources (curriculum fuel): https://github.com/wafer-ai/gpu-perf-engineering-resources
+- Related lessons: [L76 embedding & reranker fleets](/lessons/76-embedding-reranker-retrieval-serving-fleets), [L75 structured outputs & tool calling](/lessons/75-structured-outputs-tool-calling-platform), [L74 multi-LoRA serving](/lessons/74-multi-lora-adapter-serving-platform), [L73 quantized & speculative serving](/lessons/73-quantized-speculative-serving-platform), [L71 rack-scale disaggregated inference](/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep), [L68 K8s 1.36–1.38 (ImageVolume, VAP)](/lessons/68-k8s-136-138-gpu-ai-platforms), [L55 browser & computer-use agent infra](/lessons/55-browser-computer-use-agent-infra), [L54 sandboxed execution](/lessons/54-sandboxed-agent-execution-scale), [L50 SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L48 workload identity, secrets & PKI](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L46 GPU cluster networking](/lessons/46-gpu-cluster-networking-fleet-scale), [L27 weight registries](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L22 prefill/decode disaggregation](/lessons/22-prefill-decode-disagg-moe-serving), [L21 serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L14 inference deploy hardening](/lessons/14-ml-inference-training-deploy-hardening), [L13 weights hardening](/lessons/13-ml-weights-checkpoint-hardening), [L12 node & supply-chain hardening](/lessons/12-node-container-hardening-supply-chain), [L11 admission & RBAC](/lessons/11-cluster-security-pss-admission-rbac), [L9 NetworkPolicy](/lessons/09-networkpolicy-multi-nic-sflow), [SRE playbook](/sre-slis-slos-slas)
+
+> **Not verified (treat as open questions):** no vLLM or SGLang server ran here, and no GPU, so engine behavior (encoder scheduling, cache eviction, EC transfer, metrics) comes from reading source at the tags above. The EPD throughput and TTFT numbers are vLLM's published results on their hardware, not reproduced. Encoder and prefill FLOPs in `mm_capacity.py` are analytic (2 × params × tokens plus attention terms) with an **assumed** 400 TFLOP/s effective and 2,500 decode tok/s per GPU. Replace both with `vllm bench serve --dataset-name random-mm` numbers on your hardware. Preprocessing CPU was measured on one 8-vCPU box with one thread per image. Production CPUs, the processor's threading and `--image-processor-backend` choices will move it. The SSRF test used vLLM's allowlist function and aiohttp against two local servers, not a running vLLM. SGLang's local-file read and Nano-Nemotron pixel-guard behavior come from reading source, not exploitation. The VAP ran with no kubelet or engine and parses flags from argv only. `mm_gateway_*`, `mm_media_rejections_total`, `mm_goodput_requests_total` and the `class`/`pool` labels are this lesson's proposal, not an existing exporter.
+
+## Quick self-check
+
+1. Name the three resources a multimodal request uses in vLLM, and say which process or device each one runs in.
+2. Why can TTFT rise while `vllm:request_queue_time_seconds` stays flat on an image pool, and what do you check next?
+3. How many tokens does a 1920×1080 image become in Qwen2.5-VL, and how does `max_pixels` change the answer for a 12 MP photo?
+4. Why are the encoder compute budget and the encoder cache in vLLM tied to `--max-num-batched-tokens`, and what fails if you set that too low with `disable_chunked_mm_input`?
+5. What does `--mm-processor-cache-gb 4` cost in host RAM with 4 API servers and DP 8, and why?
+6. When does EPD lose to a colocated pool, according to vLLM's own results?
+7. What happens to a metadata-only request if the EC transfer fails, and what does that imply for upgrades?
+8. List the four multimodal caches, and explain why a client-supplied `uuid` is dangerous in each.
+9. Walk through the redirect SSRF from the lab, and the three controls that stop it.
+10. Why does a 481 KB PNG pass both Pillow's and vLLM's default limits, and what would you set instead?
+11. Why is `--enable-mm-embeds` an exception-path flag, and how should embeddings reach PD in EPD?
+12. What belongs in a VLM's signed serving bundle beyond the LLM weights, and why is `preprocessor_config.json` security-relevant?
+13. Write a per-modality TTFT SLO and its burn-rate alert. What belongs in the SLA's media envelope and exclusions?
+
+## Next
+
+**Lesson 78:** realtime speech and voice serving as a platform product. Topics: streaming ASR/TTS and realtime APIs (WebSocket/WebRTC), per-stream capacity and session affinity, barge-in and end-of-turn latency budgets as SLOs, audio-specific autoscaling, and securing live audio streams (auth, recording retention, voice-cloning abuse).
