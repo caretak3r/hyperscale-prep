@@ -1,0 +1,651 @@
+# Lesson 78 — Realtime speech and voice serving as a platform product: streaming ASR/TTS and realtime APIs (WebSocket/WebRTC), per-stream capacity and session affinity, barge-in and end-of-turn latency budgets as SLOs, audio-specific autoscaling, and securing live audio streams
+
+*2026-12-01*
+
+[Lesson 77](/lessons/77-multimodal-serving-platform) treated audio as one more media item on a request: a clip comes in, gets decoded and encoded, and tokens come back. Realtime voice turns that inside out. The unit of work is a **live stream** that lasts minutes, holds capacity on several tiers at once (a media server, an agent worker, a streaming ASR slot, an LLM sequence per turn, a TTS stream), and is judged by one thing the caller actually perceives: **the silence between when they stop talking and when they hear the agent**, plus how fast the agent shuts up when they interrupt. Request-per-second autoscaling, round-robin load balancing, 30-second pod termination and "TTFT p95" all quietly break. This lesson covers the platform view: transports and where each belongs, per-stream capacity and session affinity, turn and barge-in latency budgets as SLOs, autoscaling and draining for long sessions, and securing live audio (stream auth, media encryption, TURN, recordings, and voice-cloning abuse).
+
+> **What's verified here (2026-12-01).** Versions come from GitHub releases: vLLM **v0.34.0** (latest), vLLM-Omni **v0.34.0**, LiveKit server **v1.13.11**, LiveKit Agents **1.9.0** (Python), Pipecat **v1.17.0**, coturn **4.19.2**. Behavior comes from source at those tags: vLLM `vllm/entrypoints/speech_to_text/realtime/{api_router,connection,metrics}.py`, `vllm/entrypoints/serve/middleware/authenticate.py`, `vllm/envs.py`, `docs/usage/security.md`; LiveKit `config-sample.yaml` and `pkg/telemetry/prometheus/{packets,rooms}.go`; LiveKit Agents `worker.py` and `metrics/base.py`; vLLM-Omni `docs/serving/speech_api.md` and `realtime_openai_duplex_api.md`. Vendor and model numbers (NVIDIA Nemotron ASR, Kyutai, Smart Turn, OpenAI Realtime limits) come from their docs, model cards and READMEs and are labeled as theirs. Advisories come from the GitHub security-advisory API (vllm-project/vllm: 129 published, 13 audio-related; coturn/coturn: 22). **Tests on this box (8 vCPU, CPU only):** `voice_lab.py` timed Silero VAD (ONNX, onnxruntime 1.32.0), measured base64-PCM-in-JSON framing against Opus/SRTP, ran a **uvicorn stub that reproduces vLLM v0.34.0's `/v1/realtime` append path** (not vLLM itself) to test faster-than-real-time ingestion and message limits, and ran a 200,000-turn Monte Carlo of the turn-latency budget with **assumed** component latencies. `voice_capacity.py` is arithmetic over published and assumed inputs, each labeled. The 12-rule ValidatingAdmissionPolicy ran against a real **kube-apiserver v1.37.3** (etcd v3.7.4, server-side dry run). **Not run:** any GPU, any ASR/TTS/LLM model, a real vLLM server, LiveKit, coturn or a WebRTC stack.
+
+## What interviewers are really probing
+
+- **Do you size in streams, not requests?** A live session holds a slot on every tier for its whole life: an SFU connection, an agent job, an ASR stream (a long-lived engine request in vLLM's `/v1/realtime`), and a TTS stream while the agent talks. Capacity is Little's law: 1,500 calls/min × 4 min = **6,000 concurrent sessions**. Streaming ASR capacity is "streams per GPU at a chunk size". NVIDIA's Nemotron 3.5 ASR card says an H100 holds **240** streams at 80 ms chunks and **2,400** at 1,120 ms. So the latency mode alone is a **9×** difference in ASR GPUs for the same traffic (36 vs 4 in the worked cell).
+- **Can you budget the silence?** The SLO is end of user turn → first agent audio byte. In my Monte Carlo (assumed inputs), p50 was **921 ms** and p95 **1,461 ms**, while the sum of the components' p95s was **1,842 ms**, so budgeting by adding p95s overspends. LLM TTFT carried **76%** of the variance. A turn model that wrongly says "not finished" on 2% of turns (3 s fallback) leaves p95 almost unchanged but moves p99 from **1.9 s to 3.7 s** of dead air. Your SLO has to see the tail.
+- **Do you know where each transport belongs?** WebRTC (Opus over DTLS-SRTP, UDP, jitter buffer, ICE/TURN) is for the client's last mile. WebSocket and gRPC are for server-to-server hops inside the cell. Over TCP, a lost packet stalls everything behind it, and base64 PCM16 in JSON is about **362 kbps** per stream against about **52 kbps** for Opus over SRTP: 2.17 Gbps vs 0.31 Gbps of uplink at 6,000 sessions.
+- **Can you autoscale and roll out without hanging up on people?** CPU and GPU utilization lag and lie for streaming workloads. Scale on **slots in use vs slots available**, keep headroom for the ramp × provisioning lead time (13% in the worked cell), and drain: LiveKit's Helm chart sets a 5-hour termination grace, and LiveKit Agents drain for up to an hour by default. A rolling update that waits out a 25-minute p99 call per wave takes **100 minutes** for 4 waves. Kill pods early instead, and dropped calls show up in the SLO.
+- **Do you treat a live voice as identity and PII?** Engine keys never reach the browser; clients get short-lived, scoped tokens (OpenAI `ek_` client secrets, LiveKit JWTs, TURN REST credentials). TURN is an authenticated SSRF primitive (coturn has had several peer-ACL bypasses in 2026). Recordings and transcripts carry voiceprints and need consent, per-tenant keys and short retention. TTS that can clone a voice from a 10-second sample is an impersonation tool: consent, per-tenant voice registries, watermarking, and the legal backdrop (FCC TCPA ruling on AI voices; EU AI Act Article 50 marking, in force for new systems since 2 Aug 2026 and for systems already on the market from **2 Dec 2026**).
+
+## Core diagram
+
+![Realtime speech and voice serving as a platform product. Top row, the live path: the caller (browser, mobile or SIP) sends Opus in 20 ms frames over WebRTC with mandatory DTLS-SRTP and ICE/STUN/TURN, or uses WebSocket for server-to-server; the token is ephemeral and scoped, minted by the backend, never the engine key. The edge has a token service and the SFU/TURN tier: OpenAI ek_ client secrets (10 s to 2 h, default 600 s), LiveKit JWTs (default 6 h, set 10 min), TURN REST HMAC credentials (LiveKit TTL 300 s); LiveKit runs with host networking on UDP 50000-60000, one pod per node, 5 h termination grace; TURN relay is an SSRF primitive so deny RFC1918, IPv4-mapped IPv6 and metadata and run coturn 4.17.0 or later; sessions are pinned to one SFU and one agent; metrics livekit_jitter_us and packet_loss. The agent worker runs one job per session (LiveKit Agents 1.9.0 or Pipecat 1.17.0) with VAD on CPU per stream (lab: Silero 0.074 ms per 32 ms chunk, about 2.3 cores per 1,000 streams), turn detection from VAD stop plus a turn model, and barge-in that cancels LLM and TTS, flushes the client buffer and truncates unheard audio. The model tiers on GPU cells: ASR streams through vLLM /v1/realtime (Voxtral Realtime) or Riva/NIM gRPC; NVIDIA's Nemotron 3.5 cache-aware model holds 240 streams per H100 at 80 ms chunks and 2,400 at 1,120 ms; LLM TTFT dominates; TTS streams through vLLM-Omni; full-duplex speech-to-speech such as Moshi at about 200 ms on an L4 and OpenAI gpt-realtime over WebRTC or SIP. Recording, transcripts and consent: voiceprints and PII, opt-in, per-tenant bucket and KMS key, retention limits, redaction, output watermarking, EU AI Act Article 50(2) marking, verified consent for clones. Middle row: the turn budget Monte Carlo (p50 921 ms, p95 1,461 ms, sum of p95s 1,842 ms, LLM TTFT 76 percent of variance, a 2 percent false-incomplete rate moves p99 from 1,868 to 3,720 ms); per-stream capacity (6,000 sessions; ASR 36 H100 at 80 ms chunks vs 4 at 1,120 ms; TTS 63 GPUs pooled vs 179 if every session holds a slot; LLM 17 GPUs; uplink 2.17 Gbps WebSocket PCM vs 0.31 Gbps Opus; 13 percent ramp headroom; 100-minute rollout); vLLM v0.34.0 /v1/realtime behaviour (Bearer auth on the upgrade, unbounded queue, a per-message cap that compares samples to 25, uvicorn 16 MiB message limit, the stub accepted 600 s of audio in 0.66 s, a pacing guard closed the socket at 2.0 s); voice SLIs. Bottom row: security and hardening, and example SLOs, SLA scope and alerting](/realtime-speech-voice-serving.png)
+
+**How to read it.** The top row is one live session, left to right, and the purple line back to the caller is the agent's voice. Every box in that row holds state for the whole call, which is why affinity, draining and slot-based scaling matter. The **red edge box** is where identity lives: the token service and the media server, including TURN, which is the network's most exposed relay. The **orange agent box** runs on CPU and owns turn-taking: VAD, the turn model and barge-in. The **purple GPU tiers** are streaming engines whose capacity is a slot count at a chunk size. The **green box** is everything that outlives the call: recordings, transcripts and cloned voices. The middle row holds the numbers that drive the SLOs and the sizing, and the bottom row is the security and SLO material interviewers push on.
+
+```mermaid
+flowchart LR
+  CL(["Caller<br/>browser / mobile / SIP"])
+  subgraph EDGE["Edge"]
+    TOK["Token service<br/>ephemeral, scoped, minutes"]
+    SFU["SFU + TURN<br/>DTLS-SRTP, UDP range<br/>hostNetwork, drain 5 h"]
+  end
+  subgraph CELL["GPU cell"]
+    AG["Agent worker<br/>VAD + turn model<br/>barge-in cancel"]
+    ASR["Streaming ASR<br/>slots x chunk size"]
+    LLM["LLM<br/>TTFT per turn"]
+    TTS["Streaming TTS<br/>RTF below 1"]
+  end
+  REC[("Recordings + transcripts<br/>consent, KMS, retention")]
+  CL -->|"1 get token"| TOK
+  CL -->|"2 Opus over SRTP"| SFU
+  SFU -->|"audio track"| AG
+  AG -->|"PCM over WS or gRPC"| ASR
+  ASR -->|"partials + final"| AG
+  AG -->|"turn text"| LLM
+  LLM -->|"tokens"| TTS
+  TTS -->|"PCM chunks"| AG
+  AG -->|"agent audio"| SFU
+  SFU -->|"Opus"| CL
+  AG -.->|"opt-in only"| REC
+```
+
+## Idiosyncrasies / operator depth
+
+### One session holds five kinds of capacity at once
+
+| Tier | What one session holds | For how long | Scale signal | Typical failure |
+|---|---|---|---|---|
+| SFU / media server (LiveKit) | a peer connection, UDP ports, jitter buffers, maybe a TURN allocation | whole call | connections and packets per node, egress bandwidth | node restart drops every call on it; NAT or firewall kills UDP |
+| Agent worker (LiveKit Agents, Pipecat) | one job or process per session: VAD, turn model, context, tool calls | whole call | jobs per worker vs a count-based `load_fnc` | CPU-based load hides a hung job; 30 s grace cuts calls |
+| Streaming ASR | one stream slot (a long-lived engine request in vLLM `/v1/realtime`) | whole call, or each user turn | slots in use vs slots per GPU at the chunk size | latency drift as slots fill; orphaned requests after disconnects |
+| LLM | one sequence per user turn | about a second per turn | TTFT, queue time, running sequences | TTFT tail = dead air; long contexts grow every turn |
+| Streaming TTS | one stream while the agent speaks; some servers hold it for the session | per utterance (or session) | concurrent streams, real-time factor | RTF above 1 = audible gaps; slot-per-session triples GPUs |
+
+Two things follow. First, **affinity is mandatory, not an optimization.** All the state above (jitter buffers, VAD state, the ASR encoder cache, the conversation context) lives in specific processes, so the session is pinned from setup to hang-up, and a load balancer that rebalances mid-call breaks it. Second, **"idle" is a lie.** A session in which nobody is talking still holds an SFU connection, an agent job and, often, an ASR slot.
+
+The vLLM source shows the slot semantics directly. `RealtimeConnection.cleanup()` in v0.34.0 aborts the engine request on disconnect with this comment: cancelling the asyncio task alone "does NOT abort the underlying engine request: a request parked in the VAD-waiting state keeps occupying a slot and generating into a now dead websocket (an orphaned request that never frees and starves other streams)." A realtime ASR session is a running request for as long as the socket is open, so `--max-num-seqs` is your stream-slot count, and a leaked slot is a capacity leak, not just a memory leak.
+
+### Transports: WebRTC for the last mile, WebSocket or gRPC inside
+
+| Hop | Transport | Why | Watch out for |
+|---|---|---|---|
+| Browser/mobile ↔ edge | **WebRTC** (Opus in 20 ms RTP packets, DTLS-SRTP, ICE/STUN/TURN) | UDP: late packets are dropped and concealed instead of stalling; jitter buffer, echo cancellation and AGC in the client stack | NAT traversal needs TURN (UDP 3478, TLS 5349 or 443); UDP blocked on corporate networks |
+| Phone ↔ edge | SIP/RTP to a SIP gateway (LiveKit SIP, Twilio, OpenAI Realtime SIP) | PSTN reality | carrier leg latency and codecs (G.711) you don't control |
+| Agent ↔ ASR/TTS | **WebSocket** or **gRPC** streaming | in-cell, low loss, simple framing | TCP head-of-line blocking; message-size limits; base64 overhead |
+| Server ↔ OpenAI Realtime | WebSocket, or a **sideband** WebSocket (`?call_id=`) next to the client's WebRTC call | keep tools, instructions and secrets server-side | session limit of 60 minutes (OpenAI docs) |
+
+The "Your realtime AI is ngmi" talk (Watch section) states the rule plainly: WebSockets for prototypes and server-to-server, WebRTC for audio from web and native clients. My framing measurement shows the bandwidth side of it:
+
+| Framing (one 16 kHz mono stream) | Message | Wire rate | Python parse cost (json + base64 + int16→float32) |
+|---|---|---|---|
+| WS JSON, base64 PCM16, 20 ms chunks | 906 B | **362 kbps** | 4.8 µs/msg ≈ 0.24 cores per 1,000 streams |
+| WS JSON, 100 ms chunks | 4,318 B | 345 kbps | 13.4 µs/msg ≈ 0.13 cores per 1,000 streams |
+| Raw PCM16 | — | 256 kbps | — |
+| Opus 32 kbps over SRTP, 20 ms (RTP 12 + UDP 8 + IPv4 20 + SRTP tag 10 B) | 130 B packet | **52 kbps** | decoded in the media stack |
+
+Parsing is cheap. Bandwidth isn't: at 6,000 sessions, PCM-in-JSON uplink is **2.17 Gbps** against **0.31 Gbps** for Opus. Keep PCM inside the cell, next to the GPU, and keep Opus on the WAN.
+
+### Turn-taking: where the silence goes
+
+End of turn is a decision, not an event. Every stack layers a cheap **VAD** (is there speech?) under a **turn decision** (is the person done?):
+
+- **Pipecat:** Silero VAD reports a stop after `stop_secs` (default **0.2 s**). With the Smart Turn analyzer, the turn model runs while STT finalizes, and Pipecat's docs say the fallback timer is an absolute deadline (end of speech + the STT service's p99), so VAD and turn-model time don't stack. If Smart Turn says "incomplete", `SmartTurnParams.stop_secs` (default **3.0 s**) forces the turn closed. `SpeechTimeoutUserTurnStopStrategy` instead waits `stop_secs` + `user_speech_timeout` (default **0.8 s**). Smart Turn v3 runs in about 12 ms on a modern CPU and about 65 ms on a Pipecat Cloud 1x instance (Daily's numbers).
+- **LiveKit Agents:** endpointing waits between `min_delay` **0.5 s** and `max_delay` **3.0 s** by default, or **0.3 / 2.5 s** with the multimodal `TurnDetector`. That detector reads the agent's last message plus the user's audio. The full `v1` runs on LiveKit Inference, `v1-mini` runs locally on CPU, and if the model doesn't answer within about a second the turn is committed anyway.
+- **OpenAI Realtime:** `turn_detection.type` is `server_vad` (`threshold`, `prefix_padding_ms`, `silence_duration_ms`) or `semantic_vad` with `eagerness` `low|medium|high|auto`. For WebRTC sessions, interruption and truncation of unplayed audio are handled server-side.
+- **Full-duplex models** (Kyutai Moshi) model both speakers' audio streams at once, so there's no explicit end-of-turn step. Kyutai quotes a theoretical latency of 160 ms (80 ms Mimi frame + 80 ms acoustic delay) and about 200 ms in practice on an L4. Kyutai's cascaded STT has its own semantic VAD.
+
+`voice_lab.py` part D: 200,000 simulated turns. The VAD stop window (200 ms) is a documented default; every other component is an **assumption**, given as p50/p95 for a lognormal:
+
+```text
+component (ms)             p50   p95     notes
+uplink net + jitter buf     40    90     ASSUME
+VAD stop window            200   200     Pipecat VAD stop_secs default
+turn model                  15    60     ASSUME (Smart Turn v3 ~12-65 ms on CPU per Daily); runs in parallel with ->
+ASR finalization           150   349     ASSUME
+LLM TTFT                   300   795     ASSUME
+TTS time to first audio    120   298     ASSUME
+downlink net + playout      50   110     ASSUME
+---------------------------------------------------------------
+end of turn -> first audio: p50 921, p95 1,461, p99 1,868     (sum of component p95s: 1,842)
+share of variance: LLM TTFT 0.76, ASR 0.12, TTS 0.10, network 0.02
+2% of turns misjudged 'incomplete' (+2.8 s to the 3 s fallback): p50 927, p95 1,576, p99 3,720
+```
+
+Three lessons. (1) The budget you give each tier comes from the distribution of the sum, not from adding p95s, which overspends by about 400 ms here. (2) The LLM tail owns most of the variance, so put the LLM next to the agent ([L24](/lessons/24-multi-cluster-inference-routing-capacity)), keep prompts short and prefix-cached ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)), and give voice its own priority class. (3) Turn-detector errors don't move the median. They create a **p99 cliff** of dead air, and callers react by saying "hello?", which starts a new turn. Track the fallback rate as an SLI.
+
+### Barge-in: stopping is a distributed cancel
+
+When the user talks over the agent, four things must happen fast: detect real speech (not a cough, not "uh-huh"), cancel LLM generation, stop TTS, and **flush audio already queued downstream**. The last step is the one people miss. A TTS engine running at 3× real time can push several seconds of audio into SFU and client buffers. If you only stop generation, the caller keeps hearing the agent.
+
+- **OpenAI Realtime over WebRTC:** the server owns the output buffer. A VAD interruption cancels the response and truncates unplayed audio. For a manual stop, send `response.cancel`, then `output_audio_buffer.clear`. Over **WebSocket**, the client owns playback and must send `conversation.item.truncate` with `audio_end_ms`, so that the model's context matches what the user actually heard.
+- **LiveKit Agents:** adaptive interruption handling (a barge-in model that separates real interruptions from backchannels like "uh-huh"; Python SDK ≥ 1.5.0) is the default on LiveKit Cloud. Self-hosted agents need `interruption={"mode": "adaptive"}`, which authenticates to LiveKit Cloud with the project key, otherwise the mode is `"vad"`.
+- **Platform rule:** pace TTS output close to real time once the first second is buffered, so a cancel has little to flush. Measure barge-in from the user's speech onset to the last agent audio packet **leaving the SFU**, not to "cancel called".
+
+### Streaming ASR engines: capacity is a slot count at a chunk size
+
+- **Cache-aware streaming** (NVIDIA Nemotron Speech / 3.5 ASR, FastConformer-RNNT) keeps encoder state per stream and processes each frame once. "Buffered" streaming re-encodes overlapping windows. NVIDIA's numbers on one H100: Nemotron 3.5 holds **240** streams at 80 ms chunks vs **14** for buffered Parakeet RNNT 1.1B, and **2,400 vs 400** at 1,120 ms. The English model holds **560** at 320 ms (blog), and Modal measured a stable **182 ms** median delay with 127 WebSocket clients at the 560 ms mode. The chunk size is chosen at runtime (80/160/320/560/1,120 ms), which makes latency a per-tier product decision.
+- **NVIDIA Speech NIM** (Nemotron ASR Streaming) serves gRPC `StreamingRecognize` on 50051 and a realtime WebSocket. Profiles are picked by `NIM_TAGS_SELECTOR` with batch sizes 32/128/512, and the docs say `batch_size=512` on a 48 GB-class GPU "supports up to 4096 concurrent pipeline streams". That's a static slot count you configure, not something autoscaling discovers.
+- **Kyutai STT** (delayed streams modeling): the Rust server batches a fixed number of streams. Kyutai says a batch size of 64 works on an L40S at 3× real time, and an H100 "can process 400 streams in real-time". `stt-1b-en_fr` adds 0.5 s of delay and `stt-2.6b-en` 2.5 s: model choice sets a latency floor.
+- **vLLM `/v1/realtime`** (merged January 2026 for Voxtral Realtime): base64 PCM16 at 16 kHz mono in `input_audio_buffer.append`, `transcription.delta` out. The protocol needs an opening `input_audio_buffer.commit` **before** audio. BigBlueButton's integration found that without it, the server "silently buffers everything and batch-transcribes on the closing commit". Metrics are generic WebSocket ones: `vllm:websocket_connections_active`, `vllm:websocket_connections_total`, `vllm:websocket_connection_duration_seconds`.
+
+### Streaming TTS and speech-to-speech
+
+- **vLLM-Omni** serves `POST /v1/audio/speech` (with `stream=true` and `stream_format="audio"` + `response_format="pcm"` for raw 24 kHz PCM) and a WebSocket `/v1/audio/speech/stream` that takes text incrementally, which is what an LLM token stream needs. Its docs say a raw audio stream "sends its headers before generation ends", so truncation can't be flagged there. Use SSE or a non-streaming call to detect it. Voice cloning (`ref_audio` + `ref_text`, or uploaded voices via `POST /v1/audio/voices`) is covered under Security.
+- **The TTS SLIs** are time to first audio (TTFA) and real-time factor (RTF = compute time ÷ audio time). RTF must stay below 1 for every stream at peak concurrency, or playback gaps appear. Batching more streams per GPU raises throughput until per-stream RTF crosses 1. That point, with a safety margin, is the slot count.
+- **Speech-to-speech** (OpenAI `gpt-realtime`, Moshi, Qwen3-Omni through vLLM-Omni's `/v1/realtime`) collapses ASR/LLM/TTS into one model and one slot. That's lower latency and fewer tiers, but you lose the transcript-level control points (guardrails on text, per-tier scaling, swapping the TTS voice) and must build turn-taking, moderation and observability around a black box.
+
+### Session affinity, draining and autoscaling
+
+- **Media tier:** LiveKit needs host networking (one pod per node, UDP 50000–60000 by default, TCP 7881), doesn't support private clusters with extra NAT layers, and its Helm chart sets `terminationGracePeriodSeconds` to **5 hours** so a node drains its rooms before shutdown. Rooms are pinned to a node, so scale-in means "stop accepting new rooms, wait".
+- **Agent tier:** LiveKit dispatches jobs round-robin and a worker declines when `load_fnc` exceeds `load_threshold`. The defaults are 5-second average CPU and **0.7**. CPU is a poor proxy for "can take another call", so use a count-based load function and scale the Deployment on the same number. On SIGTERM a worker stops taking jobs and drains for up to `drain_timeout`, which defaults to **3,600 s** in the Python SDK (`DRAIN_TIMEOUT = 3600`). Set `terminationGracePeriodSeconds` above it.
+- **GPU tiers:** scale on **slots in use ÷ slots configured**. GPU utilization stays high even when there's spare stream capacity, because batched streaming kernels keep the GPU busy. Headroom = ramp rate × lead time. In the worked cell, +100 sessions/min × 8 min (node + image + weights + warmup) = **800 sessions = 13%** spare at peak. Scale-to-zero ([L28](/lessons/28-inference-autoscaling-scale-to-zero)) doesn't fit: the first caller of the morning hears the cold start.
+- **Rollouts:** with 36 ASR pods, `maxSurge` 25% gives 4 waves. If each wave waits out a 25-minute p99 call, the rollout takes **100 minutes**. Choices: accept it (make the deploy pipeline async), shorten sessions (OpenAI caps at 60 minutes), or let the client reconnect and resume with saved context, and count the reconnects against the drop SLO.
+
+## Concrete commands & config
+
+### Streaming ASR on vLLM v0.34.0 (`/v1/realtime`)
+
+```bash
+# Weights from a digest-pinned read-only image volume; key from a Secret; no hub access at runtime (L27, L68).
+export HF_HUB_OFFLINE=1          # VLLM_API_KEY comes from secretKeyRef in the pod spec
+vllm serve /models/voxtral-mini-4b-realtime --served-model-name asr-rt-v1 \
+  --enforce-eager --max-num-seqs 128      # max-num-seqs = concurrent stream slots (one engine request per live session)
+# Audio limits that also apply to this path (defaults shown in vllm/envs.py):
+#   VLLM_MAX_AUDIO_CLIP_FILESIZE_MB=25 (per append it is compared against samples / 1024**2, see the lab)
+#   VLLM_MAX_AUDIO_DECODE_DURATION_S=600, VLLM_MAX_AUDIO_DECODE_BYTES=268435456 (file/URL decode paths)
+```
+
+```python
+# Server-side client (agent -> ASR). The opening commit matters: without it the server buffers until the final commit.
+import asyncio, base64, json, websockets
+async def stream(pcm_chunks, key):
+    async with websockets.connect("wss://asr.voice.internal/v1/realtime",
+                                  additional_headers={"Authorization": f"Bearer {key}"}) as ws:
+        assert json.loads(await ws.recv())["type"] == "session.created"
+        await ws.send(json.dumps({"type": "session.update", "model": "asr-rt-v1"}))
+        await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))          # start streaming
+        for chunk in pcm_chunks:                                                   # 16 kHz mono PCM16, ~20-100 ms each
+            await ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                      "audio": base64.b64encode(chunk).decode()}))
+        await ws.send(json.dumps({"type": "input_audio_buffer.commit", "final": True}))
+# Read transcription.delta / transcription.done on a concurrent task, not after the send loop.
+```
+
+### NVIDIA Speech NIM (Nemotron ASR Streaming), gRPC and realtime WebSocket
+
+```bash
+docker run --rm --runtime=nvidia --gpus '"device=0"' --shm-size=8GB \
+  -e NGC_API_KEY -e NIM_HTTP_API_PORT=9000 -e NIM_GRPC_API_PORT=50051 \
+  -e NIM_TAGS_SELECTOR="name=nemotron-asr-streaming,type=en-US,batch_size=128" \
+  -p 9000:9000 -p 50051:50051 nvcr.io/nim/nvidia/nemotron-asr-streaming:<pinned-tag>
+# batch_size profile (32/128/512) = the slot ceiling you capacity-plan against. In Kubernetes, pin by digest,
+# pull through your registry mirror, and keep NGC_API_KEY out of the serving pod (pre-hydrate the model cache).
+```
+
+### Streaming TTS on vLLM-Omni
+
+```bash
+VLLM_OMNI_SPEAKER_REGISTRATION_POLICY=immutable \
+vllm serve /models/qwen3-tts-customvoice --omni --port 8091     # follow the recipe's --deploy-config for stages
+
+curl -sN http://tts.voice.internal:8091/v1/audio/speech -H "Authorization: Bearer $TTS_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Your order ships Tuesday.","voice":"vivian","stream":true,"stream_format":"audio","response_format":"pcm"}' \
+  > out.pcm      # 24 kHz mono s16le; raw streams can't flag truncation (use SSE or non-streaming to detect it)
+# Incremental text from the LLM: WebSocket /v1/audio/speech/stream (one stream parser per synthesis request).
+```
+
+### Minting client credentials (the backend holds the real keys)
+
+```bash
+# OpenAI Realtime: ephemeral client secret (ek_...), 10-7200 s, default 600. Bind the session config server-side.
+curl -s https://api.openai.com/v1/realtime/client_secrets -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "OpenAI-Safety-Identifier: $(printf %s "$USER_ID" | sha256sum | cut -c1-64)" -H 'Content-Type: application/json' \
+  -d '{"expires_after":{"anchor":"created_at","seconds":60},
+       "session":{"type":"realtime","model":"gpt-realtime","audio":{"input":{"turn_detection":{"type":"semantic_vad"}}}}}'
+# Note: the docs say config attached to a client secret "can also be overridden by the client connection".
+# Anything that must not change (tools, instructions) belongs on a server-side sideband connection (?call_id=...).
+```
+
+```python
+# LiveKit: room-scoped JWT, 10 minutes, subscribe+publish audio only; the agent is dispatched by the server, not the client.
+from datetime import timedelta
+from livekit import api
+tok = (api.AccessToken(LK_KEY, LK_SECRET).with_identity(user_id).with_ttl(timedelta(minutes=10))   # SDK default: 6 h
+       .with_grants(api.VideoGrants(room_join=True, room=room, can_publish=True, can_subscribe=True,
+                                    can_publish_sources=["microphone"], can_publish_data=False)))
+jwt = tok.to_jwt()
+
+# TURN REST credentials (coturn use-auth-secret): username "<expiry>:<user>", password = base64(HMAC-SHA1(secret, username))
+import base64, hashlib, hmac, time
+def turn_creds(user_id, secret, ttl=300):
+    username = f"{int(time.time()) + ttl}:{user_id}"
+    return username, base64.b64encode(hmac.new(secret, username.encode(), hashlib.sha1).digest()).decode()
+```
+
+### Media server: LiveKit config that matters for security and capacity
+
+```yaml
+# livekit.yaml (v1.13.11 keys; see config-sample.yaml)
+rtc:
+  port_range_start: 50000
+  port_range_end: 60000
+  tcp_port: 7881
+  use_external_ip: true
+turn:
+  enabled: true
+  domain: turn.voice.example.com
+  tls_port: 5349                     # 443 behind an L4 LB for locked-down networks
+  udp_port: 3478
+  ttl_seconds: 300                   # default 300; capped at 86400
+  per_user_relay_allocation_limit: 12   # default 12; stops one credential exhausting relay ports
+  # restricted peers (loopback, link-local, private, multicast, unspecified) are denied by default;
+  # keep allow_restricted_peer_cidrs empty and add explicit deny_peer_cidrs for your VPC ranges:
+  deny_peer_cidrs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
+```
+
+```ini
+# coturn >= 4.17.0 (2026 advisories below). Ephemeral creds, no loopback/private/metadata peers, quotas.
+use-auth-secret
+static-auth-secret=<from a secret store, rotated>
+realm=turn.voice.example.com
+no-multicast-peers
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+user-quota=12
+total-quota=20000
+no-tcp-relay                       # unless you need RFC 6062 TCP relay (GHSA-2x4g)
+no-cli
+```
+
+### Agent workers: count-based load, drain longer than the longest call
+
+```python
+# LiveKit Agents 1.9.0 (Python). Default load_fnc = 5 s average CPU, load_threshold = 0.7, drain_timeout = 3600 s.
+from livekit.agents import AgentServer
+MAX_JOBS = 12
+server = AgentServer(load_threshold=0.9, drain_timeout=3600)
+server.load_fnc = lambda s: min(len(s.active_jobs) / MAX_JOBS, 1.0)    # export the same number for the autoscaler
+```
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: voice-agent, namespace: voice-serving}
+spec:
+  strategy: {rollingUpdate: {maxSurge: "25%", maxUnavailable: 0}}
+  template:
+    metadata: {labels: {app: voice-agent, voice.platform/tier: agent}}
+    spec:
+      terminationGracePeriodSeconds: 3900      # > drain_timeout + shutdown
+      containers:
+        - name: agent
+          image: registry.example.com/agents/voice-agent@sha256:<digest>
+          resources: {requests: {cpu: "4", memory: 8Gi}, limits: {memory: 8Gi}}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: voice-agent, namespace: voice-serving}
+spec:
+  scaleTargetRef: {name: voice-agent}
+  minReplicaCount: 20                          # warm floor: no scale-to-zero for live voice
+  advanced: {horizontalPodAutoscalerConfig: {behavior: {scaleDown: {stabilizationWindowSeconds: 1800}}}}
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        query: sum(voice_agent_active_jobs{namespace="voice-serving"})
+        threshold: "9"                         # 75% of MAX_JOBS per pod
+```
+
+Scale-down only removes capacity once a pod has drained. Pair this with a PodDisruptionBudget and a node-pool autoscaler that respects the grace period, and the same pattern applies to ASR/TTS pools keyed on stream slots (a custom `voice_stream_slots_in_use` gauge from your gateway, or `vllm:websocket_connections_active` for vLLM realtime pools).
+
+### `voice_lab.py` (ran here)
+
+```text
+A. Silero VAD (onnxruntime 1.32.0, 1 thread, 512-sample = 32 ms chunks)
+   batch 1:   p50 0.074 ms/chunk -> 2.32 cores per 1,000 streams      batch 64: 0.037 ms/stream -> 1.16 cores
+B. Framing per 16 kHz mono stream: WS base64 PCM16 JSON @20 ms 362 kbps (4.8 us parse); Opus 32k/SRTP 52 kbps
+C. uvicorn stub reproducing vLLM v0.34.0's /v1/realtime append path (NOT vLLM):
+   600 s of audio sent in 0.66 s (914x real time), all queued: 6,000 chunks, RSS 60.6 -> 98.2 MB
+   one 15 MiB message accepted = 368.6 s of audio in one append; 17 MiB -> closed 1009 (uvicorn ws_max_size 16 MiB)
+   v0.34.0 per-message check: len(samples)/1024**2 > 25  -> 26.2M samples = 27.3 min per message
+   same stub + pacing guard (2 s burst, 1.25x real time): closed 1008 after accepting 2.0 s of audio
+D. Turn budget Monte Carlo (ASSUMED components): p50 921 / p95 1,461 / p99 1,868 ms; sum of p95s 1,842
+```
+
+What C shows: in the code path, nothing ties the audio a client sends to wall-clock time. The queue is an unbounded `asyncio.Queue()` and the only per-message check compares a **sample count** to a megabyte setting. A client (or a bug) can push an hour of audio into one session as fast as the network allows, and the session's engine request then consumes GPU time for it. Pacing, session-length and per-tenant concurrency limits belong in the gateway in front of the engine.
+
+### `voice_capacity.py`: one cell (inputs labeled in the script)
+
+```text
+6,000 concurrent sessions (1,500 calls/min x 4 min, ASSUMED); slots run at 70%
+ASR   Nemotron 3.5 per H100 (PUBLISHED): 240 @80 ms -> 36 GPUs ; 2,400 @1,120 ms -> 4 GPUs
+TTS   48 streams/GPU (ASSUMED), agent talks 35%: pooled per utterance 63 GPUs ; slot held per session 179 GPUs
+LLM   4 turns/min/session -> 400 req/s, ~540 live sequences, 48 seqs/GPU (ASSUMED) -> 17 GPUs
+CPU   VAD 13.9 cores (MEASURED per stream) ; WS parse 1.4 cores
+WAN   uplink 2.17 Gbps PCM16-in-JSON vs 0.31 Gbps Opus/SRTP
+Ramp  +100 sessions/min x 8 min lead time = 800 sessions = 13.3% headroom
+Roll  36 ASR pods, maxSurge 25% -> 4 waves x 25 min p99 call = 100 min
+```
+
+The two biggest levers are product decisions, not kernels. The ASR chunk size (80 ms vs 1,120 ms) is a 9× swing, and whether TTS holds a slot for the whole session or only while speaking is a 2.8× swing.
+
+### Network isolation for the model tiers
+
+```yaml
+# ASR/TTS/LLM pods accept only the agent tier and Prometheus; no egress except DNS (weights are pre-hydrated).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: voice-model-tiers, namespace: voice-serving}
+spec:
+  podSelector: {matchExpressions: [{key: voice.platform/tier, operator: In, values: [asr, tts, llm]}]}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {voice.platform/tier: agent}}}]
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+      ports: [{port: 8000, protocol: TCP}]
+  egress:
+    - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+```
+
+## Failures & fixes
+
+| Symptom | Likely cause | Check | Fix |
+|---|---|---|---|
+| Agent answers mid-sentence ("cuts me off") | VAD-only endpointing with a short silence window; turn model off or timing out | turn fallback rate; `EOUMetrics.end_of_utterance_delay` distribution; user re-speak rate | Turn model (LiveKit `TurnDetector`, Smart Turn, `semantic_vad`); tune min/max endpointing delay per use case (numbers, addresses) |
+| Long dead air on some turns, median fine | Turn model says "incomplete" → 3 s fallback; LLM TTFT tail; ASR final late | p99 of end-of-turn → first audio; fallback counter; LLM TTFT p99 | Track fallbacks as an SLI; filler/acknowledgement audio; LLM priority class and co-location |
+| Agent keeps talking after the user interrupts | Generation cancelled but queued audio not flushed (TTS ran ahead of real time) | barge-in stop latency measured at the SFU egress | Flush SFU/client buffers (`output_audio_buffer.clear`, or truncate with `audio_end_ms` over WS); pace TTS near real time |
+| Agent stops for every "uh-huh" or cough | VAD-mode interruption | false-interruption rate; `false_interruption_timeout` resumes | Adaptive interruption / backchannel filtering; minimum interruption duration |
+| ASR latency drifts upward as concurrency rises | Buffered streaming re-encodes windows; slots overcommitted | partial latency vs `vllm:websocket_connections_active` or NIM streams | Cache-aware model; slot cap at 70–80%; larger chunk for non-interactive tiers |
+| ASR slots full while traffic is flat | Orphaned engine requests after client disconnects | running requests vs open sockets | vLLM ≥ the release with abort-on-cleanup (present in v0.34.0); idle/silence timeouts; gateway closes dead peers (ping) |
+| One tenant saturates the ASR pool | Audio pushed faster than real time; sessions never closed | per-session audio-seconds ÷ wall-seconds; session age histogram | Gateway pacing (~1.25× RT), max session minutes, per-tenant concurrent-session quota |
+| Calls drop on every deploy | 30 s grace; `maxUnavailable` > 0; HPA scale-down kills busy pods | drops correlated with rollout/scale events | `terminationGracePeriodSeconds` > drain; drain-aware scale-down; client reconnect + resume |
+| Agent pods "healthy" but reject jobs, or accept too many | CPU-based `load_fnc` (default 0.7) vs real per-job cost | jobs per pod vs CPU | Count-based load function; same metric drives autoscaling |
+| Robotic or choppy agent audio at peak | TTS RTF above 1 for some streams; CPU throttling on the agent; SFU packet loss | TTS RTF histogram; `livekit_packet_loss_percent`; `container_cpu_cfs_throttled_periods_total` | Fewer streams per GPU; more agent CPU; check TURN/TCP fallback share |
+| Users behind corporate networks can't connect | UDP blocked; no TURN/TLS on 443 | ICE failure rate by network/ASN; TURN-TLS share | TURN over TLS on 443; ICE-TCP; monitor the relay share (it costs latency) |
+| Latency fine in dashboards, users complain | Server-side SLIs exclude the client's Bluetooth/device path and carrier legs | client-reported RTT, jitter-buffer delay, `concealedSamples` (WebRTC stats) | Collect client stats; SLO measured at the SFU; SLA excludes device and carrier legs |
+
+## Security & hardening
+
+> **A live voice is an identity credential and PII, and the stream is a long-lived authenticated pipe into your GPU cell.** Hardening has eight layers: short-lived scoped stream credentials, encrypted media with a locked-down relay, abuse limits that understand time, recording and transcript governance, voice-cloning controls with provenance, a signed model-and-voice bundle, network isolation, and admission policy.
+
+### Threat table
+
+| Threat | Example | Control |
+|---|---|---|
+| Key exposure in clients | Engine or provider API key shipped to a browser (browsers can't set `Authorization` on a WebSocket, so teams put the key in the URL) | Backend mints ephemeral, scoped tokens (OpenAI `ek_` 10 s–2 h, LiveKit JWT with short TTL and room grant, TURN HMAC creds); engine keys stay server-side |
+| Session hijack / replay | A leaked 6-hour LiveKit token (SDK default TTL) reused to join a room and listen | TTL in minutes, room- and identity-scoped grants, publish sources limited to `microphone`, server-side agent dispatch |
+| Eavesdropping | Unencrypted RTP, plain `ws://` inside the cell | WebRTC mandates DTLS-SRTP; `wss://` or mTLS east-west ([L10](/lessons/10-service-mesh-istio-linkerd-mtls), [L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)) |
+| TURN relay as SSRF / open proxy | Authenticated client relays to 127.0.0.1, VPC ranges or IMDS; coturn ACL bypasses via IPv4-mapped IPv6 (CVE-2026-27624, CVE-2026-53450), IPv6 range compare (CVE-2026-73213), RFC 6062 TCP CONNECT (CVE-2026-73212) | coturn ≥ 4.17.0 (latest 4.19.2); explicit `denied-peer-ip` for IPv4, IPv4-mapped IPv6, NAT64, ULA, link-local; `no-tcp-relay`; network egress filtering on relay nodes; LiveKit `deny_peer_cidrs` |
+| Relay exhaustion / DoS | One credential holding many allocations; mobility-ticket abuse (coturn CVE-2026-73216, CVE-2026-68555) | per-user quotas (`user-quota`, LiveKit `per_user_relay_allocation_limit` 12), patched coturn, short TTLs |
+| Compute abuse on the stream | Faster-than-real-time audio (lab: 600 s in 0.66 s), endless sessions, 15 MiB single appends | gateway pacing, max session length, per-tenant concurrent sessions, smaller WS max message size at the gateway |
+| Hostile audio content | Multichannel downmix tricks hiding content from ASR (GHSA-6c4r, CVE-2026-34760); decoder bugs on uploaded reference audio (GHSA-m52c); duration-limit bypasses (GHSA-99f2, GHSA-hcwq) | accept PCM16 mono or Opus only on live paths; decode uploads in a sandbox ([L77](/lessons/77-multimodal-serving-platform)); vLLM ≥ 0.29.0 |
+| Recording / transcript leakage | Call audio and transcripts in a shared bucket, in LLM traces, in eval sets | opt-in recording, per-tenant bucket + KMS key, lifecycle retention, redaction before logging, access audit |
+| Voice cloning and impersonation | A 10 s sample uploaded as `ref_audio`; anyone with endpoint access overwriting a shared voice (vLLM-Omni's registry "has no per-user ownership") | consent + liveness for reference voices, tenant-namespaced immutable registry, no `ref_audio` URLs, output watermarking, abuse monitoring |
+| Supply chain | Swapped TTS voice embeddings, codec or vocoder weights; unpinned NIM/vLLM images | one signed bundle (weights + voices + codec + tokenizer + configs), digest-pinned image volumes, offline load |
+
+### 1. Stream auth: ephemeral, scoped, minted server-side
+
+vLLM's API key middleware does guard `/v1/realtime`, because it checks every `/v1` path for both HTTP and WebSocket scopes. But it wants a static `Authorization: Bearer` header on the upgrade. Browsers can't send that, so a browser client must never talk to the engine directly. The pattern every vendor documents: the user authenticates to **your** backend, which mints a credential that is short-lived (seconds to minutes), scoped (one room, one session config, publish microphone only) and bound to a user (OpenAI binds `OpenAI-Safety-Identifier` to the ephemeral token). The gateway swaps it for the internal identity (workload identity and mTLS between tiers, [L48](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L58](/lessons/58-agent-identity-delegated-authorization)). Two details interviewers like: an OpenAI client secret's session config can be overridden by the client, so tools and instructions that must hold belong on the server's **sideband** connection. And a LiveKit token's default TTL is **6 hours**, so set minutes.
+
+### 2. Media encryption and the relay
+
+WebRTC media is always DTLS-SRTP (the WebRTC security architecture, RFC 8827, makes it mandatory), so the SFU terminates and re-encrypts. The SFU is a trusted component that sees plaintext audio, and it needs node-level hardening like any other ([L12](/lessons/12-node-container-hardening-supply-chain)). Its host networking is the reason for the admission rule below: hostNetwork is allowed on the SFU tier and **only** there, never on a GPU/model pod. TURN deserves its own threat model. It is an authenticated relay that will send packets wherever the client asks unless peer policy says no, and coturn published three peer-ACL bypasses in 2026 alone (IPv4-mapped IPv6, IPv6 range comparison, the RFC 6062 TCP path), plus quota and DTLS-cookie issues. Patch floor **coturn ≥ 4.17.0**. Deny every non-public peer range explicitly, including `::ffff:0:0/96` and NAT64. Run relays in their own subnet with egress filtering, so a bypass hits a firewall and not your VPC ([L7](/lessons/07-edge-lb-ddos-armor-shield)).
+
+### 3. Abuse limits that understand time
+
+Requests have size limits; streams need **rate-over-time** limits. The stub lab shows why: in vLLM v0.34.0's `/v1/realtime` code path the queue is unbounded and the per-message check is a sample count against a megabyte setting (26.2 M samples, 27 minutes of audio, per append), with uvicorn's 16 MiB WebSocket message limit as the effective cap. At the gateway: a token bucket at about 1.25× real time with a 2 s burst (the lab's guard closed the socket with 1008 after 2.0 s of audio), a max session length, an idle/silence timeout, a per-tenant concurrent-session quota, and a WebSocket max message size near your chunk size (a few KB). The same limits protect against your own bugs, such as a file-replay test harness pointed at production.
+
+### 4. Recordings, transcripts and retention
+
+Voice recordings are biometric-grade data (voiceprints) and transcripts are full of PII. Platform defaults: recording **off** unless the tenant opts in and the caller is told (an IVR prompt or UI banner); recordings and transcripts in a per-tenant bucket encrypted with a per-tenant KMS key, writable only by the recorder's workload identity and readable via audited, short-lived grants ([L13](/lessons/13-ml-weights-checkpoint-hardening) bucket IAM patterns); lifecycle rules that delete after the contracted retention (the admission policy below makes "≤ 30 days" a deploy-time check); PII redaction before anything reaches LLM traces, eval sets or support tooling ([L56](/lessons/56-agent-observability-evaluation)); and deletion that covers derived artifacts (embeddings, fine-tuning sets). Under the EU AI Act, emotion recognition from voice also triggers Article 50(3) disclosure, and some is prohibited outright in workplaces and schools under Article 5. Keep it out of default pipelines.
+
+### 5. Voice cloning: consent, ownership, provenance
+
+- **Consent and liveness:** only clone a voice when its owner has given recorded consent, ideally with a live read of a random phrase so the sample can't be a recording of someone else. Store the consent artifact with the voice ID.
+- **Ownership:** vLLM-Omni's docs are explicit that the uploaded-voice registry has no per-user ownership. Any client that can reach the endpoint can overwrite (default) or delete any uploaded voice, and they recommend auth at a proxy plus namespacing (`{user}.{name}`). Set `VLLM_OMNI_SPEAKER_REGISTRATION_POLICY=immutable`, never expose `/v1/audio/voices` to tenants directly, and front it with a service that enforces tenant ownership.
+- **Inputs:** `ref_audio` accepts HTTP URLs, data URLs and (with `--allowed-local-media-path`) `file://`. That's the SSRF and local-read surface from [L77](/lessons/77-multimodal-serving-platform). Accept uploads to your bucket only, transcode in a sandbox, and keep local media paths off tenant pools.
+- **Provenance:** watermark synthetic speech (Meta's AudioSeal does localized, sample-level detection; Google SynthID covers audio too) and attach C2PA-style signed metadata where the output is a file. The EU AI Act's Article 50(2) machine-readable marking has applied since **2 Aug 2026** to systems placed on the market from that date, and applies from **2 Dec 2026** to systems already on the market (Commission FAQ). Fines go up to €15M or 3% of turnover.
+- **Outbound calls:** the FCC's February 2024 declaratory ruling treats AI-generated voices as "artificial or prerecorded voice" under the TCPA, so outbound AI voice calls need prior express consent. Enforce it as a platform gate on outbound dialing, not as a tenant promise.
+- **Abuse monitoring:** detect public-figure or celebrity voices on upload (speaker-similarity against a blocklist), rate-limit voice creation, and keep per-voice usage logs for takedowns.
+
+### 6. Weights, voices, images, registries and secrets
+
+The serving bundle for a voice stack is bigger than an LLM's: ASR weights plus tokenizer and feature-extractor config (sample rate, mel bins), the LLM, the TTS model **plus voice embeddings or speaker files**, the audio codec or vocoder, and turn and VAD models (Silero, Smart Turn, LiveKit `v1-mini`). Each one changes behavior silently. A swapped preset voice impersonates someone, and a changed feature-extractor sample rate degrades WER with no error. Sign the whole set as one bundle with provenance back to the base checkpoints ([L13](/lessons/13-ml-weights-checkpoint-hardening), [L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate)). Mount it as a digest-pinned read-only image volume with `HF_HUB_OFFLINE=1` and no remote code. Pull NIM and vLLM images through your registry mirror by digest, verified with Cosign ([L12](/lessons/12-node-container-hardening-supply-chain)). Pre-hydrate NIM model caches so `NGC_API_KEY` never sits in serving pods. Weight buckets are readable only by the hydration identity. Engine keys, LiveKit API secrets and TURN static secrets live in a secret store, reach pods via `secretKeyRef` or CSI, and rotate. The TURN secret especially: anyone holding it can mint relay credentials.
+
+### 7. Network isolation
+
+- **Model tiers** (ASR/TTS/LLM) accept traffic only from the agent tier and Prometheus, and have no egress beyond DNS (NetworkPolicy above). Uploads for voice cloning go through the sanitizer, not to the TTS pod.
+- **Agent tier** egress goes only to the model tiers, the SFU and an allowlisted tool gateway ([L34](/lessons/34-agent-tool-sandboxing-egress-policy), [L52](/lessons/52-mcp-a2a-gateways-fleet-scale)). Agents call tools mid-conversation, so a prompt-injected caller is a real threat.
+- **SFU/TURN nodes** sit in a dedicated node pool and subnet. Public UDP ranges are open only there, and relay egress is filtered at the cloud firewall. Keep them off GPU nodes.
+- **East-west DNS and LB:** long-lived WebSocket and gRPC streams pin to one backend, so L4 load balancing distributes connections, not load. Use slot-aware routing (the agent picks an ASR pod with free slots) and keep DNS TTLs and ndots sane ([L47](/lessons/47-dns-service-discovery-east-west-lb)).
+
+### 8. Admission and RBAC: the voice-pool policy (tested on kube-apiserver v1.37.3)
+
+```yaml
+# 20-vap.yaml (excerpt of the 12 validations; bound with validationActions: [Deny] to namespaces labeled voice-policy=enforced)
+validations:
+  - expression: "variables.tier in ['sfu', 'agent', 'asr', 'tts', 'llm']"
+    message: "label voice.platform/tier must be one of sfu|agent|asr|tts|llm"
+  - expression: "!(has(object.spec.hostNetwork) && object.spec.hostNetwork) || (variables.tier == 'sfu' && !variables.gpu)"
+    message: "hostNetwork only for the media SFU tier (WebRTC UDP range), and never on a GPU/model pod"
+  - expression: "!(variables.tier in ['asr', 'tts', 'llm']) || (has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken)"
+    message: "model pods don't mount a ServiceAccount token"
+  - expression: "variables.env.all(e, e.name != 'VLLM_API_KEY' || (has(e.valueFrom) && has(e.valueFrom.secretKeyRef)))"
+    message: "VLLM_API_KEY comes from a Secret (secretKeyRef), never a literal"
+  - expression: "variables.tier != 'tts' || (variables.argv.all(a, !a.contains(' --allowed-local-media-path')) && variables.env.exists(e, e.name == 'VLLM_OMNI_SPEAKER_REGISTRATION_POLICY' && has(e.value) && e.value == 'immutable'))"
+    message: "TTS: no file:// ref_audio and an immutable voice registry"
+  - expression: "variables.tier != 'tts' || ('voice.platform/watermark' in variables.ann && variables.ann['voice.platform/watermark'] != 'none')"
+    message: "TTS pools declare an output watermark (EU AI Act Art. 50(2) marking)"
+  - expression: "!(variables.tier in ['sfu', 'agent', 'asr', 'tts']) || (has(object.spec.terminationGracePeriodSeconds) && object.spec.terminationGracePeriodSeconds >= 1800)"
+    message: "session-bearing tiers drain: terminationGracePeriodSeconds >= 1800"
+  - expression: "!('voice.platform/recording' in variables.labels && variables.labels['voice.platform/recording'] == 'enabled') || ('voice.platform/retention-days' in variables.ann && variables.ann['voice.platform/retention-days'].matches('^[0-9]+$') && int(variables.ann['voice.platform/retention-days']) <= 30 && 'voice.platform/consent' in variables.ann && variables.ann['voice.platform/consent'] == 'required')"
+    message: "recording pods declare retention-days <= 30 and consent=required"
+  # + digest-pinned images and image volumes, no hostPath; runAsNonRoot + readOnlyRootFilesystem + no privilege
+  #   escalation on every container; no VLLM_SERVER_DEV_MODE=1 / --trust-remote-code; HF_HUB_OFFLINE=1 on engines
+```
+
+```text
+pod/asr-voxtral-rt-0 created (server dry run)   pod/tts-qwen3-0 created   pod/sfu-0 created (hostNetwork, tier=sfu)
+pod/recorder-0 created (recording, 30 d, consent=required)
+bad-no-tier            -> DENIED   bad-tag-image          -> DENIED   bad-hostnet-gpu          -> DENIED
+bad-sfu-root           -> DENIED   bad-sa-token           -> DENIED   bad-literal-key          -> DENIED
+bad-dev-mode           -> DENIED   bad-online-hub         -> DENIED   bad-tts-mutable-voices   -> DENIED
+bad-tts-local-ref-audio-> DENIED   bad-tts-no-watermark   -> DENIED   bad-sfu-short-drain      -> DENIED
+bad-recording-90d      -> DENIED   bad-recording-no-consent -> DENIED          (14/14 denied; 4 good pods admitted)
+```
+
+Annotations are declarations, not enforcement: the bucket lifecycle rule and the watermarking sidecar are what actually do the work, and the policy makes them reviewable at deploy time. Pair it with RBAC: only the platform's deploy identity creates pods in `voice-serving`; tenants never get `pods/exec`, `pods/attach` or `pods/portforward` there, because that would let them listen to live calls ([L11](/lessons/11-cluster-security-pss-admission-rbac)). Recording buckets get their own IAM roles, separate from the namespace's.
+
+### 9. Patch floors (as of 2026-12-01)
+
+- **coturn ≥ 4.17.0** (2026 fixes for peer-ACL bypasses, mobility-ticket takeover, quota bypass, a pre-auth heap disclosure, format-string injection into Redis commands); latest **4.19.2**.
+- **vLLM ≥ 0.29.0** for the audio decode, duration and IAMF/FFmpeg fixes (GHSA-99f2, GHSA-hcwq, GHSA-r45p, GHSA-jcq2, GHSA-m52c), and **0.32.0** for the Phi-4 audio encoder OOM (GHSA-8397) if you serve it. Run **0.34.0**.
+- **LiveKit server v1.13.11** and current SDKs. Track your SFU, TURN and agent-framework releases in the SBOM like model servers. They parse untrusted packets all day.
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Voice breaks two habits from text serving. Per-request latency SLIs don't describe a conversation, and an HTTP 200 says nothing about whether the caller heard silence, choppy audio or an agent that wouldn't stop talking. The SLIs that matter are **per turn** (end of turn → first agent audio), **per interruption** (barge-in → agent silent), **per stream-second** (real-time factor, jitter, loss) and **per session** (did it end normally?). Measure them where the caller's experience is observable: at the agent and SFU, with client WebRTC stats as a cross-check ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache) for the engine-level SLIs, [L50](/lessons/50-slo-error-budget-alerting-fleet-scale) for burn-rate mechanics, and the [SRE hub](/sre-slis-slos-slas)).
+
+**What to watch:** turn latency and its fallback tail; barge-in stop latency and the false-interruption rate; ASR partial and final latency; TTS time to first audio and RTF; LLM TTFT for the voice priority class; stream slots in use vs configured, per tier; session setup success (token → ICE connected → agent joined); abnormal session ends by reason; jitter, loss and RTT at the SFU; TURN relay share; recording-pipeline lag and retention-job success.
+
+**SLIs an SRE owns here:**
+- **Turn latency (end of user turn → first agent audio byte):** custom histogram `voice_turn_latency_seconds` emitted by the agent, timestamped from the VAD end-of-speech to the first TTS frame handed to the SFU. LiveKit Agents' metrics events give components: `EOUMetrics.end_of_utterance_delay` and `transcription_delay`, `LLMMetrics.ttft`, `TTSMetrics.ttfb`.
+- **Barge-in stop latency:** `voice_bargein_stop_seconds` (custom), from user speech onset during agent speech to the last agent audio packet forwarded. Pair it with `voice_false_interruptions_total` (custom).
+- **Turn-detector fallback rate:** `voice_turn_fallback_total ÷ voice_turns_total` (custom). This is the p99 dead-air driver.
+- **ASR latency:** `asr_partial_latency_seconds` (audio timestamp → partial emitted) and `asr_final_latency_seconds` (end of speech → final), both custom at the agent. Riva/NIM and vLLM don't export these per stream.
+- **TTS:** `tts_time_to_first_audio_seconds` and an RTF histogram `tts_rtf` (custom, compute ÷ audio seconds per chunk window), or `TTSMetrics.ttfb` and `duration` ÷ `audio_duration`.
+- **Concurrency saturation:** `voice_stream_slots_in_use ÷ voice_stream_slots_capacity` per tier (custom, from the gateway or agent), plus `vllm:websocket_connections_active` on vLLM realtime pools, `livekit_participant_total` and `livekit_room_total` (gauges) on the SFU, and agent jobs per pod.
+- **Stream drops:** `voice_sessions_ended_total{reason}` (custom: `normal`, `client_hangup`, `server_error`, `ice_failed`, `drain_timeout`, `ws_1011`). Error = server-caused reasons ÷ all sessions. Also `vllm:websocket_connection_duration_seconds` for unexpectedly short sessions.
+- **Network quality:** `livekit_jitter_us` (histogram, labels `direction`, `source`, `type`, `country`), `livekit_packet_loss_percent` (histogram) and `livekit_packet_loss_total` / `livekit_packet_total`, `livekit_rtt_ms`; client-side WebRTC stats (`jitter`, `packetsLost`, `jitterBufferDelay`, `concealedSamples`) sampled into your telemetry.
+- **Setup:** `livekit_session_join_latency_ms` and `livekit_participant_join_total{state}`, plus token-mint latency and errors at your backend.
+- **Quality canary (not SLA):** WER on golden calls replayed through the full stack hourly, per ASR version. MOS-style TTS checks on releases.
+
+```promql
+# Turn latency p95 per tenant tier (custom agent histogram)
+histogram_quantile(0.95, sum by (le, tier) (rate(voice_turn_latency_seconds_bucket[5m])))
+
+# Fraction of turns over the 1.2 s budget (the SLO error ratio)
+1 - (sum(rate(voice_turn_latency_seconds_bucket{le="1.2"}[5m])) / sum(rate(voice_turn_latency_seconds_count[5m])))
+
+# Barge-in stop latency p95
+histogram_quantile(0.95, sum by (le) (rate(voice_bargein_stop_seconds_bucket[5m])))
+
+# Turn-detector fallback rate (dead-air tail driver)
+sum(rate(voice_turn_fallback_total[15m])) / sum(rate(voice_turns_total[15m]))
+
+# TTS time to first audio p95, and share of TTS windows with RTF >= 1 (audible gaps)
+histogram_quantile(0.95, sum by (le) (rate(tts_time_to_first_audio_seconds_bucket[5m])))
+1 - (sum(rate(tts_rtf_bucket{le="1"}[5m])) / sum(rate(tts_rtf_count[5m])))
+
+# ASR partial latency p95 by model version
+histogram_quantile(0.95, sum by (le, model) (rate(asr_partial_latency_seconds_bucket[5m])))
+
+# Stream-slot saturation per tier (page at 85%), and vLLM realtime sockets per pod
+max by (tier) (voice_stream_slots_in_use / voice_stream_slots_capacity)
+sum by (pod) (vllm:websocket_connections_active{namespace="voice-serving"})
+
+# Server-caused session drop ratio
+sum(rate(voice_sessions_ended_total{reason=~"server_error|ice_failed|drain_timeout|ws_1011"}[30m]))
+  / sum(rate(voice_sessions_ended_total[30m]))
+
+# SFU jitter p95 (microseconds) and packet loss ratio, by direction
+histogram_quantile(0.95, sum by (le, direction) (rate(livekit_jitter_us_bucket[5m])))
+sum by (direction) (rate(livekit_packet_loss_total[5m])) / sum by (direction) (rate(livekit_packet_total[5m]))
+```
+
+**Example SLOs (examples, not recommendations):**
+
+| SLI (30 d) | Premium agent tier | Standard tier | Transcription-only stream |
+|---|---|---|---|
+| Turn latency: end of turn → first audio ≤ target | 95% of turns ≤ 1.0 s; 99% ≤ 2.0 s | 95% ≤ 1.5 s; 99% ≤ 3.0 s | — |
+| Barge-in: agent audio stops ≤ 300 ms after speech onset | 95% of interruptions | 90% | — |
+| ASR final latency (end of speech → final) ≤ 500 ms | 99% of utterances | 95% | 99% ≤ 1.0 s |
+| TTS time to first audio ≤ 300 ms | 99% of utterances | 95% | — |
+| Stream-seconds with RTF below 1 (ASR and TTS) | 99.95% | 99.9% | 99.9% |
+| Session setup success (token → agent joined within 3 s) | 99.9% | 99.5% | 99.9% |
+| Sessions ending without a server-caused drop | 99.9% | 99.5% | 99.9% |
+
+**SLA vs SLO:** an SLA is a contract with credits. Sell **session availability and setup success** inside a published envelope: codecs and sample rates, regions, maximum session length, maximum concurrent sessions per tenant, and supported client SDKs and network conditions (TURN over 443 available). Turn latency can go in an SLA only as a server-side measurement (SFU ingress to SFU egress) with a generous threshold. Never promise end-to-end voice-to-voice latency, because the caller's device, Bluetooth, Wi-Fi and the PSTN carrier legs are outside your control. Also exclude: WER or "understanding" quality, LLM answer quality, customer-hosted tools that are slow, sessions outside the envelope, and outages of third-party model providers if they're pass-through. Keep the internal SLOs tighter than anything contractual, and let the SLA's measurement window and exclusions come from the same telemetry ([SRE hub](/sre-slis-slos-slas)).
+
+**Alerting (multi-window burn rate; separate budgets per SLI and tier):**
+
+| Severity | Long / short window | Burn rate | Applies to |
+|---|---|---|---|
+| Page | 1 h / 5 m | 14.4 | turn latency, session drops, setup success (premium) |
+| Page | 6 h / 30 m | 6 | barge-in stop latency, RTF ≥ 1 share |
+| Page (capacity) | — | slots ≥ 85% for 10 m in any tier | add capacity before latency moves (lead time!) |
+| Ticket | 1 d / 2 h | 3 | turn-fallback rate trend, jitter/loss by region, TURN relay share |
+| Ticket | 3 d / 6 h | 1 | weekly budget review, WER canary drift |
+
+```yaml
+# Sloth spec excerpt: turn-latency SLO for the premium tier
+version: "prometheus/v1"
+service: "voice-agent"
+slos:
+  - name: "turn-latency-premium"
+    objective: 95
+    sli:
+      events:
+        error_query: sum(rate(voice_turn_latency_seconds_count{tier="premium"}[{{.window}}])) - sum(rate(voice_turn_latency_seconds_bucket{tier="premium",le="1"}[{{.window}}]))
+        total_query: sum(rate(voice_turn_latency_seconds_count{tier="premium"}[{{.window}}]))
+    alerting:
+      name: VoiceTurnLatencyBudgetBurn
+      page_alert: {labels: {severity: page}}
+      ticket_alert: {labels: {severity: ticket}}
+```
+
+**Toil & on-call signals:**
+- *Page* on turn-latency or drop-rate burn, on slot saturation ≥ 85% (capacity takes 8+ minutes to arrive), and on setup-success burn, which usually means a token service, TURN or certificate problem.
+- *Route to security, not SRE:* TURN allocations to denied peers; spikes in voice-registry writes or deletes; sessions sending audio faster than real time; tokens minted with long TTLs; access to recording buckets outside the recorder identity; `pods/exec` or `attach` attempts in `voice-serving`.
+- *Ticket:* rising fallback rate after a turn-model upgrade; a regional jitter/loss shift; growing TURN relay share; recording-retention job failures (that's also a compliance finding).
+- *Kill the toil:* drain-aware rollouts as the default pipeline (no human babysitting 100-minute deploys); slot-based autoscaling with a warm floor; one **voice envelope registry** per product tier (codecs, session limits, pacing, chunk sizes, endpointing delays, retention, watermark mode) that generates gateway config, agent settings, VAP values, Sloth specs and load tests.
+
+**Failure signals:**
+- p50 turn latency fine, p99 bad: turn-detector fallbacks or LLM TTFT tail.
+- Barge-in stop latency up after a TTS upgrade: the new engine runs further ahead of real time; check buffer flushing.
+- ASR latency rises with concurrency at flat traffic: leaked slots (orphaned requests) or a buffered model.
+- Drops spike at deploy time: grace periods or drain broken.
+- Jitter and loss up in one region with server metrics clean: carrier or ISP. Check the TURN/TCP share.
+- Setup success down, everything else fine: token service, TURN certificates or ICE config.
+
+## Interview soundbites
+
+- "Voice capacity is streams, not requests. Little's law gives 6,000 live sessions from 1,500 calls a minute at four minutes each, and every one holds an SFU connection, an agent job and an ASR slot for the whole call. On NVIDIA's numbers, choosing 80 ms instead of 1,120 ms ASR chunks is a 9× difference in GPUs, so latency mode is a product decision."
+- "The SLO is the silence the caller hears: end of turn to first audio. In my Monte Carlo the p95 was about 1.46 s while the sum of component p95s was 1.84 s, so I budget the distribution of the sum. The LLM tail owned three-quarters of the variance."
+- "Turn-detector mistakes don't move the median. They create a p99 cliff: 2% false 'incomplete' calls with a 3-second fallback moved p99 from 1.9 to 3.7 seconds. I alert on the fallback rate, not just latency."
+- "Barge-in is a distributed cancel. Stopping generation isn't enough if TTS ran ahead of real time and seconds of audio are queued in the SFU and client, so I measure until the last agent packet leaves the SFU and flush buffers."
+- "WebRTC for the last mile, WebSocket or gRPC inside the cell. TCP stalls on loss, and base64 PCM16 in JSON is about seven times Opus on the wire: 2.2 Gbps vs 0.3 Gbps at 6,000 sessions."
+- "Autoscale on slots, not GPU utilization, keep headroom for the ramp times your provisioning lead time, and drain. LiveKit ships a 5-hour termination grace for a reason. A rolling update that waits out a 25-minute p99 call per wave is 100 minutes, so the deploy pipeline has to be asynchronous."
+- "Streams need time-based limits. vLLM's realtime handler queues whatever arrives, and in my stub 10 minutes of audio landed in under a second. The gateway paces at about 1.25× real time and caps session length and concurrent sessions per tenant."
+- "Clients never see engine keys. They get ephemeral, scoped tokens: OpenAI client secrets, LiveKit JWTs in minutes not the 6-hour default, and TURN HMAC creds. TURN is an authenticated SSRF primitive, so I patch coturn and deny every private and IPv4-mapped range."
+- "Recordings and cloned voices are biometric data. Recording is opt-in with per-tenant KMS and enforced retention. Cloning needs consent and liveness, an ownership-enforcing voice registry (vLLM-Omni's has none), watermarking, and the legal gates: FCC TCPA for outbound AI voices and EU AI Act Article 50 marking."
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/E71YtNbCFXY" title="Your realtime AI is ngmi — Sean DuBois (OpenAI), Kwindla Kramer (Daily)" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=E71YtNbCFXY). Why watch: Sean DuBois (WebRTC at OpenAI, Pion) and Kwindla Hultman Kramer (Daily, Pipecat) at AI Engineer World's Fair 2025 on voice-to-voice latency as the metric that matters, why WebSockets are for prototypes and server-to-server while WebRTC carries client audio, and how much of the budget the device and network eat. It's the transport half of this lesson in about 16 minutes.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/IA4lZjh9sTs" title="Pipecat Cloud: Enterprise Voice Agents Built On Open Source - Kwindla Hultman Kramer, Daily" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=IA4lZjh9sTs). Why watch: the operator view. Long-running sessions over low-latency protocols, cold starts when a phone is ringing, autoscaling that HTTP patterns don't solve, and a "thin wrapper around Docker and Kubernetes optimized for voice AI". Also the trade-offs of speech-to-speech models vs cascaded pipelines in production.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/hm2IJSKcYvo" title="Unveiling of Moshi: the first voice-enabled AI openly accessible to all." frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=hm2IJSKcYvo). Why watch: Kyutai's July 2024 presentation of Moshi, the full-duplex speech-text model that listens and speaks at the same time. Watch it to understand what changes when there is no explicit end-of-turn step, and why the serving unit becomes one model slot per conversation.
+
+## References
+
+- vLLM realtime speech-to-text API (protocol, events, PCM16 16 kHz): https://docs.vllm.ai/en/latest/serving/online_serving/speech_to_text/ ; source at v0.34.0: https://github.com/vllm-project/vllm/tree/v0.34.0/vllm/entrypoints/speech_to_text/realtime ; PR #33187 (minimal realtime API): https://github.com/vllm-project/vllm/pull/33187
+- vLLM API key middleware (`GUARDED_PREFIX`, HTTP and WebSocket scopes): https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/entrypoints/serve/middleware/authenticate.py ; audio limits: https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/envs.py ; security guide: https://github.com/vllm-project/vllm/blob/v0.34.0/docs/usage/security.md
+- BigBlueButton LiveKit STT, Voxtral Realtime provider (opening-commit finding): https://github.com/bigbluebutton/bbb-livekit-stt/pull/21
+- vLLM-Omni speech API (streaming TTS, WebSocket text input, voice upload, registry ownership): https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/speech_api.md ; realtime handler: https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_openai_duplex_api.md
+- NVIDIA Nemotron ASR Streaming NIM: https://docs.nvidia.com/nim/speech/latest/asr/deploy-asr-models/nemotron-asr-streaming.html ; Nemotron 3.5 ASR model card: https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b ; "Scaling Real-Time Voice Agents with Cache-Aware Streaming ASR": https://huggingface.co/blog/nvidia/nemotron-speech-asr-scaling-voice-agents
+- Kyutai Moshi: https://github.com/kyutai-labs/moshi ; Kyutai STT/TTS (delayed streams modeling): https://github.com/kyutai-labs/delayed-streams-modeling
+- OpenAI Realtime: WebRTC and ephemeral tokens https://developers.openai.com/api/docs/guides/voice-webrtc ; client secrets https://developers.openai.com/api/reference/resources/realtime/subresources/client_secrets/methods/create ; VAD https://developers.openai.com/api/docs/guides/realtime-vad ; server-side controls (sideband) https://developers.openai.com/api/docs/guides/voice-server-controls ; client events (`response.cancel`, `output_audio_buffer.clear`, `conversation.item.truncate`) https://developers.openai.com/api/reference/resources/realtime/client-events
+- LiveKit: Kubernetes self-hosting https://docs.livekit.io/transport/self-hosting/kubernetes/ ; ports and firewall https://docs.livekit.io/transport/self-hosting/ports-firewall/ ; config sample (TURN TTL, relay quotas, peer CIDRs) https://github.com/livekit/livekit/blob/v1.13.11/config-sample.yaml ; Prometheus metrics https://github.com/livekit/livekit/tree/v1.13.11/pkg/telemetry/prometheus ; tokens and grants https://docs.livekit.io/frontends/reference/tokens-grants/
+- LiveKit Agents: server options (load_fnc, load_threshold, drain_timeout) https://docs.livekit.io/agents/server/options/ ; turn detector https://docs.livekit.io/agents/logic/turns/turn-detector/ ; adaptive interruption handling https://docs.livekit.io/agents/logic/turns/adaptive-interruption-handling/ ; metrics source https://github.com/livekit/agents/blob/livekit-agents%401.9.0/livekit-agents/livekit/agents/metrics/base.py
+- Pipecat: user turn strategies https://docs.pipecat.ai/api-reference/server/utilities/turn-management/user-turn-strategies ; Smart Turn overview https://docs.pipecat.ai/api-reference/server/utilities/turn-detection/smart-turn-overview ; Smart Turn v3 announcement https://www.daily.co/blog/announcing-smart-turn-v3-with-cpu-inference-in-just-12ms/ ; model repo https://github.com/pipecat-ai/smart-turn
+- Silero VAD: https://github.com/snakers4/silero-vad
+- coturn security advisories (CVE-2026-27624, -53450, -73212, -73213, -73214, -73216, -68555, -62959, -65981 and others): https://github.com/coturn/coturn/security/advisories ; turnserver.conf reference: https://github.com/coturn/coturn/blob/master/examples/etc/turnserver.conf ; TURN REST API draft: https://datatracker.ietf.org/doc/html/draft-uberti-behave-turn-rest ; Enable Security, "TURN Security Threats: A Hacker's View": https://www.enablesecurity.com/blog/turn-server-security-threats/
+- WebRTC security architecture (RFC 8827): https://www.rfc-editor.org/rfc/rfc8827 ; TURN (RFC 8656): https://www.rfc-editor.org/rfc/rfc8656 ; WebRTC statistics (W3C): https://www.w3.org/TR/webrtc-stats/
+- vLLM advisories used here: GHSA-6c4r-fmh3-7rh8, GHSA-99f2-hwrc-gvq8, GHSA-hcwq-8wjf-3gcr, GHSA-r45p-7qwx-qwjw, GHSA-jcq2-4gch-5qhf, GHSA-m52c-39rh-f3gp, GHSA-8397-8qf6-f2gm: https://github.com/vllm-project/vllm/security/advisories
+- FCC declaratory ruling on AI-generated voices under the TCPA (FCC 24-17): https://docs.fcc.gov/public/attachments/FCC-24-17A1.pdf
+- EU AI Act Article 50 FAQ (dates, grace period to 2 Dec 2026, fines): https://digital-strategy.ec.europa.eu/en/faqs/transparency-obligations-under-article-50-ai-act ; Code of Practice on marking AI-generated content: https://digital-strategy.ec.europa.eu/en/policies/code-practice-ai-generated-content
+- AudioSeal, "Proactive Detection of Voice Cloning with Localized Watermarking": https://arxiv.org/abs/2401.17264
+- Kubernetes ValidatingAdmissionPolicy: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/ ; KEDA Prometheus scaler: https://keda.sh/docs/latest/scalers/prometheus/ ; Sloth: https://sloth.dev/ ; Google SRE workbook, alerting on SLOs: https://sre.google/workbook/alerting-on-slos/
+- GPU perf engineering resources (curriculum fuel): https://github.com/wafer-ai/gpu-perf-engineering-resources
+- Related lessons: [L77 multimodal serving](/lessons/77-multimodal-serving-platform), [L76 embedding & reranker fleets](/lessons/76-embedding-reranker-retrieval-serving-fleets), [L75 structured outputs & tool calling](/lessons/75-structured-outputs-tool-calling-platform), [L72 KV-cache tiering & prefix-aware routing](/lessons/72-kv-cache-tiering-prefix-aware-routing), [L58 agent identity](/lessons/58-agent-identity-delegated-authorization), [L56 agent observability](/lessons/56-agent-observability-evaluation), [L52 MCP/A2A gateways](/lessons/52-mcp-a2a-gateways-fleet-scale), [L50 SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L48 workload identity, secrets & PKI](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L47 DNS & east-west LB](/lessons/47-dns-service-discovery-east-west-lb), [L34 agent egress policy](/lessons/34-agent-tool-sandboxing-egress-policy), [L28 inference autoscaling](/lessons/28-inference-autoscaling-scale-to-zero), [L27 weight registries](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L24 multi-cluster routing](/lessons/24-multi-cluster-inference-routing-capacity), [L21 inference SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L13 weights hardening](/lessons/13-ml-weights-checkpoint-hardening), [L12 supply chain](/lessons/12-node-container-hardening-supply-chain), [L11 admission & RBAC](/lessons/11-cluster-security-pss-admission-rbac), [SRE hub](/sre-slis-slos-slas)
+
+> **Not verified (treat as open questions):** no GPU, ASR, TTS, LLM, vLLM server, LiveKit, coturn or WebRTC stack ran here. The `/v1/realtime` behavior comes from reading v0.34.0 source plus a stub that copies its append path, not from vLLM itself. Stream counts per GPU (NVIDIA, Kyutai), Smart Turn timings (Daily), Moshi latency (Kyutai) and OpenAI limits are the vendors' numbers. The turn-budget components, TTS streams per GPU, LLM sequences per GPU, call lengths and lead times are assumptions, labeled in the scripts. Legal points (FCC, EU AI Act) are summaries for engineers, not legal advice.
+
+## Quick self-check
+
+1. Use Little's law to size concurrent sessions from calls per minute, and list what each session holds on every tier.
+2. Why is `--max-num-seqs` a stream-slot count on a vLLM realtime ASR pool, and what did v0.34.0 fix in `cleanup()`?
+3. NVIDIA quotes 240 vs 2,400 streams per H100 for Nemotron 3.5 at 80 ms vs 1,120 ms chunks. What does that do to your GPU count, and who should choose the chunk size?
+4. Why is the p95 of end-of-turn → first audio smaller than the sum of component p95s, and which component dominated the variance in the Monte Carlo?
+5. How does a 2% turn-detector "incomplete" error rate show up in p50, p95 and p99, and what SLI catches it?
+6. Walk through barge-in end to end. Why isn't cancelling the LLM enough, and how do WebRTC and WebSocket sessions differ in OpenAI's Realtime API?
+7. Where do WebRTC and WebSocket each belong, and what are the bandwidth numbers at 6,000 sessions?
+8. Why scale voice pools on slots rather than GPU utilization, and how do you size headroom for the morning ramp?
+9. How long does a rolling update take with 25-minute p99 calls and 4 waves, and what are your options?
+10. vLLM guards `/v1/realtime` with an API key. Why does that still not let a browser connect directly, and what do you put in between?
+11. Why is TURN an SSRF primitive? Name the coturn bypass classes from 2026 and your config controls.
+12. What limits does a stream need that a request doesn't, and what did the stub lab show?
+13. What must be true before you clone a customer's voice, and what does vLLM-Omni's voice registry not do for you?
+14. Write the turn-latency SLO and its burn-rate alert. What goes in the SLA envelope and what is excluded?
+
+## Next
+
+**Lesson 79:** image and video generation (diffusion) serving as a platform product. Topics: diffusion step scheduling and batching vs autoregressive serving, async job APIs and queue-depth SLOs, GPU memory and sequence-parallel inference for long video, step caching and distillation as cost knobs, per-resolution capacity math, and output provenance and abuse controls (C2PA, watermarking, NCII/CSAM classifiers).
