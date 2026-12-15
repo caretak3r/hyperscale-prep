@@ -1,0 +1,299 @@
+lesson: 3
+title: Cluster provisioning & lifecycle systems
+derived:
+  - value: "2"
+    why: "canary of 1–2 cells; upper end used in the wave arithmetic"
+  - value: "10"
+    why: "Wave 1 = 10% of 100 clusters"
+  - value: "30"
+    why: "Wave 2 = 30% of 100 clusters"
+  - value: "58"
+    why: "remainder: 100 − 2 − 10 − 30"
+  - value: "42"
+    why: "clusters touched before the remainder wave: 2 + 10 + 30"
+
+video:
+  - slide: title
+    heading: "Cluster provisioning & lifecycle systems"
+    sub: "A Socratic walkthrough of Lesson 3"
+    say: >
+      Welcome to Lesson 3, cluster provisioning and lifecycle.
+      The interviewer isn't asking whether you can click Create cluster.
+      They want to know whether you've owned the machine that creates machines.
+      Five questions, each with a pause. Answer out loud before I do.
+
+  - slide: question
+    q: "What are the layers between 'we need a new cell' and 'it's serving workloads'?"
+    say: >
+      First question. Between we need a new cell and it's serving workloads, what are the layers, and who owns each one?
+    pause: 7
+
+  - slide: answer
+    heading: "Six layers, each with its own tool"
+    bullets:
+      - "Desired state: CMDB / ClusterClaim / Terraform modules"
+      - "Infra plane: VPC, subnets, IAM, LBs, KMS (Terraform + Atlantis)"
+      - "Cluster plane: Cluster API or managed control plane"
+      - "Bootstrap → addons (CNI, CSI, policy) → fleet waves (Temporal / Argo)"
+    say: >
+      Six layers.
+      Desired state says what the cell should be: SKU, CIDR, Kubernetes version and addons.
+      The infra plane builds the VPC, subnets, IAM, load balancers and KMS, usually with Terraform and Atlantis.
+      The cluster plane brings up the control plane and Machines with Cluster API, or a managed control plane.
+      Bootstrap joins nodes with cloud-init. Addon controllers roll the CNI, CSI, policy and observability.
+      And fleet waves decide order, health gates and rollback, with Temporal or Argo Workflows.
+      The soundbite is: Terraform shapes the plumbing, CAPI shapes the cell, and Temporal or Argo shapes the rollout.
+
+  - slide: diagram
+    heading: "The map: provisioning pipeline"
+    caption: "Desired state → Git PR → Terraform → CAPI → bootstrap → canary → gated waves"
+    say: >
+      Here's the pipeline, read left to right.
+      Desired state lives in inventory, a ClusterClass, a pinned MachineImage and an IPAM allocation.
+      A Git PR goes through Atlantis and Terraform, then the CAPI management cluster and its controllers reconcile Machines, and bootstrap brings nodes up.
+      Then nothing goes fleet-wide at once. The change lands on a canary cell, passes a health gate, goes to wave 1, passes another gate, and only then reaches wave N.
+      At fleet scale, you never SSH in and run kubeadm init.
+
+  - slide: question
+    q: "CAPI reports ControlPlaneReady=True. Is the cell ready for production traffic?"
+    say: >
+      Second question. Cluster API reports Control Plane Ready equals true.
+      Is the cell ready for production traffic?
+    pause: 6
+
+  - slide: answer
+    heading: "ReadyForWorkload is my condition, not the vendor's"
+    bullets:
+      - "Control plane up while Cilium is still CrashLooping"
+      - "Bootstrap order: CNI → CSI → policy → observability"
+      - "Gate: CNI healthy, CSI provisioner up, NPD quiet, smoke probes green"
+      - "Necessary, not sufficient"
+    say: >
+      Not yet. Control Plane Ready can be true while Cilium is still crash looping.
+      Inside a cell, the lifecycle controller ensures the network and IAM, reconciles the control plane, scales Machines on a pinned image, and then rolls addons in order: CNI, then CSI, then policy, then observability.
+      Only then do you set your own condition, Ready For Workload.
+      Gate it on a healthy CNI, a running CSI provisioner, a quiet node problem detector and green smoke probes.
+      Control plane up is necessary, not sufficient.
+
+  - slide: question
+    q: "How do you roll a new node AMI across 100 clusters without a fleet outage?"
+    say: >
+      Third question, the big one. How do you roll a new node AMI across 100 clusters without causing a fleet outage?
+    pause: 8
+
+  - slide: answer
+    heading: "Pin, canary, gate, wave, revert"
+    bullets:
+      - "Pin the image in ClusterClass / MachineTemplate (never :latest)"
+      - "Canary 1–2 cells → 10% → 30% → remainder"
+      - "Health gate each step: ControlPlaneReady, CNI/CSI, NPD = 0, probe, error budget"
+      - "Fail = halt the wave + automatic pin revert"
+      - "Sequence CP and worker waves; preflight image, IPAM and IAM per region"
+    say: >
+      Pin the image ID in the ClusterClass or machine template. Latest is an incident generator.
+      Canary it on 1 or 2 cells, then promote in waves: 10 percent, 30 percent, then the remainder.
+      Each step passes a health gate: control plane ready, CNI and CSI ready, zero critical node problem detector findings, a synthetic probe and an error budget that's still OK.
+      If the gate fails, halt the wave and automatically revert the image pin. Rollback is a pin revert, not fixing the nodes.
+      Keep control-plane and worker waves sequenced, and preflight image availability, IPAM and IAM in every region.
+      The lesson's war story is an AMI bump that stranded half a region because node bootstrap raced ahead of the CNI DaemonSet.
+
+  - slide: question
+    q: "One management cluster owns 100 workload clusters. What's its blast radius, and how do you protect it?"
+    say: >
+      Fourth question. One management cluster owns 100 workload clusters.
+      What's its blast radius, and how do you protect it?
+    pause: 6
+
+  - slide: answer
+    heading: "The mgmt cluster is production"
+    bullets:
+      - "If its apiserver dies, all provisioning stops"
+      - "HA it; shard by region; APF; prune failed Machines"
+      - "Never run app workloads on it"
+      - "Partial creates are the common failure: idempotent, delete-safe controllers"
+    say: >
+      It's fine, until its API server dies, and then all provisioning stops.
+      So treat the management cluster as production: run it HA, shard it by region, turn on API Priority and Fairness, prune failed Machines, and never run app workloads on it.
+      And design for the most common failure, a partial create. The VPC exists, the control plane is up, but workers fail to join. That leaves orphaned cost and confused humans.
+      Controllers must be idempotent and delete-safe, with finalizers that actually clean up cloud resources.
+
+  - slide: question
+    q: "What should a freshly joined node be allowed to do, and what should it never carry?"
+    say: >
+      Last question, on security. What should a freshly joined node be allowed to do, and what should it never carry?
+    pause: 6
+
+  - slide: answer
+    heading: "Immutable, least-privilege foundations"
+    bullets:
+      - "CIS-baked, pinned MachineImages; canary before the fleet wave"
+      - "Short-lived join creds: bootstrap tokens, TPM, cloud identity"
+      - "Node role: pull images, describe instances, write logs, not * on S3 or IAM"
+      - "No long-lived kubeconfigs on disk; replace nodes, don't SSH-patch"
+    say: >
+      Provisioning is when you bake immutable, least-privilege foundations, because a bad image or an over-powered role becomes every node's attack surface for the life of the wave.
+      Use CIS-baked, pinned images. Join with short-lived credentials like bootstrap tokens, TPM or cloud identity, never permanent join secrets.
+      The node's instance profile can pull images, describe instances and write logs, and that's it. No star on S3 or IAM.
+      No long-lived kubeconfigs on disk, and nodes get replaced, not patched over SSH.
+
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Provisioning is a control loop, not a script"
+      - "ReadyForWorkload is my condition, not the vendor's"
+      - "Pin the MachineImage; promote with waves"
+      - "Mgmt cluster is production"
+      - "Terraform shapes the plumbing; CAPI the cell; Temporal/Argo the rollout"
+    say: >
+      Five soundbites.
+      Provisioning is a control loop, not a script.
+      Ready For Workload is my condition, not the vendor's.
+      Pin the machine image, and promote with waves.
+      The management cluster is production.
+      And Terraform shapes the plumbing, CAPI shapes the cell, and Temporal or Argo shapes the rollout.
+      Now work through the walkthrough and quiz below.
+
+walkthrough:
+  - q: "Why is provisioning described as a control loop rather than a script?"
+    hint: "Who reconciles, and what do humans do?"
+    answer: |
+      Desired state lives in Git, and CAPI or the managed control-plane API **reconciles** it toward reality. Humans merge PRs and watch gates. A script runs once and leaves partial state behind. A controller keeps converging, retries, and can delete safely.
+
+      "Terraform apply, then kubectl apply" without a workflow engine doesn't scale. Temporal or Argo own retries, compensation, and human-in-the-loop freezes.
+  - q: "Map each layer of provisioning to what it owns and the tools that usually own it."
+    hint: "Desired state, infra plane, cluster plane, bootstrap, addons, fleet waves."
+    answer: |
+      - **Desired state:** SKU, CIDR, k8s version, addons. CMDB / ClusterClaim CR / Terraform modules.
+      - **Infra plane:** VPC, subnets, IAM, LBs, KMS, disk encryption. Terraform + Atlantis / Crossplane.
+      - **Cluster plane:** control plane + Machines. Cluster API, managed EKS/GKE/AKS, or kubeadm.
+      - **Bootstrap:** cloud-init, kubelet join, runtime. MachineImage + bootstrap provider.
+      - **Addons / day-2:** CNI, CSI, metrics, policy, ingress. Helm/Argo CD / addon controllers.
+      - **Fleet waves:** order, health gates, rollback. Temporal / Argo Workflows / a custom lifecycle controller.
+  - q: "In what order does a cell come up, and where does 'Ready' really get decided?"
+    hint: "Follow the bootstrap sequence diagram."
+    answer: |
+      The lifecycle controller ensures VPC/subnets/IAM/SG/LB → creates and reconciles the control plane → apiserver endpoint Ready → scales the MachineDeployment on a **pinned MachineImage** → nodes join via cloud-init → addons roll in order: **CNI, then CSI, then policy, then observability** → **ClusterReadyForWorkload=True**.
+
+      Your own condition decides Ready, not `Cluster.Status.ControlPlaneReady`.
+  - q: "Why use ClusterClass instead of per-cluster YAML?"
+    hint: "What does copy-paste create over 100 clusters?"
+    answer: |
+      One class (for example `general-v3`) with versioned templates turns cells into **topology instances** of that class. Copy-paste YAML drifts, and **drift = incident**.
+
+      It also makes rollouts a pin change: bump the class or template version and let the controllers converge. Rollback is the reverse pin.
+  - q: "Name the bootstrap failure modes the lesson calls 'where outages hide'."
+    hint: "Images, join secrets, cloud-init ordering, labels."
+    answer: |
+      - **Unpinned images:** `:latest` is an incident generator. Pin the AMI/image ID in Git.
+      - **Long-lived join secrets:** use short-lived bootstrap tokens / TPM / cloud identity.
+      - **cloud-init races:** disk grow, sysctl, containerd start, kubelet join. Order them, fail loud, and ship journald to central logs.
+      - **Wrong node labels/taints at registration:** wrong scheduling forever.
+      - **Mutate-in-place:** prefer replacing the Machine (MachineDeployment rollingUpdate with surge).
+
+      Classic kubelet NotReady causes: CNI not installed, disk full, clock skew, API unreachable.
+  - q: "What decides whether a wave is allowed to proceed, and what does rollback mean?"
+    hint: "Read the 'Product decisions you must own' list."
+    answer: |
+      **SLOs in code** (a Temporal activity or Argo step), not Slack folklore. The gate checks ControlPlaneReady, CNI/CSI Ready, NPD critical = 0, the synthetic probe, and the error budget, and the canary needs soak time.
+
+      **Rollback is a pin revert**: revert the MachineImage / ClusterClass version and let the controllers converge. Don't "fix the nodes."
+  - q: "Why separate the control-plane upgrade from the worker upgrade, and the network/IAM change from both?"
+    hint: "Version skew, and which changes are slow."
+    answer: |
+      **CP ≠ workers:** sequence them, and never jump versions outside the supported skew policy. The failures table has the EKS case where `UpdateClusterVersion` got stuck because the worker AMI and launch template weren't updated in lockstep.
+
+      **CIDR and IAM are slower than kube:** pre-provision network and IAM in an earlier change window, so the cluster waves focus on CP, workers, and addons. Also pin the addon matrix per k8s minor, because bumping k8s while Cilium/CSI charts lag kills canaries.
+  - q: "Deleting a cluster leaves ENIs, LBs and disks behind. Why, and what's the right deletion order?"
+    hint: "Finalizers."
+    answer: |
+      Finalizers or the CCM aren't cleaning up, or Terraform state has drifted.
+
+      Order: **drain → delete Machines → delete Cluster → TF destroy**. Add an orphan sweeper job and alert on cost anomalies. Controllers must be idempotent and delete-safe.
+  - q: "What would you measure as the SRE for a provisioning platform?"
+    hint: "The internal customer cares about lead time and success rate."
+    answer: |
+      - **Provisioning success:** clusters reaching Ready ÷ requested, per template/version (custom, or from CAPI objects via kube-state-metrics `CustomResourceState`).
+      - **Lead time:** request → Ready, p95, per environment.
+      - **Node join time:** `kubelet_node_startup_duration_seconds`, plus Machine create → Node Ready.
+      - **Upgrade success:** pools rolled without manual intervention ÷ attempted.
+
+      Example SLOs (examples only): 95% of standard cells in ≤ 60 minutes, 99% of attempts succeed without a human, and 99% of waves finish inside their window. It's an **internal SLA** to product teams that explicitly excludes capacity you don't hold.
+
+quiz:
+  - kind: mc
+    q: "CAPI says ControlPlaneReady=True. What's the right next step before sending prod traffic?"
+    options:
+      - "Nothing; the cell is ready"
+      - "Gate on your own ReadyForWorkload: CNI, CSI, NPD quiet, smoke probes"
+      - "Run kubeadm init on each node"
+      - "Wait for the next maintenance window"
+    answer: 1
+    explain: "\"ReadyForWorkload is my condition, not the vendor's.\" Cilium can still be CrashLooping while the control plane is up."
+  - kind: mc
+    q: "A new AMI fails the health gate in Wave 1. What does rollback mean here?"
+    options:
+      - "SSH into the nodes and patch them"
+      - "Revert the MachineImage / ClusterClass pin and let controllers converge"
+      - "Delete the cluster and recreate it by hand"
+      - "Keep going; Wave 2 might be fine"
+    answer: 1
+    explain: "Rollback is a pin revert, not \"fix the nodes.\" The wave halts automatically and the pin reverts."
+  - kind: mc
+    q: "Which ordering of addons does the lesson's bootstrap sequence use?"
+    options:
+      - "Observability → policy → CSI → CNI"
+      - "CNI → CSI → policy → observability"
+      - "Policy → CNI → observability → CSI"
+      - "All at once; order doesn't matter"
+    answer: 1
+    explain: "CNI first (pods can't network without it), then CSI, then policy, then observability. Only then is ClusterReadyForWorkload set to True."
+  - kind: mc
+    q: "What should a general node's IAM instance profile be able to do?"
+    options:
+      - "Anything in S3, so it can fetch whatever it needs"
+      - "Pull images, describe instances, write logs"
+      - "Manage IAM roles, so it can self-heal"
+      - "Nothing; nodes need no cloud permissions"
+    answer: 1
+    explain: "Node role: pull images, describe instances, write logs, and not * on S3 or IAM. Check with aws iam list-attached-role-policies."
+  - kind: scenario
+    q: "The wave auto-promoted, and now 20% of the fleet is NotReady after an AMI bump. What was wrong with the gate, and how do you fix it?"
+    answer: |
+      The **health gate was too shallow**. It checked only ControlPlaneReady.
+
+      Add CNI/CSI/NPD/probe gates, require soak time on the canary, and make the pin revert automatic. The lesson's own story is the same failure: node bootstrap raced ahead of the CNI DaemonSet and kubelets went NotReady in a thundering herd.
+  - kind: scenario
+    q: "Joins work in the canary cell but fail in Wave 2, which is in another region. What are the likely causes, and how do you prevent it?"
+    answer: |
+      **Likely causes:** regional AMI replication lag, different subnet tags, or an IAM path typo in the class.
+
+      **Prevention:** preflight that the image is available in all AZs/regions, and validate the ClusterClass render per region before the wave starts.
+  - kind: scenario
+    q: "New Machines loop from Provisioning to Failed, and no Node object ever appears. Walk the checklist."
+    answer: |
+      Suspects: a bad AMI or cloud-init, the IAM/instance profile, a security group blocking the apiserver, or subnet/IP exhaustion.
+
+      Check CAPI Machine events and the instance console output, verify the join endpoint and SG, check free IPs in IPAM, then **pin the last-known-good AMI and halt the wave**. On a broken node, run `sudo journalctl -u cloud-final -u kubelet -u containerd --since "30 min ago"`.
+  - kind: capacity
+    q: "You roll a new AMI to 100 clusters: canary 2 cells, then Wave 1 = 10%, Wave 2 = 30%, then the remainder. How many clusters are in each step, and how many have the new image before the remainder wave?"
+    answer: |
+      Canary **2**, Wave 1 **10**, Wave 2 **30**, remainder 100 − 2 − 10 − 30 = **58**.
+
+      42 clusters have the new image before the last wave. Every step before that is a health-gated chance to halt and revert, which is the point of waves over a big-bang. (This treats the percentages as shares of the 100-cluster fleet.)
+  - kind: security
+    q: "Why must join credentials be short-lived, and what replaces a long-lived kubeconfig on a node?"
+    answer: |
+      Whatever a node carries becomes **every node's attack surface for the life of the wave**. A long-lived join secret or kubeconfig on disk can be stolen and replayed.
+
+      Use bootstrap tokens / TPM / cloud identity (OIDC) instead. Alert when bootstrap tokens linger, and keep break-glass kubeconfigs offline and rotated.
+  - kind: security
+    q: "For GPU/ML node pools, what extra supply-chain controls does provisioning need?"
+    answer: |
+      GPU AMIs and device-plugin DaemonSets are **part of the supply chain**: sign and pin them, and pull from private registries only. Give node profiles **least privilege to pull** model and base images, with no world-readable weight buckets. Checkpoint and artifact buckets get KMS plus bucket IAM, separate from general node roles.
+
+explain_back:
+  prompt: "How do you roll a new node AMI across 100 clusters without a fleet outage?"
+  answer: |
+    "I treat it as a pin change in a gated pipeline, not a big-bang. The new image ID gets pinned in the ClusterClass or MachineTemplate in Git, never :latest. It goes to a canary of one or two cells with soak time, and a health gate checks my own ReadyForWorkload condition: control plane ready, CNI and CSI ready, zero critical NPD findings, a synthetic probe passing, and error budget left. Then it promotes in percentage waves, say 10%, then 30%, then the rest, with the same gate between each.
+
+    A failed gate halts the wave and automatically reverts the pin, because rollback is a pin revert, not fixing nodes. I sequence control-plane and worker waves within supported skew, and I preflight image availability, IPAM, and IAM in every region before the wave starts, since 'works in canary, fails in Wave 2' is usually replication lag or a region-specific tag."

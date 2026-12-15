@@ -1,0 +1,310 @@
+---
+title: "01 — Hyperscale mental model (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 01 — Hyperscale mental model
+
+*Socratic companion to [Lesson 1 — Hyperscale mental model](/lessons/01-hyperscale-mental-model). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:48)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/01-hyperscale-mental-model-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-01-hyperscale-mental-model.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/01-hyperscale-mental-model.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-01-hyperscale-mental-model.mp4) (4.6 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. If a cluster's control plane goes down, what goes down with it? What does that suggest about how big one cluster should be?
+
+<details>
+<summary>Hint</summary>
+
+Look at the 'Blast radius' row in the one-cluster versus many-cells table.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+In a single mega-cluster, a control-plane outage takes down **everything**. With many cells, the outage is contained to one cell.
+
+That makes the cluster a **blast-radius boundary**, and cell size becomes a product decision rather than a Kubernetes default. Teams aim for roughly 200–800 nodes per cell, so etcd stays under a few GB and an upgrade window fits in a night. GPU cells are often smaller, because driver and NPD noise is higher.
+
+</details>
+
+### Q2. Why does the unit of thinking shift from pod, to cluster (cell), to fleet as you grow? What breaks first at each scale?
+
+<details>
+<summary>Hint</summary>
+
+Walk the scale-band table from top to bottom.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Single cluster (1–200 nodes):** app config and quotas break first.
+- **Large cluster (500–5,000 nodes):** etcd and API server hotspots, CNI scale, and kubelet chatter.
+- **Hyperscale fleet (100+ clusters, 10K–100K+ nodes):** fleet lifecycle, blast radius, multi-region networking, identity, and change management.
+
+The hard problems move up a layer. At 10K nodes the question isn't "how do I schedule a pod"; it's identity, networking topology, and lifecycle automation.
+
+</details>
+
+### Q3. What lives in the fleet plane, and why keep it separate from the cells?
+
+<details>
+<summary>Hint</summary>
+
+Read the top box of the diagram. Where do you page from?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The fleet plane holds **inventory/CMDB, lifecycle controllers, policy and admission, and observability/paging** across all clusters. It's where you page, not a random bastion.
+
+**"Fleet plane ≠ workload plane":** provisioning, policy, and observability are cross-cutting products, while apps stay in cells. You keep a fleet plane whether you choose one big cluster or many small ones.
+
+</details>
+
+### Q4. Why are naming and pod-CIDR allocation called fleet work rather than cluster work?
+
+<details>
+<summary>Hint</summary>
+
+What happens to east-west traffic if two cells' pod CIDRs overlap?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+**Naming is an API.** `use1-prod-cell-07` encodes region, environment, purpose, and generation. Your paging, Terraform state, and CI matrices all hang off it.
+
+**CIDR planning is fleet work.** If pod CIDRs overlap across cells, you can't do east-west without NAT hell. Reserve supernets per region and allocate per cell from a registry (IPAM as a service). In the failures table, the fix for a pod-CIDR conflict is to freeze new clusters, renumber the offenders, and enforce the allocation API in Cluster CR validation.
+
+</details>
+
+### Q5. A node pool is configured with max: 2000 spot. Why might the lesson call that 'marketing'?
+
+<details>
+<summary>Hint</summary>
+
+Spot capacity depends on things you don't control.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Spot and preemptible pools lie about capacity. "max: 2000 spot" is marketing until you model **AZ supply and interruption rate**.
+
+Keep an **on-demand floor** per critical workload class. In the failures table, an empty spot pool during a market spike creates a batch backlog. The fix is a minimum on-demand capacity for latency-critical classes, a fallback MachineDeployment, and alerts on pending pods by priority class.
+
+</details>
+
+### Q6. Terraform says you have 102 clusters and Cluster API says 97. Which one is right, and how do you stop this from recurring?
+
+<details>
+<summary>Hint</summary>
+
+The lesson insists the source of truth be a particular kind of system.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Neither is automatically right. This is **drift**, from manual cloud deletes, failed reconciles, or orphaned state.
+
+Make the **reconciler authoritative**: desired Cluster CR → actual cloud resources, not a spreadsheet. Run a periodic audit job, and block human console deletes in prod orgs.
+
+</details>
+
+### Q7. What should 'Ready' mean for a cell, and how would you encode that?
+
+<details>
+<summary>Hint</summary>
+
+Look at the readiness: block in the conceptual Cluster CR.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Ready means **serving**, not "apiserver returns 200." The control plane can be healthy while CNI, DNS, or node-problem-detector is wedged.
+
+Encode it in the CR with `requireSyntheticProbe: true` and `maxNotReadyFraction: 0.05`. Then check it: `kubectl -n fleet-probes rollout status deploy/probe --timeout=60s --context use1-prod-cell-a`. Don't auto-promote a cell into the serving pool until the probe and its SLO are green.
+
+</details>
+
+### Q8. Set SLOs for a fleet. What is the SLI, at what level does the SLA sit, and how big is the error budget at the example target?
+
+<details>
+<summary>Hint</summary>
+
+The example SLO is 99.95% API availability per cell over 28 days. Work out 28 days in minutes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **SLI:** per-cell API availability and latency, the node-ready ratio per cell (a capacity SLI, not a page by itself), and the fleet SLI: the share of cells whose burn-rate rules are quiet.
+- **Example SLOs:** 99.95% API availability per cell over 28 days, and at least 99% of cells within SLO at any time.
+- **Error budget arithmetic:** 28 days × 24 × 60 = 40,320 minutes. 0.05% of that is about **20 minutes** of unavailability per cell per window.
+- **SLA:** customers buy a region or a global endpoint, so the SLA lives at that level. Per-cell SLOs stay internal, so one sick cell drains instead of triggering credits.
+
+</details>
+
+### Q9. Every cell suddenly rejects the deploy service account's tokens. What dependency failed, and what should have been in place?
+
+<details>
+<summary>Hint</summary>
+
+Find the 'Identity outage' row in the failures table.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A **central OIDC/IdP dependency without per-cell break-glass** failed.
+
+What should have been in place: a cache/JWKS strategy, an emergency local-cert admin kubeconfig in an offline safe, and a documented break-glass procedure. Pair that with the security section: break-glass is offline and audited, and there's no shared god admin.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="At which scale band do etcd / API server hotspots, CNI scale and kubelet chatter break first?" options={["Single cluster, 1\u2013200 nodes", "Large cluster, 500\u20135,000 nodes", "Hyperscale fleet, 100+ clusters", "They never break if you use a managed control plane"]} answer={1}>
+
+The lesson's table puts etcd/API server hotspots, CNI scale and kubelet chatter at 500–5,000 nodes. Small clusters break on app config and quotas; fleets break on lifecycle, blast radius, networking, identity and change management.
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="What is the recommended order for rolling a change across cells?" options={["All cells at once, during a quiet Friday night", "Canary \u2192 10% \u2192 50% \u2192 rest, with automatic halt on SLO burn", "Largest cell first, so problems show up fast", "Region by region, with a manual check after each"]} answer={1}>
+
+"Change is a pipeline, not a ticket." Progressive delivery is canary → 10% → 50% → rest with auto-halt on SLO burn, and never "all cells Friday night."
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="Several cells start burning error budget at the same time. What's the most likely cause, and the right first move?" options={["Independent hardware failures; debug each cell", "A noisy tenant; throttle it", "A global change (image, policy or control-plane version); freeze and roll back", "Spot interruptions; add on-demand capacity"]} answer={2}>
+
+Correlated burn across cells almost always means a global change. Freeze and roll back rather than debugging cell by cell.
+
+</MCQ>
+
+<MCQ n={4} kind="Multiple choice" q="Example SLO: 99.95% API availability per cell over 28 days. Roughly how much downtime does one cell's error budget allow per window?" options={["About 20 minutes", "About 2 hours", "About 4 hours", "Zero: any downtime breaches it"]} answer={0}>
+
+28 days = 40,320 minutes, and 0.05% of 40,320 ≈ 20.16 minutes. (The 99.95% figure is the lesson's example, not a recommendation.)
+
+</MCQ>
+
+**5. Scenario: what breaks / what would you do.** You get paged: 15% of nodes are NotReady in one cell, but the fleet SLO is still green. What do you check, and what do you do?
+
+<details>
+<summary>Show answer</summary>
+
+Treat it as a single-cell incident and keep the other cells serving.
+
+1. Confirm **zone skew** with `kubectl get nodes -L topology.kubernetes.io/zone`. The likely causes are an AZ brownout or a bad node image rolled to one MachineDeployment.
+2. **Pause the MachineDeployment rollout**, then cordon and drain the bad wave.
+3. **Roll back the AMI or image.**
+
+The fleet SLO being green is the design working: headroom and cell isolation contain the problem.
+
+</details>
+
+**6. Scenario: what breaks / what would you do.** Two regions' clusters get merged into one mesh, and suddenly east-west traffic breaks with pod-CIDR conflicts. What went wrong, and what's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+**Root cause:** ad-hoc CIDR allocation with no IPAM registry.
+
+**Fix:** freeze new clusters, renumber the offenders behind a maintenance window, and enforce the allocation API in Cluster CR validation (a webhook). Going forward, reserve supernets per region and allocate per cell from a registry.
+
+</details>
+
+**7. Capacity math.** A cell has nodeCount: 612 and maxNotReadyFraction: 0.05. (a) How many NotReady nodes can it tolerate before it fails readiness? (b) In the 15%-NotReady page, roughly how many nodes is that, and does the cell stay Ready?
+
+<details>
+<summary>Show answer</summary>
+
+(a) 612 × 0.05 = 30.6, so up to **30** NotReady nodes are within the threshold. The 31st breaks it.
+
+(b) 612 × 15% = 91.8, about **92** nodes, three times the threshold. The cell should drop out of Ready (out of the serving pool) while you investigate. The rest of the fleet keeps serving, which is why the fleet SLO can stay green.
+
+</details>
+
+**8. Capacity math.** You need about 10,000 nodes, and you size cells at 200–800 nodes each. What range of cell counts does that imply, and what pushes you toward the small end?
+
+<details>
+<summary>Show answer</summary>
+
+10,000 ÷ 800 = 12.5, so at least **13** cells. 10,000 ÷ 200 = **50** cells.
+
+Push toward smaller cells when etcd size and upgrade windows are tight, or for GPU cells, which the lesson says are often smaller because driver/NPD noise is higher. Either way, you need a fleet plane to manage them.
+
+</details>
+
+**9. Security.** You run `kubectl --context fleet-mgmt get clusterrolebindings -o wide` and find one service account bound as admin in every cell. Why is that a smell, and what replaces it?
+
+<details>
+<summary>Show answer</summary>
+
+One SA everywhere turns a leaked deploy credential into a **company-wide** incident. It erases the cell as a blast-radius boundary, which is also a security control.
+
+Replace it with **per-cell RoleBindings and short-lived OIDC tokens**, scoped per cell and per action. Use no long-lived shared kubeconfigs, and keep break-glass offline and audited.
+
+</details>
+
+**10. Security.** A sandbox training cell uses the same registry credentials (including write) as production inference cells. What's the risk, and what should the layout be?
+
+<details>
+<summary>Show answer</summary>
+
+A compromise in the sandbox can **push poisoned images or reach weights** used by prod inference. That turns a sandbox incident into a production supply-chain incident.
+
+Treat model-weight buckets, checkpoint stores and GPU node pools as high-value tenancy. Sandbox training cells must not share pull credentials or registry write paths with prod inference cells, and prod and sandbox belong in separate orgs/projects/TGW route tables.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Would you run 10K nodes in one cluster or fifty clusters of ~200?
+
+<details>
+<summary>Model answer</summary>
+
+"Many cells. A cluster is a blast-radius boundary: in one mega-cluster, a control-plane, CNI, or etcd incident is everything, but with cells it's one cell. Cells also let me canary an upgrade on one cell and roll in waves, from canary to 10% to 50% to the rest, with an automatic halt on SLO burn. Each control plane stays human-sized instead of fighting etcd and watch storms. And I get real tenancy and SKU isolation, such as separate GPU, prod, and sandbox clusters, with CIDRs allocated from a regional IPAM registry so cells never overlap.
+
+Before committing to a size, I'd measure watch count, etcd DB size, NotReady burn rate, and error budget. Teams often land around 200 to 800 nodes per cell, smaller for GPU. Either way, I'd run a fleet plane with inventory, lifecycle, policy, and observability, and I'd gate cell readiness on synthetic probes, not apiserver 200s."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 1 — Hyperscale mental model](/lessons/01-hyperscale-mental-model)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/01-hyperscale-mental-model.vtt) is the exact narration.
+
+- Next: [Learn 02](/learn/02-k8s-control-plane)

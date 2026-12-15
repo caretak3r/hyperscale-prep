@@ -1,0 +1,349 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:04.048
+Welcome to Lesson 2, the Kubernetes control plane at scale.
+
+2
+00:00:04.328 --> 00:00:07.613
+Interviewers here don't want a textbook list of components.
+
+3
+00:00:07.893 --> 00:00:10.773
+They want to know where latency and failure concentrate.
+
+4
+00:00:11.053 --> 00:00:13.251
+Five questions, each with a pause.
+
+5
+00:00:13.531 --> 00:00:15.301
+Answer out loud before I do.
+
+6
+00:00:16.681 --> 00:00:17.769
+First question.
+
+7
+00:00:18.049 --> 00:00:21.975
+The API server and etcd both sit in the control plane.
+
+8
+00:00:22.255 --> 00:00:24.836
+Which one is the hard ceiling at scale, and why?
+
+9
+00:00:25.816 --> 00:00:31.816
+[Pause and think — 6 seconds]
+
+10
+00:00:32.216 --> 00:00:35.075
+The API server is horizontally scalable.
+
+11
+00:00:35.355 --> 00:00:40.283
+If you need more, you run more of them behind a load balancer. etcd is different.
+
+12
+00:00:40.563 --> 00:00:43.649
+It's a strongly consistent store built on Raft, so it's
+
+13
+00:00:43.649 --> 00:00:46.173
+the source of truth and the write bottleneck.
+
+14
+00:00:46.453 --> 00:00:51.389
+That's why the lesson gives etcd explicit budgets: keep the database well
+
+15
+00:00:51.389 --> 00:00:55.648
+under about 8 gigabytes, and alarm much earlier, around 2 to 4.
+
+16
+00:00:55.928 --> 00:01:01.197
+Run 3 or 5 members, never an even count, and never share one quorum across cells.
+
+17
+00:01:01.477 --> 00:01:04.976
+The soundbite is: I size cells so etcd stays boring.
+
+18
+00:01:06.356 --> 00:01:07.316
+Here's the map.
+
+19
+00:01:07.596 --> 00:01:11.521
+Clients and operators hammer a set of HA API servers.
+
+20
+00:01:11.801 --> 00:01:15.927
+Inside each API server: the watch cache, API Priority and
+
+21
+00:01:15.927 --> 00:01:19.545
+Fairness, and admission, mutating then validating.
+
+22
+00:01:19.825 --> 00:01:22.940
+All of them share one etcd quorum of 3 or 5.
+
+23
+00:01:23.220 --> 00:01:26.994
+The controller manager, scheduler and cloud controller manager
+
+24
+00:01:26.994 --> 00:01:29.855
+are leader-elected, so one is active at a time.
+
+25
+00:01:30.135 --> 00:01:34.505
+And the right rail is your scale budget: etcd database
+
+26
+00:01:34.505 --> 00:01:37.985
+size, API QPS, watch count and webhook p99.
+
+27
+00:01:39.365 --> 00:01:40.496
+Second question.
+
+28
+00:01:40.776 --> 00:01:45.128
+Does every kubectl get, or every controller read, go to etcd?
+
+29
+00:01:46.108 --> 00:01:52.108
+[Pause and think — 6 seconds]
+
+30
+00:01:52.508 --> 00:01:55.025
+No, and saying yes is the interview trap.
+
+31
+00:01:55.305 --> 00:01:59.646
+At steady state, reads are mostly served from the API server's watch
+
+32
+00:01:59.646 --> 00:02:03.476
+cache. etcd is the source of truth and the write bottleneck.
+
+33
+00:02:03.756 --> 00:02:06.401
+Watch fan-out is the read-scale amplifier.
+
+34
+00:02:06.681 --> 00:02:09.911
+The danger is a LIST that isn't cache-friendly, because
+
+35
+00:02:09.911 --> 00:02:13.081
+it bypasses the watch cache and goes straight to etcd.
+
+36
+00:02:13.361 --> 00:02:15.089
+That's how you DDoS yourself.
+
+37
+00:02:15.369 --> 00:02:20.489
+So operators use shared informers and long-lived watches, set client limits
+
+38
+00:02:20.489 --> 00:02:25.268
+like a QPS of 20 with a burst of 40, and resync in hours, not seconds.
+
+39
+00:02:26.648 --> 00:02:27.757
+Third question.
+
+40
+00:02:28.037 --> 00:02:32.624
+Suddenly kubectl apply times out for everyone, and no pods get created.
+
+41
+00:02:32.904 --> 00:02:34.824
+The API server itself is up.
+
+42
+00:02:35.104 --> 00:02:36.256
+What do you suspect?
+
+43
+00:02:37.236 --> 00:02:44.236
+[Pause and think — 7 seconds]
+
+44
+00:02:44.636 --> 00:02:45.873
+An admission webhook.
+
+45
+00:02:46.153 --> 00:02:49.545
+Webhooks sit on the synchronous path of every create and update.
+
+46
+00:02:49.825 --> 00:02:53.853
+A slow webhook is a latency tax on every write, and a dead
+
+47
+00:02:53.853 --> 00:02:57.185
+webhook with failure policy Fail wedges deploys.
+
+48
+00:02:57.465 --> 00:02:59.876
+Check the webhook's endpoints and pods first.
+
+49
+00:03:00.156 --> 00:03:03.361
+Then set the timeout to something like 3 seconds rather
+
+50
+00:03:03.361 --> 00:03:06.449
+than leaving the default 10 hanging over every write.
+
+51
+00:03:06.729 --> 00:03:10.655
+Fail-open versus fail-closed is an explicit product decision.
+
+52
+00:03:10.935 --> 00:03:14.272
+Fail-closed for security, with a documented break-glass
+
+53
+00:03:14.272 --> 00:03:17.548
+to Ignore that's audited, and page the webhook owners.
+
+54
+00:03:18.928 --> 00:03:20.016
+Fourth question.
+
+55
+00:03:20.296 --> 00:03:26.696
+API server p99 latency spiked right after you onboarded about 40 new operators.
+
+56
+00:03:26.976 --> 00:03:28.277
+What do you look at first?
+
+57
+00:03:29.257 --> 00:03:36.257
+[Pause and think — 7 seconds]
+
+58
+00:03:36.657 --> 00:03:41.476
+Look at watch counts, LIST patterns in the audit log, webhook latency,
+
+59
+00:03:41.476 --> 00:03:45.468
+API Priority and Fairness queues, and etcd commit latency.
+
+60
+00:03:45.748 --> 00:03:50.888
+Then shed load: enforce client rate limits, move operators to shared informers,
+
+61
+00:03:50.888 --> 00:03:54.857
+break-glass the worst webhook, and surge API server replicas.
+
+62
+00:03:55.137 --> 00:03:57.996
+API Priority and Fairness is the seatbelt.
+
+63
+00:03:58.276 --> 00:04:03.652
+Give system, workload and admin traffic separate priority levels, because rejections
+
+64
+00:04:03.652 --> 00:04:08.900
+in workload high mean your controllers are being starved by friendly fire from CI.
+
+65
+00:04:09.180 --> 00:04:10.823
+And tie it back to Lesson 1.
+
+66
+00:04:11.103 --> 00:04:13.001
+Maybe this cell is simply too big.
+
+67
+00:04:14.381 --> 00:04:15.469
+Last question.
+
+68
+00:04:15.749 --> 00:04:19.206
+Pending pods are climbing and the scheduler is backlogged,
+
+69
+00:04:19.206 --> 00:04:21.232
+but CPU on the workers looks fine.
+
+70
+00:04:21.512 --> 00:04:22.792
+Where's the bottleneck?
+
+71
+00:04:23.772 --> 00:04:29.772
+[Pause and think — 6 seconds]
+
+72
+00:04:30.172 --> 00:04:31.751
+Very often it's etcd.
+
+73
+00:04:32.031 --> 00:04:36.932
+The lesson's story is a mysterious scheduler backlog that was really etcd
+
+74
+00:04:36.932 --> 00:04:41.161
+fsync latency from a noisy neighbor on the control-plane disks.
+
+75
+00:04:41.441 --> 00:04:45.376
+Check etcd endpoint status and disk iowait, and
+
+76
+00:04:45.376 --> 00:04:49.143
+move etcd onto dedicated SSD or NVMe volumes.
+
+77
+00:04:49.423 --> 00:04:54.863
+The other suspect is a scheduler plugin that calls an external API for every pod.
+
+78
+00:04:55.143 --> 00:04:57.191
+Keep filter and score pure and fast.
+
+79
+00:04:57.471 --> 00:05:03.292
+For SRE, page when etcd has no leader, and open a ticket when fsync p99
+
+80
+00:05:03.292 --> 00:05:08.457
+creeps up or the database passes about 80 percent of its quota.
+
+81
+00:05:09.837 --> 00:05:11.331
+Five soundbites to keep.
+
+82
+00:05:11.611 --> 00:05:17.243
+The API server is horizontally scalable, and etcd is the consistency bottleneck.
+
+83
+00:05:17.523 --> 00:05:21.299
+Most reads are watch-cache hits, so LIST to etcd is a smell.
+
+84
+00:05:21.579 --> 00:05:23.904
+Admission webhooks sit on the synchronous path.
+
+85
+00:05:24.184 --> 00:05:29.048
+A control-plane outage is a blast-radius event, which is why we run many cells.
+
+86
+00:05:29.328 --> 00:05:32.421
+And API Priority and Fairness is the seatbelt.
+
+87
+00:05:32.701 --> 00:05:34.771
+Now try the walkthrough and quiz below.

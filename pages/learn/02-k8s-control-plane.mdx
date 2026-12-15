@@ -1,0 +1,312 @@
+---
+title: "02 — Kubernetes control plane internals at scale (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 02 — Kubernetes control plane internals at scale
+
+*Socratic companion to [Lesson 2 — Kubernetes control plane internals at scale](/lessons/02-k8s-control-plane). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:36)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/02-k8s-control-plane-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-02-k8s-control-plane.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/02-k8s-control-plane.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-02-k8s-control-plane.mp4) (4.4 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. What does each control-plane component do, and what breaks first at scale?
+
+<details>
+<summary>Hint</summary>
+
+There are five: kube-apiserver, etcd, controller-manager, scheduler, cloud-controller-manager.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **kube-apiserver:** the front door (authn/authz, admission, aggregation, watch fan-out). It breaks on watch storms, webhook timeouts, LISTs of huge collections, and APF saturation.
+- **etcd:** the strongly consistent Raft store. It breaks on size growth, slow fsync, quorum loss, compaction debt, and NOSPACE.
+- **controller-manager:** reconciliation loops. It breaks on stampeding requeues, leader-election flaps, and deep workqueues.
+- **scheduler:** binds pods to nodes. It breaks on queue depth, plugin latency, unschedulable backlog, and preemption storms.
+- **cloud-controller-manager:** cloud LBs, routes, and nodes. It breaks on cloud API rate limits, stale node objects, and partial route programming.
+
+</details>
+
+### Q2. Trace a write request from kubectl to etcd. Where can it stall?
+
+<details>
+<summary>Hint</summary>
+
+TLS and authn, then authz, then two kinds of admission, then the write.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Client → TLS + authn → authz (RBAC/Node) → **mutating admission** → **validating admission** → etcd write → watch fan-out.
+
+It can stall at any synchronous hop. The usual suspects are a slow or down webhook (admission) and etcd commit latency. Reads branch off to the watch cache instead of etcd.
+
+</details>
+
+### Q3. Why is a LIST without a cache-friendly resourceVersion dangerous?
+
+<details>
+<summary>Hint</summary>
+
+Where is that LIST served from?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+It **bypasses the watch cache and hits etcd hard**, and etcd is the write bottleneck and the consistency ceiling. Multiply that by every custom controller doing a full LIST + resync every 30s on a huge CRD, and you DDoS yourself.
+
+Good pattern: shared informers, long-lived watches, bounded workqueues, client-side rate limits (`--kube-api-qps=20`, `--kube-api-burst=40`), and `resyncPeriod` tuned to hours, not seconds.
+
+</details>
+
+### Q4. How should you size and place etcd?
+
+<details>
+<summary>Hint</summary>
+
+Look at the etcd budget table and the HA shape.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **DB size:** keep it well under ~8 GB in practice, and alarm earlier (2–4 GB). Restore time is your RTO.
+- **Latency:** p99 apply/commit in low milliseconds.
+- **Members:** 3 (common) or 5 (stricter quorum). Never an even count, and never shared across cells.
+- **Disks:** dedicated low-latency SSD/NVMe, never shared with noisy app workloads.
+- **Snapshots:** automated, off-box, with tested restores. An untested backup is fiction.
+
+The "never even" rule is Raft majority arithmetic: 3 members tolerate 1 failure, while 4 members still tolerate only 1. The fourth member adds cost without adding fault tolerance.
+
+</details>
+
+### Q5. What is API Priority and Fairness (APF) protecting you from, and how do you configure it?
+
+<details>
+<summary>Hint</summary>
+
+Who causes friendly-fire outages?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Without APF, a debug `kubectl get pods -A` from a CI job can starve controllers. APF is the **seatbelt** against friendly fire from CI and custom controllers.
+
+`--max-requests-inflight` and `--max-mutating-requests-inflight` are blunt instruments. Prefer APF queues with named PriorityLevels for system, workload, and admin traffic. Protect `kube-system` and the leaders, and rate-limit CI kubeconfigs. Watch `apiserver_flowcontrol_rejected_requests_total` per priority level.
+
+</details>
+
+### Q6. Your validating webhook guards pod creation. Fail-open or fail-closed? What timeout?
+
+<details>
+<summary>Hint</summary>
+
+One choice wedges deploys; the other can wedge security.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Fail-closed (`failurePolicy: Fail`) wedges deploys when the webhook is down. Fail-open can wedge security. It's an **explicit product decision**: document it, and pair it with a break-glass runbook.
+
+For security policy, the lesson says fail-closed, with break-glass. Set `timeoutSeconds: 3` rather than the default 10s, and treat webhook p99 like an apiserver SLO. Pin webhook images, give it a least-privilege SA, and use mTLS to the webhook.
+
+</details>
+
+### Q7. Controllers 'randomly' stop reconciling for minutes, and Deployments don't roll. What's happening?
+
+<details>
+<summary>Hint</summary>
+
+Controllers are leader-elected.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+**Leader election loss** from apiserver or etcd blips: an overloaded control plane or etcd latency makes the controllers thrash.
+
+Fix: stabilize etcd, tune lease durations carefully, make sure only one active CCM/KCM is running, and alert on leader changes (`etcd_server_leader_changes_seen_total`).
+
+</details>
+
+### Q8. What SLIs and SLOs would you set for the control plane, and why quote upstream?
+
+<details>
+<summary>Hint</summary>
+
+SIG Scalability defines them.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **SLIs:** mutating latency from `apiserver_request_sli_duration_seconds` (which excludes webhook time and APF queue wait, so measure those separately); read latency by scope; APF rejections and wait; etcd fsync, commit, leader, and DB size ÷ quota.
+- **Upstream SLOs (SIG Scalability):** mutating single-object calls ≤ 1 s at p99. Read-only calls ≤ 1 s at resource scope, ≤ 5 s at namespace scope, and ≤ 30 s at cluster scope, all at p99.
+- **SLA:** a managed control plane's SLA covers the API endpoint only. It doesn't cover your webhooks, your CRD controllers, or an etcd you filled.
+
+</details>
+
+### Q9. On a managed control plane (GKE/EKS/AKS), what changes for you, and what doesn't?
+
+<details>
+<summary>Hint</summary>
+
+What does the vendor hide?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Managed control planes **hide etcd, not the symptoms**. You still watch apiserver latency, webhook errors, and object counts. The difference is that you open a vendor ticket instead of SSHing to etcd.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="Which component is the consistency and write bottleneck that you size cells around?" options={["kube-apiserver", "etcd", "kube-scheduler", "cloud-controller-manager"]} answer={1}>
+
+The apiserver scales horizontally (add replicas). etcd is the strongly consistent Raft store, the source of truth and write bottleneck: "I size cells so etcd stays boring."
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="Where are most steady-state reads served from?" options={["Directly from etcd", "The apiserver watch cache", "Each node's kubelet", "The scheduler's queue"]} answer={1}>
+
+Reads at steady state are mostly watch-cache hits. A LIST that bypasses the cache and goes to etcd is a smell, and the classic way to DDoS yourself.
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="How many etcd members should a cell run?" options={["2, for a primary and a replica", "3 or 5, never an even count, never shared across cells", "4, for extra safety", "One per apiserver"]} answer={1}>
+
+The lesson says 3 (common) or 5 (stricter quorum), never an even count, and one quorum per cell. Sharing etcd couples blast radius and upgrade freezes.
+
+</MCQ>
+
+<MCQ n={4} kind="Multiple choice" q="API Priority queues show rejections climbing for workload-low. Most likely cause?" options={["etcd ran out of space", "CI jobs and scrapers competing with system traffic", "A node ran out of disk", "The scheduler lost leader election"]} answer={1}>
+
+From the failures table: CI and scrapers are competing with system traffic. Fix it with separate PriorityLevels, protect kube-system and the leaders, rate-limit CI kubeconfigs, and move teams off -A LISTs.
+
+</MCQ>
+
+**5. Scenario: what breaks / what would you do.** Right after an apiserver upgrade, you see a watch reconnect stampede and a brief outage. What happened, and how do you do the next one?
+
+<details>
+<summary>Show answer</summary>
+
+Rolling the apiservers **without enough capacity for the reconnect**: thousands of clients reconnect at once, a thundering herd.
+
+Next time: surge apiserver replicas before the bounce, use staggered shutdown, verify APF, and soak the canary cell first (the Lesson 1 wave).
+
+</details>
+
+**6. Scenario: what breaks / what would you do.** etcd raises NOSPACE and the DB is over the alarm threshold. What caused it, and what do you do?
+
+<details>
+<summary>Show answer</summary>
+
+**Causes:** compaction isn't running, giant objects, or Event spam.
+
+**Fix:** compact and defrag per the runbook, find the large keys, fix the Event floods, and restore from a snapshot if the data is corrupted. Raise the alarms earlier next time (2–4 GB). SRE practice is to ticket when DB size passes about 80% of quota.
+
+</details>
+
+**7. Capacity math.** You onboard 40 operators, each running with `--kube-api-qps=20` and `--kube-api-burst=40`. What is the worst-case steady and burst request load they can put on the apiserver, and why does that argue for APF?
+
+<details>
+<summary>Show answer</summary>
+
+Steady: 40 × 20 = **800 QPS**. Burst: 40 × 40 = **1,600** requests.
+
+Client-side limits cap each client, not the total. APF gives the apiserver its own fairness: named PriorityLevels so system and leader traffic aren't starved by the aggregate. Shared informers and long resyncs keep each operator's real load far below its cap. That aggregate load is the lesson's "apiserver p99 spike after onboarding ~40 operators" story.
+
+</details>
+
+**8. Capacity math.** Upstream SIG Scalability SLOs: what p99 latency should a cluster-scoped LIST meet, compared with a namespace-scoped LIST and a single-object mutation?
+
+<details>
+<summary>Show answer</summary>
+
+- Mutating single-object call: **≤ 1 s** at p99.
+- Read-only at resource scope: ≤ 1 s. At namespace scope: **≤ 5 s**. At cluster scope: **≤ 30 s**.
+
+That's why the lesson tracks read latency **by scope**: a cluster-scoped LIST of 200k pods is a different SLI from a GET.
+
+</details>
+
+**9. Security.** Where does policy enforcement live in the control plane, and name three hardening controls you'd put there.
+
+<details>
+<summary>Show answer</summary>
+
+The apiserver is the **policy chokepoint**. Authn, authz, admission, and audit all sit on the request path. Any three of:
+
+- RBAC plus the Node authorizer for least privilege
+- Admission as a policy gate (PSS / Kyverno / Gatekeeper / ValidatingAdmissionPolicy), fail-closed with break-glass
+- Audit logs shipped to immutable storage, alerting on `get secrets`, anonymous access, and privilege escalation
+- etcd encryption at rest for Secrets (preferably external KMS), with etcd peers locked to the control plane
+- Webhook supply chain: pinned images, least-privilege SA, mTLS
+
+</details>
+
+**10. Security.** For an AI/ML fleet, what should admission and audit specifically guard against?
+
+<details>
+<summary>Show answer</summary>
+
+Admission must **gate unsigned model/runtime images** and deny world-readable Secret mounts for weight pullers. Audit who can create Jobs that mount checkpoint volumes: a malicious training Job with cluster-admin is a **weight-exfiltration path**.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Our apiserver p99 spiked after we onboarded 40 operators. What do you look at first?
+
+<details>
+<summary>Model answer</summary>
+
+"I'd start with how the new operators talk to the apiserver. That means watch counts, LIST patterns in the audit log (especially LISTs that bypass the watch cache and hit etcd), admission webhook latency, APF queue waits and rejections per priority level, and etcd commit and fsync latency.
+
+To shed load: enforce client QPS limits, move the operators to shared informers with long resyncs, break-glass the worst webhook to Ignore with an audit trail, and surge apiserver replicas. I'd give system, workload, and admin traffic separate APF priority levels so friendly fire can't starve controllers.
+
+Longer term, I'd measure against the upstream SLOs (mutations ≤ 1 s at p99) and ask whether this cell is simply too big. The apiserver scales out; etcd is the ceiling, so I size cells so etcd stays boring."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 2 — Kubernetes control plane internals at scale](/lessons/02-k8s-control-plane)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/02-k8s-control-plane.vtt) is the exact narration.
+
+- Next: [Learn 03](/learn/03-cluster-provisioning-lifecycle)
