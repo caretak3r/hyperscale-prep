@@ -1,0 +1,187 @@
+lesson: 13
+title: "AI/ML security: model weights & checkpoint hardening"
+derived:
+  - value: "400"
+    why: "illustrative 400 GB checkpoint"
+  - value: "8"
+    why: "400 GB ÷ 100 GB × 2 min"
+  - value: "4"
+    why: "400 ÷ 100"
+video:
+  - slide: title
+    heading: "Model weights & checkpoint hardening"
+    sub: "A Socratic walkthrough of Lesson 13"
+    say: >
+      Welcome to Lesson 13. Lesson 12 closed the image half of the supply chain. This lesson closes the weight and checkpoint half: the multi-gigabyte blobs that training writes and inference pulls, often with weaker controls than the containers around them.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Your serving image is signed and verified. Why is that still unsafe if the checkpoint bucket is broadly readable?"
+    say: >
+      First question. Your serving image is signed and verified at admission. Why is that still unsafe, if the checkpoint bucket is world-readable or readable by the node role?
+    pause: 7
+  - slide: answer
+    heading: "Signed image + unsigned weight = still broken"
+    bullets:
+      - "The image is only half the artifact; weights are the other half"
+      - "Broad GetObject → poisoned or exfiltrated weights"
+      - "Weights are artifacts: content hash, CMEK, sign, promote"
+      - "Verify both planes"
+    say: >
+      Because the image is only half the artifact. The model's behavior lives in the weights.
+      If the bucket is world-readable, or any pod can read it through the node role, attackers can exfiltrate the model, and anyone with broad write can poison it. The lesson's failure is exactly this: signed image, poisoned weights.
+      So treat weights as artifacts with the same discipline as images: content hash, customer-managed encryption keys, signing, and a promotion step.
+      Signed image plus unsigned weight is still broken. Verify both planes.
+  - slide: diagram
+    heading: "The map: train → encrypt/sign → private store → IAM gate → inference"
+    caption: "Training SA writes staging · SSE-KMS / CMEK + signing · bucket or OCI artifact · writer/reader IAM · verified pull"
+    say: >
+      Here's the map, left to right.
+      A training job writes a checkpoint with a hash and a versioned key.
+      It's encrypted with SSE-KMS or CMEK and signed with cosign or model signing, plus an attestation.
+      It lands in a private store: a bucket with staging and prod prefixes, or an OCI model artifact via ORAS.
+      Then IAM gates access with separate writer and reader identities, and admission verifies the digest and signature before inference pulls, with audit.
+  - slide: question
+    q: "Draw the writer / promote / reader IAM split. Who may Put, who may Get, and where?"
+    say: >
+      Second question. Draw the IAM split for writer, promote and reader. Who may put, who may get, and on which prefixes?
+    pause: 7
+  - slide: answer
+    heading: "Training writes staging; promote signs; inference reads"
+    bullets:
+      - "Training SA: PutObject on staging only"
+      - "Promote CI: copy + sign + attest into prod"
+      - "Inference SA: GetObject + kms:Decrypt on prod; never the node role"
+      - "Guardrail: SCP / org policy so training can't Put to prod"
+    say: >
+      The training service account can write to the staging prefix only.
+      A separate promote pipeline copies, signs and attests the checkpoint into the prod prefix or registry.
+      The inference service account gets GetObject and KMS decrypt on prod, through Workload Identity or IRSA. Never the node role.
+      The footgun is a training role that also has prod PutObject. The lesson's failure is a training job that wrote straight to prod. Fix it with staging-only put, a separate promote CI, and an org policy guardrail.
+      And watch notebooks. A notebook namespace that can list every production model is an exfiltration path.
+  - slide: question
+    q: "Why do content-hash keys plus Object Lock beat a mutable latest.safetensors?"
+    say: >
+      Third question. Why do content-hash keys plus object lock beat a mutable latest dot safetensors?
+    pause: 6
+  - slide: answer
+    heading: "Mutable latest is the tag-moving problem for ML"
+    bullets:
+      - "Overwriting the same key loses history and provenance"
+      - "Content-hash keys + versioning + Object Lock on prod"
+      - "Deny mutable latest aliases by policy"
+      - "Mirror cells copy signatures too; cosign tree in DR"
+    say: >
+      Mutable latest dot safetensors in prod is the tag-moving problem from Lesson 12, for ML.
+      If promotion overwrites the same key, you lose history, rollback and provenance, and you can't prove what a replica actually loaded.
+      Use content-hash keys, versioning, and object lock on prod, and deny mutable latest aliases in policy.
+      Same with mirrors. Works in staging, fails in cell B usually means the mirror copied the objects but not the signatures. Mirror signatures with artifacts, and check with cosign tree in the DR cell.
+  - slide: question
+    q: "Inference replicas fail with AccessDenied on KMS Decrypt right after a key rotation. What happened?"
+    say: >
+      Last question. Right after a key rotation, inference replicas fail with access denied on KMS decrypt.
+      What happened, and how do you avoid it?
+    pause: 6
+  - slide: answer
+    heading: "CMEK rotation needs a dual-grant window"
+    bullets:
+      - "Reader role lacks kms:Decrypt on the new key, or the wrong key ARN"
+      - "Dual-grant window, then drop the old key"
+      - "Serve fan-out can throttle KMS: enable S3 Bucket Keys, cache"
+      - "Weights sit on the cold-start and recovery path: SLO it"
+    say: >
+      The reader role is missing KMS decrypt on the active key, or points at the wrong key ARN after rotation.
+      Rotate with a dual-grant window: grant decrypt on both keys, move the data, then drop the old one. Otherwise serving dies on decrypt.
+      A related failure is mass KMS throttling when many replicas start at once. Enable S3 bucket keys or the equivalent, cache, and watch KMS quotas.
+      This matters for SRE because weight controls sit on the cold start and recovery path. If verification or KMS is slow, the replicas you need during an incident can't load.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Weights are artifacts: hash, CMEK, sign, promote"
+      - "Training writes staging; inference reads with WI, never the node role"
+      - "Mutable latest.safetensors is the tag-moving problem"
+      - "Signed image + unsigned weight = still broken"
+      - "CMEK rotation: dual-grant window"
+    say: >
+      Soundbites.
+      Weights are artifacts: content hash, CMEK, sign, promote.
+      Training writes staging, promote signs into prod, and inference reads with Workload Identity, never the node role.
+      A mutable latest dot safetensors is the tag-moving problem for ML.
+      Signed image plus unsigned weight is still broken.
+      And CMEK rotation needs a dual-grant window.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Walk the weight lifecycle and the footgun at each stage."
+    hint: "Train, checkpoint, promote."
+    answer: |
+      - **Train:** the job writes checkpoints to `s3://models-staging/...` only. Footgun: the training SA also has prod PutObject.
+      - **Checkpoint:** periodic / best / final, with the hash recorded in job metadata. Footgun: overwriting the same key each epoch.
+      - **Promote:** copy + sign + attest into the prod prefix/registry.
+  - q: "When do you pick ORAS + cosign, versus cosign sign-blob or OpenSSF model-signing?"
+    hint: "Where do the weights live?"
+    answer: |
+      **ORAS + cosign** packages models as OCI artifacts, so they reuse the Lesson 12 admit path (digest + signature verify). Raw buckets need **cosign sign-blob** or **OpenSSF model-signing** (for directories) plus checksum manifests and a verifier step.
+  - q: "What provenance should a promoted checkpoint carry?"
+    hint: "Provenance row."
+    answer: |
+      Attest the **trainer identity, git commit, dataset digest, and framework image digest**, alongside sha256 manifests and the signature.
+  - q: "Name three exfiltration paths from training/notebook namespaces and a control for each."
+    hint: "List, egress, tokens."
+    answer: |
+      - **Notebook ListBucket on prod models** (shared SA / node role): split writer/reader, prefix IAM, deny List on prod from the notebook namespace.
+      - **Exfil to public HF from the training namespace** (no egress policy): NetworkPolicy / egress proxy and a private mirror.
+      - **HF token in env:** external secrets.
+  - q: "What are the 'table stakes' storage controls, and what's the interview differentiator?"
+    hint: "Soundbites."
+    answer: |
+      Table stakes: private stores only, **Block Public Access**, uniform bucket-level access, and **CMEK**, reached over VPC endpoints / Private Google Access. The differentiator is the **writer/reader split plus audit** (GetObject audit, no node-role access).
+  - q: "What SLIs and example SLOs cover the weight path?"
+    hint: "Cold start and recovery."
+    answer: |
+      - Verified weight-load success (verifier init-container outcomes, or a custom `weights_verify_total{result}`).
+      - Bucket read health (`5xxErrors`, `FirstByteLatency`).
+      - Checkpoint durability (commit marker + valid signature).
+      - Security SLI: unsigned/unverified load attempts, target **zero**.
+
+      Example SLOs (examples only): 99.9% of weight loads verify and succeed first try, p95 fetch ≤ 2 min per 100 GB in-region, and zero unsigned loads (non-zero pages security).
+quiz:
+  - kind: mc
+    q: "Which identity should inference pods use to read weights?"
+    options: ["The node instance role", "A workload SA via WI/IRSA with GetObject + kms:Decrypt on prod", "The training SA", "A shared access key"]
+    answer: 1
+    explain: "\"Inference SA is GetObject + kms:Decrypt, never the node role.\""
+  - kind: mc
+    q: "A promote overwrote `latest.safetensors`. What's the structural fix?"
+    options: ["More frequent backups", "Content-addressed keys + Object Lock; ban latest in prod", "Larger bucket", "Disable versioning"]
+    answer: 1
+    explain: "Mutable prod keys are the tag-moving problem for ML."
+  - kind: mc
+    q: "Mass KMS throttling when serving fans out. What helps?"
+    options: ["Per-object GenerateDataKey", "S3 Bucket Keys / equivalent, caching, watching KMS quotas", "Disable encryption", "Use the node role"]
+    answer: 1
+    explain: "Per-object GenerateDataKey without bucket keys is the cause."
+  - kind: scenario
+    q: "Admission rejects a model OCI pull in one cell only. What do you check?"
+    answer: |
+      The signature wasn't mirrored, the attestor is wrong, or the tag moved. Pin the digest, fleet-sync trust roots, and mirror referrers (Lesson 12).
+  - kind: scenario
+    q: "A notebook user can list every production model. What's wrong, and what's the fix?"
+    answer: |
+      A shared SA or node role has `s3:ListBucket` on `models/*`. Split writer and reader, use prefix-scoped IAM, and deny List on prod from the notebook namespace. Pair it with NetworkPolicy.
+  - kind: capacity
+    q: "Example SLO: p95 weight fetch ≤ 2 min per 100 GB from the in-region bucket. What's the p95 budget for a 400 GB checkpoint, and why does it matter for RTO?"
+    answer: |
+      400 ÷ 100 = 4 units × 2 min = **8 minutes** at p95, before verification and model init. That fetch-and-verify time is a floor on the **RTO** you can quote for a regional failover, because replacement replicas can't serve until their weights load.
+  - kind: security
+    q: "What should the security SLI for weights be, and what happens when it's non-zero?"
+    answer: |
+      Unsigned or unverified load attempts, with a target of **zero**, measured from admission denials and verifier failures. Any non-zero value **pages security**.
+  - kind: security
+    q: "Training jobs wrote directly into the prod model prefix. Which controls stop this?"
+    answer: |
+      Staging-only PutObject for the training SA, a separate promote CI that signs and attests into prod, and an **SCP / org policy guardrail** denying prod Put from training identities.
+explain_back:
+  prompt: "Why is a signed serving image still unsafe if the checkpoint bucket is readable by the node role?"
+  answer: |
+    "Because the image is only half the artifact. The weights decide what the model does, and if any pod can read them through the node role, or the bucket is broadly readable or writable, the model can be exfiltrated or poisoned while the image still verifies. So I treat weights like images: content-hash keys with versioning and Object Lock, CMEK encryption, a signature plus provenance (trainer identity, commit, dataset and framework digests), and promotion as a gated step.
+
+    IAM is split three ways. Training writes staging only, a promote pipeline signs into prod, and inference reads prod with GetObject and kms:Decrypt through Workload Identity, never the node role. Mirrors copy signatures, rotations use a dual-grant window, and unsigned loads have a zero-tolerance SLI that pages security."

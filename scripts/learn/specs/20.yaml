@@ -1,0 +1,182 @@
+lesson: 20
+title: "Training/inference scheduling: gang, Kueue/Volcano, fair-share"
+derived:
+  - value: "40"
+    why: "5 Running pods × 8 GPUs idle in NCCL wait"
+  - value: "64"
+    why: "3 Pending pods × 8 GPUs = 24 more needed; 8 × 8 = 64 total for the gang"
+  - value: "24"
+    why: "3 × 8 GPUs still needed"
+video:
+  - slide: title
+    heading: "Gang scheduling, Kueue & Volcano"
+    sub: "A Socratic walkthrough of Lesson 20"
+    say: >
+      Welcome to Lesson 20. Lesson 18 gave you SKU pools, and Lesson 19 made fabric schedulable. Now: can you admit multi-pod training without half-placing a gang, and share scarce GPUs fairly between teams?
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why does Job parallelism without gang semantics waste GPUs on multi-pod training?"
+    say: >
+      First question. Why does a plain Job with parallelism 8, and no gang semantics, waste GPUs on multi-pod training?
+    pause: 7
+  - slide: answer
+    heading: "Job parallelism is not a gang"
+    bullets:
+      - "Scheduler places pods independently"
+      - "5 Running, 3 Pending forever"
+      - "5 × 8 = 40 GPUs idle in NCCL wait"
+      - "Fix: all-or-nothing admission, then start ranks"
+    say: >
+      The scheduler places each pod independently. With parallelism 8, you can get 5 pods running and 3 pending forever.
+      Training needs every rank, so the 5 that started sit in NCCL wait, and with 8 GPUs each, that's 40 GPUs idle. Partial placement is how you waste a rack.
+      The fix is all-or-nothing. Kueue admits the whole workload and uses waitForPodsReady, or Volcano's PodGroup sets minMember. Don't start ranks until the workload is admitted.
+  - slide: diagram
+    heading: "Jobs → LocalQueue → ClusterQueue/Cohort → Flavors → scheduler"
+    caption: "LocalQueue (UX) · ClusterQueue (contract: nominal, borrow, lend) · ResourceFlavor (SKU + topology) · Volcano PodGroup side path"
+    say: >
+      Here's the flow. Jobs go to a LocalQueue in their namespace. That's the UX.
+      The LocalQueue points to a ClusterQueue, which is the contract: nominal quota, borrowing and lending within a cohort, fair share and preemption.
+      ResourceFlavors encode SKU and topology, like h100 nvlink or a100 mig.
+      Kueue admits quota, then kube-scheduler places pods. Volcano is a side path that does both for its own pods.
+      Inference takes a separate, isolated path.
+  - slide: question
+    q: "What breaks if a team borrows cohort GPUs forever with no reclaim?"
+    say: >
+      Second question. Teams in a cohort can borrow each other's unused quota. What breaks if a team borrows forever, with no reclaim or preemption?
+    pause: 6
+  - slide: answer
+    heading: "Borrow without reclaim is theft with good intentions"
+    bullets:
+      - "Lender can't get its own nominal quota back"
+      - "Enable reclaimWithinCohort + PriorityClass"
+      - "Alert on CQ borrowing age"
+      - "Dampen preemption storms: borrowingLimit"
+    say: >
+      The lending team can't get its own nominal quota back. Borrowed GPUs never return, and fair share is a story you tell finance.
+      Enable reclaim within cohort and use priority classes, and alert on how long a ClusterQueue has been borrowing.
+      But don't overcorrect. Aggressive reclaim with short jobs causes a preemption storm. Dampen it with a borrowing limit.
+      And when you preempt, preempt the whole workload. Orphan ranks still hold checkpoints.
+  - slide: question
+    q: "Why must train gangs and latency inference not share a ClusterQueue?"
+    say: >
+      Third question. Why must training gangs and latency-sensitive inference not share a ClusterQueue without isolation?
+    pause: 6
+  - slide: answer
+    heading: "Inference never queues behind a gang"
+    bullets:
+      - "Train burst borrows inference GPUs → p99 explodes"
+      - "Separate flavors / pools, taints, NetPol"
+      - "Don't admit a gang that can't pack one fabric island"
+      - "Flavors + TAS for block / rack"
+    say: >
+      Because a training burst borrows the inference GPUs, and inference p99 explodes. Inference has a latency SLO and must never queue behind a gang.
+      Separate the flavors and pools, with taints and NetworkPolicy, as in Lessons 14 and 18.
+      And bring topology into admission. A gang that packs but runs 10 times slower ignored topology at admit. Use flavors plus topology-aware scheduling for block and rack. Don't admit a gang that can't pack into one fabric island.
+  - slide: question
+    q: "Why must queue admins not be weight writers?"
+    say: >
+      Last question. List security controls for an admitted gang that pulls weights, and explain why queue admins must not be weight writers.
+    pause: 6
+  - slide: answer
+    heading: "Queues and gangs concentrate power"
+    bullets:
+      - "Only platform mutates CQ / Flavor; teams create LocalQueue"
+      - "Queue admin ≠ weight writer ≠ registry pusher"
+      - "Per-Workload WI + CMEK; no node-wide s3:*"
+      - "Sign kueue / volcano controllers like trainers"
+    say: >
+      Creating a ClusterQueue is creating money and blast radius, so only the platform may mutate ClusterQueues and flavors. Teams only create LocalQueues in their own namespace.
+      Queue RBAC must not imply object store admin. Split the roles. The weight writer service account gets Workload Identity only on jobs that write checkpoints.
+      Use per-workload identity with CMEK, and no node-wide storage roles.
+      And sign the Kueue and Volcano controllers and webhooks like you sign the trainers. They sit on the admit path.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Job parallelism is not a gang"
+      - "Kueue admits quota; kube-scheduler places"
+      - "LocalQueue is UX; ClusterQueue is the contract; Flavor is SKU + topology"
+      - "Fair-share needs preemption"
+      - "Argo orchestrates steps; Kueue orchestrates GPU scarcity"
+    say: >
+      Soundbites.
+      Job parallelism is not a gang.
+      Kueue admits quota, and kube-scheduler places.
+      LocalQueue is UX, ClusterQueue is the contract, and ResourceFlavor is SKU plus topology.
+      Fair share needs preemption, or it's a story you tell finance.
+      And Argo orchestrates steps, while Kueue orchestrates GPU scarcity.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Name Kueue's LocalQueue, ClusterQueue, ResourceFlavor, and Cohort, and what each one decides."
+    hint: "UX, contract, SKU, sharing."
+    answer: |
+      - **LocalQueue:** the namespaced submission point (the UX).
+      - **ClusterQueue:** the contract, with nominal quota, borrow/lend, and preemption.
+      - **ResourceFlavor:** SKU + topology (e.g. `h100-nvlink`, `a100-mig`).
+      - **Cohort:** the group of CQs that lend and borrow among themselves under fair-share.
+  - q: "How does Volcano's PodGroup `minMember` differ from Kueue's admit + `waitForPodsReady`?"
+    hint: "Who places."
+    answer: |
+      Volcano schedules the pods itself, so the gang plugin won't bind any pod until `minMember` can be placed. Kueue only admits quota (all-or-nothing) and lets kube-scheduler place. `waitForPodsReady` evicts and requeues a workload whose pods don't all become ready in time.
+  - q: "A workload is Pending forever while GPUs look \"free\". What do you check?"
+    hint: "Flavor."
+    answer: |
+      A flavor mismatch (an A100 job sent to an H100-only CQ) or the wrong LocalQueue. Align the ResourceFlavor labels and check `kubectl describe workload` and CQ status.
+  - q: "Team B sits idle while Team A is stuck. What's wrong?"
+    hint: "Head-of-line."
+    answer: |
+      Head-of-line blocking from StrictFIFO with a huge gang in front. Use BestEffortFIFO or priority, and split interactive and training queues.
+  - q: "A workload is admitted, then evicted on timeout. What's the cause?"
+    hint: "Slow nodes, pulls."
+    answer: |
+      Nodes are slow, image pulls drag, or the RDMA device plugin isn't ready. Add `waitForPodsReady` backoff, a mirror registry, and pinned digests (L12).
+  - q: "Which Kueue SLIs does an SRE own?"
+    hint: "Wait, backlog, preemption, usage."
+    answer: |
+      - `kueue_admission_wait_time_seconds` per CQ.
+      - `kueue_pending_workloads` split active vs **inadmissible**. Inadmissible needs a human or a quota fix.
+      - Preempted/evicted totals by reason.
+      - Usage ÷ nominal quota.
+
+      Example SLOs: reserved-quota training admitted ≤ 15 min at p95, and burst jobs ≤ 4 h.
+quiz:
+  - kind: mc
+    q: "What does Kueue do versus kube-scheduler?"
+    options: ["Kueue places pods", "Kueue admits quota; kube-scheduler places", "They're the same", "Kueue replaces the scheduler"]
+    answer: 1
+    explain: "Volcano does both for its own pods."
+  - kind: mc
+    q: "Borrowed GPUs never return. What's missing?"
+    options: ["More flavors", "reclaimWithinCohort / preemption", "StrictFIFO", "TAS"]
+    answer: 1
+    explain: "Borrowing without reclaim is theft with good intentions."
+  - kind: mc
+    q: "A gang packs but runs 10× slow. What's the fix?"
+    options: ["More GPUs", "Flavors + TAS for block/rack, required affinity", "Time-slicing", "Bigger CQ"]
+    answer: 1
+    explain: "Topology was ignored at admission (L19)."
+  - kind: scenario
+    q: "Inference p99 explodes during a training burst. Diagnose and fix."
+    answer: |
+      The CQ/pool is shared and training borrowed the inference GPUs. Separate the flavors and pools, add NetPol + taints (L14, L18), and give inference its own CQ.
+  - kind: scenario
+    q: "\"Loaned capacity returned\", but ranks linger after preemption. What's the risk and fix?"
+    answer: |
+      Partial preemption left sidecars, and orphans can still mount checkpoints. Preempt the whole Workload/PodGroup, and forbid weight-writable sidecars on preemptible templates.
+  - kind: capacity
+    q: "A `parallelism: 8` Job asks for 8 GPUs per pod. 5 pods run and 3 stay Pending. How many GPUs are wasted, and what does the gang actually need?"
+    answer: |
+      5 × 8 = **40** GPUs sit idle in NCCL wait. The gang needs 8 × 8 = **64** GPUs at once, so **24** more are missing. Admit it all-or-nothing, or don't start it.
+  - kind: security
+    q: "A security finding says a queue admin can `s3:*`. What's the fix?"
+    answer: |
+      The platform Role was conflated. Split RBAC: **queue admin ≠ weight writer ≠ registry pusher**. WI goes only to the weight-writer SA on Jobs that checkpoint (L13).
+  - kind: security
+    q: "Who may create ClusterQueues and ResourceFlavors?"
+    answer: |
+      **Only the platform**, because creating a CQ is creating money and blast radius. Teams create LocalQueues only in their own namespace, enforced by admission (L11).
+explain_back:
+  prompt: "Explain how you share a GPU fleet across training teams and inference with Kueue."
+  answer: |
+    "Job parallelism isn't a gang, so Kueue admits multi-pod training all-or-nothing, with waitForPodsReady, and kube-scheduler places it. Teams submit to LocalQueues. Each ClusterQueue is a contract with nominal quota, and cohorts allow borrowing with reclaim and preemption, so fair-share is real. ResourceFlavors encode SKU and topology, so a gang is only admitted if it can pack into one fabric island.
+
+    Inference has its own flavors and pools and never queues behind a gang. On security, only the platform mutates CQs, queue admins aren't weight writers, weights use per-workload identity, and the controllers are signed."

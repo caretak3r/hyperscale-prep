@@ -1,0 +1,215 @@
+---
+title: "19 — GPU topology: NVLink/NVSwitch, multi-NIC RDMA, GPUDirect, NCCL (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 19 — GPU topology: NVLink/NVSwitch, multi-NIC RDMA, GPUDirect, NCCL
+
+*Socratic companion to [Lesson 19 — GPU topology: NVLink/NVSwitch, multi-NIC RDMA, GPUDirect, NCCL](/lessons/19-gpu-topology-nvlink-rdma-nccl). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:47)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/19-gpu-topology-nvlink-rdma-nccl-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-19-gpu-topology-nvlink-rdma-nccl.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/19-gpu-topology-nvlink-rdma-nccl.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-19-gpu-topology-nvlink-rdma-nccl.mp4) (3.8 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. What does GPUDirect RDMA change in the data path?
+
+<details>
+<summary>Hint</summary>
+
+Host bounce.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The NIC DMAs directly to and from GPU memory, skipping the host bounce buffer (PCIe → CPU DRAM → NIC). It depends on `nvidia-peermem` and `NCCL_NET_GDR_LEVEL`.
+
+</details>
+
+### Q2. RoCE flaps or a PFC storm. Where do you look?
+
+<details>
+<summary>Hint</summary>
+
+Lossless discipline.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Lossless config drift, a mis-set ECN, or a noisy neighbor. Follow the fabric runbook (L8) and isolate the training VRF/VLAN. RoCE needs PFC/ECN/MTU discipline, and GPU ops owns the fabric story together with netops.
+
+</details>
+
+### Q3. Pending because the RDMA resource is missing. What's the cause?
+
+<details>
+<summary>Hint</summary>
+
+VFs.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The device plugin or SR-IOV VFs are exhausted. Cap concurrent training Jobs, and keep inference VFs separate from training VFs.
+
+</details>
+
+### Q4. Checkpoint I/O is killing step time. What's the fix?
+
+<details>
+<summary>Hint</summary>
+
+Separate data path.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Weights are going over a saturated eth0 path with no GDS. Use a separate data path, GDS where it's supported, and WI to the CMEK bucket (L13).
+
+</details>
+
+### Q5. Mixed A100 + H100 ranks end up in one process group. What's the fix?
+
+<details>
+<summary>Hint</summary>
+
+Lesson 18.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The scheduler ignored the SKU. Use pool taints (L18) and make admission require `sku`.
+
+</details>
+
+### Q6. Which SLIs catch topology regressions?
+
+<details>
+<summary>Hint</summary>
+
+Baselines, not up/down.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- NCCL busBW vs baseline from nightly `all_reduce_perf` canaries. AlgBW alone hides rail problems.
+- NVLink bandwidth/errors (DCGM).
+- IB/RoCE port error counters.
+- Placement correctness: gangs inside one rack/block. A spread gang is a silent SLO miss.
+
+Example SLOs: 99% of canaries ≥ 90% of baseline busBW, and &lt; 0.5% of RDMA ports with rising error counters at any time.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="Busbw is at TCP / host NIC speeds. What's the most likely cause?" options={["MTU too large", "GPUDirect off: peermem missing or GDR level too low", "Too many GPUs", "NVSwitch fault"]} answer={1}>
+
+Load `nvidia-peermem`, raise the GDR level, and confirm the GPU↔NIC topology.
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="Which env var pins NCCL to the right RDMA NICs?" options={["NCCL_ALGO", "NCCL_IB_HCA", "NCCL_TOPO_DUMP_FILE", "NCCL_DEBUG"]} answer={1}>
+
+Pin `NCCL_IB_HCA` along with the Multus RDMA attachment.
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="What does SYS in `nvidia-smi topo -m` between two GPUs mean?" options={["NVSwitch", "Traffic crosses PCIe / host (no NVLink)", "Same MIG slice", "RDMA rail"]} answer={1}>
+
+SYS means a PCIe fallback, so don't sell the box as HGX-equivalent.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** NCCL hangs at init and the watchdog aborts. What do you check first?
+
+<details>
+<summary>Show answer</summary>
+
+Check for the wrong NIC (eth0 only), blocked IB verbs, or an MTU mismatch. Pin `NCCL_IB_HCA` + Multus RDMA, verify `ibstatus`, align MTU 9000 end to end, and run `NCCL_DEBUG=INFO`.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** An inference tenant pod shows up on the training rail. What failed, and what's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+A shared CNI or open NetworkPolicy. Use separate NAD/VRF, default-deny, and allowlist only the training namespace (L9, L14).
+
+</details>
+
+**6. Capacity math.** Example SLO: 99% of nightly NCCL canaries reach ≥ 90% of baseline busBW, and &lt; 0.5% of RDMA ports have rising errors. If the baseline is 400 GB/s and you have 2,000 ports, what are the thresholds?
+
+<details>
+<summary>Show answer</summary>
+
+A canary passes at ≥ 400 × 90% = **360** GB/s busBW. Ports: 2,000 × 0.5% = **10**, so stay under 10 ports with rising error counters at any time.
+
+</details>
+
+**7. Security.** Someone says RDMA pods need `privileged`. What's the correct answer?
+
+<details>
+<summary>Show answer</summary>
+
+**`CAP_IPC_LOCK` ≠ privileged ≠ hostNetwork.** Add only the needed caps, expose devices through the RDMA device plugin with quota, and deny privileged and hostNetwork for tenants. Only the Operator/device-plugin namespace is the exception.
+
+</details>
+
+**8. Security.** Someone wants a broad node instance role because "GDR nodes need storage". Your response?
+
+<details>
+<summary>Show answer</summary>
+
+No. That's a weight-exfil path. Use per-pod WI/IRSA and never node-wide `s3:*` or `gs://*`. Never widen node IAM because the node has GDR.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you make multi-node NCCL fast and safe on a Kubernetes GPU fleet.
+
+<details>
+<summary>Model answer</summary>
+
+"I start from topology. nvidia-smi topo tells me whether the node is one NVSwitch domain, and I pack ranks into NVLink domains and racks with required affinity and gang scheduling, because spreading ranks is a silent 5–10× slowdown. eth0 stays for the CNI. NCCL rides RDMA rails attached through Multus and the RDMA device plugin, with NCCL_IB_HCA pinned, GPUDirect on via peermem and the GDR level, and MTU 9000 end to end. I watch canary busBW against baseline, not up/down.
+
+For security, pods get CAP_IPC_LOCK rather than privileged or hostNetwork, training and inference fabrics are separate trust zones, and weights come through per-pod Workload Identity."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 19 — GPU topology: NVLink/NVSwitch, multi-NIC RDMA, GPUDirect, NCCL](/lessons/19-gpu-topology-nvlink-rdma-nccl)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/19-gpu-topology-nvlink-rdma-nccl.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

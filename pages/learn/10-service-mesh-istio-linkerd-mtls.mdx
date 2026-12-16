@@ -1,0 +1,215 @@
+---
+title: "10 — Service mesh: Istio/Envoy/Linkerd & mTLS (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 10 — Service mesh: Istio/Envoy/Linkerd & mTLS
+
+*Socratic companion to [Lesson 10 — Service mesh: Istio/Envoy/Linkerd & mTLS](/lessons/10-service-mesh-istio-linkerd-mtls). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:52)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/10-service-mesh-istio-linkerd-mtls-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-10-service-mesh-istio-linkerd-mtls.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/10-service-mesh-istio-linkerd-mtls.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-10-service-mesh-istio-linkerd-mtls.mp4) (3.8 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. What does the mesh control plane actually do?
+
+<details>
+<summary>Hint</summary>
+
+Certificates and configuration.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Istiod / the Linkerd control plane issues **short-lived workload certs** (SPIFFE identities, ns/sa) via SDS and pushes **xDS** configuration to proxies. It's trusted computing base: no public istiod, private discovery, a healthy webhook TLS cert, and RBAC on `peerauthentications`, `authorizationpolicies`, and gateways.
+
+</details>
+
+### Q2. 'mTLS is on', but any service account can call the payment service. Why?
+
+<details>
+<summary>Hint</summary>
+
+Which resource authorizes?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+PeerAuthentication without **AuthorizationPolicy**. Add AuthZ allowlists by SPIFFE `principals` / SA using the default-deny AuthZ pattern in sensitive namespaces, not source IP alone.
+
+</details>
+
+### Q3. You see intermittent mTLS failures. What are the usual causes?
+
+<details>
+<summary>Hint</summary>
+
+Rotation and time.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A cert rotation race, an SDS socket issue, or clock skew. Check `istioctl pc secret`, node time sync, and proxy logs for SDS. Alert on SDS failures and protect the root/intermediate CA (and SPIRE server) like production KMS.
+
+</details>
+
+### Q4. Pods hang during init or DNS after you enable injection. What's going on?
+
+<details>
+<summary>Hint</summary>
+
+CNI plus iptables.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A CNI + iptables race, or wrong excluded ports. Align the CNI with the mesh docs, hold the app until the proxy is ready, and fix `traffic.sidecar.istio.io/excludeOutboundPorts`.
+
+</details>
+
+### Q5. What happens to your SLIs when VirtualService retries are on?
+
+<details>
+<summary>Hint</summary>
+
+What does 'a request' mean now?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Retries change what "a request" means, and they can **multiply GPU load**. Count attempts and outcomes separately so retries don't hide failures. Measure the latency the mesh adds as client-sidecar minus server-sidecar `istio_request_duration_milliseconds`.
+
+</details>
+
+### Q6. What mesh SLIs and example SLOs does the lesson give?
+
+<details>
+<summary>Hint</summary>
+
+Success, added latency, convergence, cert health.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Success: `istio_requests_total` by `response_code` (Linkerd `response_total`).
+- Added latency: client vs server sidecar duration.
+- Convergence: `pilot_proxy_convergence_time` and `pilot_xds_pushes`.
+- Cert health: expiry and rotation failures. An expired cert is a full outage no app metric explains.
+
+Example SLOs (examples only): the mesh adds ≤ 5 ms at p99 per hop, p99 proxy convergence ≤ 10 s, and zero workload certs within 24 h of expiry.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="Mass 503s right after enabling the mesh. What's the first thing to check?" options={["GPU drivers", "Sidecar injection / ambient join (`istioctl proxy-status`)", "Pod CIDR", "Edge WAF"]} answer={1}>
+
+The debug order is inject → PeerAuthentication → DestinationRule TLS mode (`ISTIO_MUTUAL`) → AuthZ.
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="In ambient mode, your L7 AuthorizationPolicy is ignored. Why?" options={["STRICT not set", "No waypoint deployed; only ztunnel is in the path", "Cert expired", "Linkerd tap disabled"]} answer={1}>
+
+L7 policy needs a waypoint for that namespace/service.
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="Linkerd tap shows no mTLS on some connections. Likely cause?" options={["Opaque/skip ports or an unmeshed peer", "AuthorizationPolicy", "Ambient waypoint", "kube-proxy"]} answer={0}>
+
+Check `linkerd identity` and the Server annotations / opaque ports.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** istiod or the injector webhook goes down. What breaks, and how do you prepare?
+
+<details>
+<summary>Show answer</summary>
+
+Injection and config pushes fail, and an expired webhook certificate blocks pod creation. Run HA istiod, monitor the webhook and its cert, and have a careful break-glass for disabling injection.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** A GPU peer is still talking plaintext even with STRICT mesh-wide. How?
+
+<details>
+<summary>Show answer</summary>
+
+The **secondary NIC bypasses mesh interception** (Lesson 9). Don't bind sensitive listeners on RDMA, use fabric ACLs, and mesh only the API plane.
+
+</details>
+
+**6. Capacity math.** Example SLO: the mesh adds ≤ 5 ms at p99 per hop. A user request crosses 4 meshed hops. What's a conservative bound on mesh-added latency, and why is it only a bound?
+
+<details>
+<summary>Show answer</summary>
+
+4 × 5 ms = **20 ms** as a conservative upper bound. Adding p99s overstates the true end-to-end p99, because not every hop hits its tail on the same request. Measure the client-sidecar minus server-sidecar difference per hop rather than guessing.
+
+</details>
+
+**7. Security.** Envoy admin ports 15000/15006 are reachable cluster-wide. Why does it matter, and what's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+Admin/debug ports expose proxy config and control. Lock them down with NetworkPolicy + AuthZ "like etcd", never expose them on a NodePort, and audit who can `port-forward`.
+
+</details>
+
+**8. Security.** What hardening does the mesh's own trust chain need?
+
+<details>
+<summary>Show answer</summary>
+
+Use short-lived workload certs via SDS, alert on SDS failures, and **protect the root/intermediate CA (and SPIRE server) like production KMS**. Pin proxy versions, limit who can edit mesh CRDs, and allow cross-namespace principals only explicitly.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> How do NetworkPolicy and mesh mTLS compose, and why isn't 'we have a mesh' a segmentation answer?
+
+<details>
+<summary>Model answer</summary>
+
+"They answer different questions. The CNI moves packets. NetworkPolicy says who may talk at L3/L4 but proves no identity. PeerAuthentication says whether a workload accepts plaintext or requires mTLS, but it authorizes nothing, so STRICT without AuthorizationPolicy is just encrypted any-to-any. Segmentation means default-deny NetworkPolicy underneath, plus default-deny AuthorizationPolicy that allows callers by SPIFFE namespace and service-account principal, not by IP.
+
+I migrate PERMISSIVE to STRICT per namespace only after injection or ambient join is complete and traffic proves it. In ambient I deploy waypoints wherever I need L7 policy. I treat istiod, sidecars, ztunnel, and the CA as TCB, and I keep RDMA planes and Envoy admin ports out of reach, because they bypass the mesh."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 10 — Service mesh: Istio/Envoy/Linkerd & mTLS](/lessons/10-service-mesh-istio-linkerd-mtls)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/10-service-mesh-istio-linkerd-mtls.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

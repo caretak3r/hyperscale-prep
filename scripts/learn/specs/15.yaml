@@ -1,0 +1,176 @@
+lesson: 15
+title: "IaC: Terraform + Atlantis at fleet scale"
+derived:
+  - value: "120"
+    why: "illustrative applies per quarter"
+  - value: "6"
+    why: "120 × 5% change failure rate"
+video:
+  - slide: title
+    heading: "Terraform + Atlantis at fleet scale"
+    sub: "A Socratic walkthrough of Lesson 15"
+    say: >
+      Welcome to Lesson 15. Lesson 3 covered how cells get born. This one is about who may change them afterward, and how you keep that change system from nuking a hundred clusters, or an ML weight bucket, with one bad apply.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why is one Terraform state for 100 clusters a blast-radius and locking problem?"
+    say: >
+      First question. Why is one Terraform state for a hundred clusters both a blast radius problem and a locking problem?
+    pause: 7
+  - slide: answer
+    heading: "One state per cell/env"
+    bullets:
+      - "Mega-state = every apply can touch everything"
+      - "One lock serializes the whole fleet"
+      - "Directory-per-cell + separate backends = the boundary"
+      - "Backend key includes the cell id"
+    say: >
+      A mega-state is a blast radius bug with extra steps. Every plan reads everything, every apply can touch everything, and a wrong target can destroy a GPU node pool or a weight bucket.
+      It's also a locking problem: one lock serializes changes across the whole fleet, so lock contention becomes your lead time.
+      So use one state per cell and environment. Workspaces are a convenience. Directories plus separate backends are the operational boundary, with the cell id in the backend key.
+  - slide: diagram
+    heading: "PR → Atlantis → state → cells"
+    caption: "autoplan comment · reviewers + CODEOWNERS · Checkov / OPA / Sentinel · merge-gated apply · per-cell state + lock"
+    say: >
+      Here's the flow. An engineer opens a PR. Atlantis autoplans and comments the plan.
+      Reviewers and CODEOWNERS look at it, while Checkov, OPA or Sentinel check it.
+      Apply is merge-gated, writes to remote state per cell, takes a DynamoDB or Firestore lock, and touches the networking or ml platform stack for that cell.
+      Results come back on the PR, which becomes the audit trail.
+  - slide: question
+    q: "What does apply_requirements approved, mergeable, undiverged buy you?"
+    say: >
+      Second question. What does Atlantis apply requirements, approved, mergeable and undiverged, buy you operationally?
+    pause: 6
+  - slide: answer
+    heading: "High blast = more humans"
+    bullets:
+      - "approved: a human reviewed the plan"
+      - "mergeable: required checks and CODEOWNERS pass"
+      - "undiverged: stale plans can't apply after main moved"
+      - "CODEOWNERS on networking, IAM, ml-platform"
+    say: >
+      Approved means a human looked at the plan. Mergeable means the required checks and CODEOWNERS passed. Undiverged means the plan was made against current main, so a stale plan can't apply after main moved.
+      Put CODEOWNERS on networking, IAM and ml platform weight buckets, so apply requirements match the blast radius. High blast means more humans, not fewer clicks.
+      And remember: I don't apply prod from a laptop. Atlantis plans on the PR, and humans and policy gate the apply.
+  - slide: question
+    q: "How should Atlantis authenticate to the cloud, and what must never live on the runner?"
+    say: >
+      Third question. How should Atlantis authenticate to AWS or GCP? And what must never live on the runner?
+    pause: 6
+  - slide: answer
+    heading: "Plan IAM ≠ apply IAM; runner is never admin"
+    bullets:
+      - "OIDC / Workload Identity, no static cloud keys"
+      - "Plan role: state read + Describe/List"
+      - "Apply role: scoped Create/Update/Delete"
+      - "Repo allowlist + webhook secret; no PR-invented run: steps"
+    say: >
+      OIDC or Workload Identity. Static cloud keys on the box are an incident waiting for a webhook.
+      Split the plan and apply roles. Plan gets state read plus describe and list. Apply gets scoped create, update and delete on allow-listed services. The runner is never org admin.
+      Require a repo allowlist and a webhook secret, and constrain workflows server-side so a PR can't invent arbitrary run steps that exfiltrate credentials.
+      State is secret-adjacent too: encrypt it, lock it, log access, and never make the bucket public.
+  - slide: question
+    q: "Checkov is green, but apply opens a public bucket. How?"
+    say: >
+      Last question. Checkov is green, but the apply opens a public bucket. How did that happen?
+    pause: 6
+  - slide: answer
+    heading: "Policy on plan JSON, not just HCL"
+    bullets:
+      - "HCL-only policy misses computed public access"
+      - "Conftest/OPA on plan JSON: deny public-read / allUsers"
+      - "Gates in CI and in the Atlantis workflow"
+      - "Alert on bucket policy diffs"
+    say: >
+      Policy only ran on HCL, not on the plan JSON, or an exception wildcard let it through. HCL-only policy misses computed public access.
+      Run Checkov on HCL and Conftest or OPA on plan JSON, and deny public read and all users bindings.
+      Put the gates in both CI, for fast failure, and the Atlantis workflow, so nobody can skip them by commenting apply.
+      And alert on bucket policy diffs. Terraform that touches GPU pools or weight buckets inherits everything from Lessons 12 through 14.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Atlantis plans on the PR; humans + policy gate apply"
+      - "One state per cell/env; mega-state is a blast-radius bug"
+      - "Plan IAM and apply IAM are different roles"
+      - "Module sources pinned to tags/SHAs"
+      - "Drift detection is scheduled and read-only"
+    say: >
+      Soundbites.
+      Atlantis plans on the PR, and humans and policy gate the apply.
+      One state per cell and environment. A mega-state is a blast radius bug with extra steps.
+      Plan IAM and apply IAM are different roles, and the runner is never org admin.
+      Module sources are pinned to tags or SHAs. Floating main is an unreviewed change.
+      And drift detection is scheduled and read-only. Continuous autoplan across a hundred cells is a self-inflicted DoS.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Monorepo vs multi-repo for IaC: when does each one win?"
+    hint: "Shared modules vs ownership."
+    answer: |
+      - **Monorepo:** shared modules, one Atlantis, a consistent policy pack. Footgun: a too-broad `when-modified` causes a giant blast and noisy plans.
+      - **Multi-repo:** team ownership boundaries and smaller CODEOWNERS. Footgun: drift in Atlantis version, module pins, and policy.
+  - q: "`Error acquiring the state lock` has been stuck for hours. What do you do?"
+    hint: "Confirm first."
+    answer: |
+      Confirm no apply is running, then run `atlantis unlock` or delete the lock item **with dual-control**, and re-plan. Unlock and `state mv` are privileged actions.
+  - q: "State looks corrupt after a `state mv`. How do you recover?"
+    hint: "Versioning."
+    answer: |
+      Restore state from the versioned bucket object, then replay the move in a reviewed PR. Prevent it next time with state versioning and MFA delete. The plan afterward should show no changes.
+  - q: "Provider rate limits are hitting across 100 clusters. What's the fix?"
+    hint: "Self-DoS."
+    answer: |
+      The cause is a parallel autoplan storm or shared account quotas. Cap Atlantis concurrency, stagger the drift jobs, and use per-cell credentials and quotas.
+  - q: "A GPU node pool or weight bucket got destroyed from the wrong target. What should change structurally?"
+    hint: "State split + requirements."
+    answer: |
+      Give ml-platform its own state, ban casual `-target` in Atlantis, and add stricter `apply_requirements` plus CODEOWNERS on `ml-platform/`.
+  - q: "Name the SLIs for IaC as a change system, and how error-budget policy plugs in."
+    hint: "DORA-style."
+    answer: |
+      The SLIs are plan/apply success, change lead time (p50/p95), change failure rate (rollback or incident within 24 h), drift (stacks with a non-empty scheduled plan), and lock contention.
+
+      Example SLOs: 95% of network-cell changes applied within 1 business day of approval, change failure rate ≤ 5% per quarter, and 100% of prod stacks drift-checked daily.
+
+      When a service's error budget is exhausted, `apply_requirements` or a policy check blocks non-emergency applies to that service's stacks.
+quiz:
+  - kind: mc
+    q: "What does `undiverged` prevent?"
+    options: ["Unreviewed PRs", "Applying a stale plan after main moved", "Provider rate limits", "Public buckets"]
+    answer: 1
+    explain: "\"Plan file was too old\" errors come from main moving. Re-run the plan, and require undiverged so stale plans can't apply."
+  - kind: mc
+    q: "What's the operational boundary between cells?"
+    options: ["Workspaces", "Directories plus separate backends", "Git branches", "Provider aliases"]
+    answer: 1
+    explain: "Workspaces are a convenience. Applying to the wrong workspace is a listed failure."
+  - kind: mc
+    q: "Atlantis ignores webhooks and returns 401. What's the likely cause?"
+    options: ["State lock", "Webhook secret mismatch or allowlist typo", "Provider pin", "Drift"]
+    answer: 1
+    explain: "Rotate `ATLANTIS_GH_WEBHOOK_SECRET`, fix `--repo-allowlist`, and verify the `/events` URL."
+  - kind: scenario
+    q: "The plan succeeds, but the apply hits an IAM denial. What happened, and what's the fix?"
+    answer: |
+      Plan identity ≠ apply identity: the roles differ and the plan didn't exercise the apply permissions. Use the same trust root, document plan ≤ apply privileges, and integration-test both roles.
+  - kind: scenario
+    q: "Someone wants continuous autoplan across all cells to catch drift. What's your response?"
+    answer: |
+      That's a self-DoS against provider rate limits. Run scheduled, read-only drift detection that's staggered and concurrency-capped, and alert on non-empty plans.
+  - kind: capacity
+    q: "Example SLO: change failure rate ≤ 5% per quarter. With 120 applies a quarter, how many may lead to a rollback or incident?"
+    answer: |
+      120 × 5% = **6** failed changes per quarter. Count an apply as failed when a rollback or incident follows within 24 h. When the budget is exhausted, error-budget policy blocks non-emergency applies.
+  - kind: security
+    q: "Name three policy denials before apply on an `ml-platform` stack."
+    answer: |
+      Deny `public-read`/`allUsers` bindings on weight buckets, deny `s3:*` (wildcard) IAM attachments, and protect GPU pools/weight buckets with CODEOWNERS and a ban on casual `-target`. Check the plan JSON, not just the HCL.
+  - kind: security
+    q: "Plaintext DB passwords are committed in `tfvars`. What's better?"
+    answer: |
+      Secret Manager or Vault, with Terraform holding only **references**. Encrypt state, lock it, log access to it, and never make the state bucket public.
+explain_back:
+  prompt: "Explain how Terraform + Atlantis protects 100+ cells, from PR to apply."
+  answer: |
+    "I don't apply prod from a laptop. An engineer opens a PR, Atlantis autoplans and comments the plan, and CODEOWNERS plus policy gates review it. Checkov runs on the HCL and Conftest on the plan JSON, in both CI and the Atlantis workflow. Apply requires approved, mergeable, and undiverged, so stale plans can't apply.
+
+    Each cell and environment has its own directory and backend, so a bad apply can't reach the fleet and locks don't serialize everything. Atlantis uses OIDC with separate plan and apply roles and is never org admin. State is encrypted and versioned, and drift detection is scheduled and read-only."

@@ -1,0 +1,219 @@
+---
+title: "13 — AI/ML security: model weights & checkpoint hardening (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 13 — AI/ML security: model weights & checkpoint hardening
+
+*Socratic companion to [Lesson 13 — AI/ML security: model weights & checkpoint hardening](/lessons/13-ml-weights-checkpoint-hardening). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:54)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/13-ml-weights-checkpoint-hardening-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-13-ml-weights-checkpoint-hardening.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/13-ml-weights-checkpoint-hardening.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-13-ml-weights-checkpoint-hardening.mp4) (3.8 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Walk the weight lifecycle and the footgun at each stage.
+
+<details>
+<summary>Hint</summary>
+
+Train, checkpoint, promote.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Train:** the job writes checkpoints to `s3://models-staging/...` only. Footgun: the training SA also has prod PutObject.
+- **Checkpoint:** periodic / best / final, with the hash recorded in job metadata. Footgun: overwriting the same key each epoch.
+- **Promote:** copy + sign + attest into the prod prefix/registry.
+
+</details>
+
+### Q2. When do you pick ORAS + cosign, versus cosign sign-blob or OpenSSF model-signing?
+
+<details>
+<summary>Hint</summary>
+
+Where do the weights live?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+**ORAS + cosign** packages models as OCI artifacts, so they reuse the Lesson 12 admit path (digest + signature verify). Raw buckets need **cosign sign-blob** or **OpenSSF model-signing** (for directories) plus checksum manifests and a verifier step.
+
+</details>
+
+### Q3. What provenance should a promoted checkpoint carry?
+
+<details>
+<summary>Hint</summary>
+
+Provenance row.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Attest the **trainer identity, git commit, dataset digest, and framework image digest**, alongside sha256 manifests and the signature.
+
+</details>
+
+### Q4. Name three exfiltration paths from training/notebook namespaces and a control for each.
+
+<details>
+<summary>Hint</summary>
+
+List, egress, tokens.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Notebook ListBucket on prod models** (shared SA / node role): split writer/reader, prefix IAM, deny List on prod from the notebook namespace.
+- **Exfil to public HF from the training namespace** (no egress policy): NetworkPolicy / egress proxy and a private mirror.
+- **HF token in env:** external secrets.
+
+</details>
+
+### Q5. What are the 'table stakes' storage controls, and what's the interview differentiator?
+
+<details>
+<summary>Hint</summary>
+
+Soundbites.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Table stakes: private stores only, **Block Public Access**, uniform bucket-level access, and **CMEK**, reached over VPC endpoints / Private Google Access. The differentiator is the **writer/reader split plus audit** (GetObject audit, no node-role access).
+
+</details>
+
+### Q6. What SLIs and example SLOs cover the weight path?
+
+<details>
+<summary>Hint</summary>
+
+Cold start and recovery.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Verified weight-load success (verifier init-container outcomes, or a custom `weights_verify_total{result}`).
+- Bucket read health (`5xxErrors`, `FirstByteLatency`).
+- Checkpoint durability (commit marker + valid signature).
+- Security SLI: unsigned/unverified load attempts, target **zero**.
+
+Example SLOs (examples only): 99.9% of weight loads verify and succeed first try, p95 fetch ≤ 2 min per 100 GB in-region, and zero unsigned loads (non-zero pages security).
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="Which identity should inference pods use to read weights?" options={["The node instance role", "A workload SA via WI/IRSA with GetObject + kms:Decrypt on prod", "The training SA", "A shared access key"]} answer={1}>
+
+"Inference SA is GetObject + kms:Decrypt, never the node role."
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="A promote overwrote `latest.safetensors`. What's the structural fix?" options={["More frequent backups", "Content-addressed keys + Object Lock; ban latest in prod", "Larger bucket", "Disable versioning"]} answer={1}>
+
+Mutable prod keys are the tag-moving problem for ML.
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="Mass KMS throttling when serving fans out. What helps?" options={["Per-object GenerateDataKey", "S3 Bucket Keys / equivalent, caching, watching KMS quotas", "Disable encryption", "Use the node role"]} answer={1}>
+
+Per-object GenerateDataKey without bucket keys is the cause.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Admission rejects a model OCI pull in one cell only. What do you check?
+
+<details>
+<summary>Show answer</summary>
+
+The signature wasn't mirrored, the attestor is wrong, or the tag moved. Pin the digest, fleet-sync trust roots, and mirror referrers (Lesson 12).
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** A notebook user can list every production model. What's wrong, and what's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+A shared SA or node role has `s3:ListBucket` on `models/*`. Split writer and reader, use prefix-scoped IAM, and deny List on prod from the notebook namespace. Pair it with NetworkPolicy.
+
+</details>
+
+**6. Capacity math.** Example SLO: p95 weight fetch ≤ 2 min per 100 GB from the in-region bucket. What's the p95 budget for a 400 GB checkpoint, and why does it matter for RTO?
+
+<details>
+<summary>Show answer</summary>
+
+400 ÷ 100 = 4 units × 2 min = **8 minutes** at p95, before verification and model init. That fetch-and-verify time is a floor on the **RTO** you can quote for a regional failover, because replacement replicas can't serve until their weights load.
+
+</details>
+
+**7. Security.** What should the security SLI for weights be, and what happens when it's non-zero?
+
+<details>
+<summary>Show answer</summary>
+
+Unsigned or unverified load attempts, with a target of **zero**, measured from admission denials and verifier failures. Any non-zero value **pages security**.
+
+</details>
+
+**8. Security.** Training jobs wrote directly into the prod model prefix. Which controls stop this?
+
+<details>
+<summary>Show answer</summary>
+
+Staging-only PutObject for the training SA, a separate promote CI that signs and attests into prod, and an **SCP / org policy guardrail** denying prod Put from training identities.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Why is a signed serving image still unsafe if the checkpoint bucket is readable by the node role?
+
+<details>
+<summary>Model answer</summary>
+
+"Because the image is only half the artifact. The weights decide what the model does, and if any pod can read them through the node role, or the bucket is broadly readable or writable, the model can be exfiltrated or poisoned while the image still verifies. So I treat weights like images: content-hash keys with versioning and Object Lock, CMEK encryption, a signature plus provenance (trainer identity, commit, dataset and framework digests), and promotion as a gated step.
+
+IAM is split three ways. Training writes staging only, a promote pipeline signs into prod, and inference reads prod with GetObject and kms:Decrypt through Workload Identity, never the node role. Mirrors copy signatures, rotations use a dual-grant window, and unsigned loads have a zero-tolerance SLI that pages security."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 13 — AI/ML security: model weights & checkpoint hardening](/lessons/13-ml-weights-checkpoint-hardening)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/13-ml-weights-checkpoint-hardening.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

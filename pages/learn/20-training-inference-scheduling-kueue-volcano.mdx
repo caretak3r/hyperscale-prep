@@ -1,0 +1,218 @@
+---
+title: "20 — Training/inference scheduling: gang, Kueue/Volcano, fair-share (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 20 — Training/inference scheduling: gang, Kueue/Volcano, fair-share
+
+*Socratic companion to [Lesson 20 — Training/inference scheduling: gang, Kueue/Volcano, fair-share](/lessons/20-training-inference-scheduling-kueue-volcano). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:24)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/20-training-inference-scheduling-kueue-volcano-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-20-training-inference-scheduling-kueue-volcano.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/20-training-inference-scheduling-kueue-volcano.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-20-training-inference-scheduling-kueue-volcano.mp4) (3.4 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Name Kueue's LocalQueue, ClusterQueue, ResourceFlavor, and Cohort, and what each one decides.
+
+<details>
+<summary>Hint</summary>
+
+UX, contract, SKU, sharing.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **LocalQueue:** the namespaced submission point (the UX).
+- **ClusterQueue:** the contract, with nominal quota, borrow/lend, and preemption.
+- **ResourceFlavor:** SKU + topology (e.g. `h100-nvlink`, `a100-mig`).
+- **Cohort:** the group of CQs that lend and borrow among themselves under fair-share.
+
+</details>
+
+### Q2. How does Volcano's PodGroup `minMember` differ from Kueue's admit + `waitForPodsReady`?
+
+<details>
+<summary>Hint</summary>
+
+Who places.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Volcano schedules the pods itself, so the gang plugin won't bind any pod until `minMember` can be placed. Kueue only admits quota (all-or-nothing) and lets kube-scheduler place. `waitForPodsReady` evicts and requeues a workload whose pods don't all become ready in time.
+
+</details>
+
+### Q3. A workload is Pending forever while GPUs look "free". What do you check?
+
+<details>
+<summary>Hint</summary>
+
+Flavor.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A flavor mismatch (an A100 job sent to an H100-only CQ) or the wrong LocalQueue. Align the ResourceFlavor labels and check `kubectl describe workload` and CQ status.
+
+</details>
+
+### Q4. Team B sits idle while Team A is stuck. What's wrong?
+
+<details>
+<summary>Hint</summary>
+
+Head-of-line.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Head-of-line blocking from StrictFIFO with a huge gang in front. Use BestEffortFIFO or priority, and split interactive and training queues.
+
+</details>
+
+### Q5. A workload is admitted, then evicted on timeout. What's the cause?
+
+<details>
+<summary>Hint</summary>
+
+Slow nodes, pulls.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Nodes are slow, image pulls drag, or the RDMA device plugin isn't ready. Add `waitForPodsReady` backoff, a mirror registry, and pinned digests (L12).
+
+</details>
+
+### Q6. Which Kueue SLIs does an SRE own?
+
+<details>
+<summary>Hint</summary>
+
+Wait, backlog, preemption, usage.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- `kueue_admission_wait_time_seconds` per CQ.
+- `kueue_pending_workloads` split active vs **inadmissible**. Inadmissible needs a human or a quota fix.
+- Preempted/evicted totals by reason.
+- Usage ÷ nominal quota.
+
+Example SLOs: reserved-quota training admitted ≤ 15 min at p95, and burst jobs ≤ 4 h.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="What does Kueue do versus kube-scheduler?" options={["Kueue places pods", "Kueue admits quota; kube-scheduler places", "They're the same", "Kueue replaces the scheduler"]} answer={1}>
+
+Volcano does both for its own pods.
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="Borrowed GPUs never return. What's missing?" options={["More flavors", "reclaimWithinCohort / preemption", "StrictFIFO", "TAS"]} answer={1}>
+
+Borrowing without reclaim is theft with good intentions.
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="A gang packs but runs 10\u00d7 slow. What's the fix?" options={["More GPUs", "Flavors + TAS for block/rack, required affinity", "Time-slicing", "Bigger CQ"]} answer={1}>
+
+Topology was ignored at admission (L19).
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Inference p99 explodes during a training burst. Diagnose and fix.
+
+<details>
+<summary>Show answer</summary>
+
+The CQ/pool is shared and training borrowed the inference GPUs. Separate the flavors and pools, add NetPol + taints (L14, L18), and give inference its own CQ.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** "Loaned capacity returned", but ranks linger after preemption. What's the risk and fix?
+
+<details>
+<summary>Show answer</summary>
+
+Partial preemption left sidecars, and orphans can still mount checkpoints. Preempt the whole Workload/PodGroup, and forbid weight-writable sidecars on preemptible templates.
+
+</details>
+
+**6. Capacity math.** A `parallelism: 8` Job asks for 8 GPUs per pod. 5 pods run and 3 stay Pending. How many GPUs are wasted, and what does the gang actually need?
+
+<details>
+<summary>Show answer</summary>
+
+5 × 8 = **40** GPUs sit idle in NCCL wait. The gang needs 8 × 8 = **64** GPUs at once, so **24** more are missing. Admit it all-or-nothing, or don't start it.
+
+</details>
+
+**7. Security.** A security finding says a queue admin can `s3:*`. What's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+The platform Role was conflated. Split RBAC: **queue admin ≠ weight writer ≠ registry pusher**. WI goes only to the weight-writer SA on Jobs that checkpoint (L13).
+
+</details>
+
+**8. Security.** Who may create ClusterQueues and ResourceFlavors?
+
+<details>
+<summary>Show answer</summary>
+
+**Only the platform**, because creating a CQ is creating money and blast radius. Teams create LocalQueues only in their own namespace, enforced by admission (L11).
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you share a GPU fleet across training teams and inference with Kueue.
+
+<details>
+<summary>Model answer</summary>
+
+"Job parallelism isn't a gang, so Kueue admits multi-pod training all-or-nothing, with waitForPodsReady, and kube-scheduler places it. Teams submit to LocalQueues. Each ClusterQueue is a contract with nominal quota, and cohorts allow borrowing with reclaim and preemption, so fair-share is real. ResourceFlavors encode SKU and topology, so a gang is only admitted if it can pack into one fabric island.
+
+Inference has its own flavors and pools and never queues behind a gang. On security, only the platform mutates CQs, queue admins aren't weight writers, weights use per-workload identity, and the controllers are signed."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 20 — Training/inference scheduling: gang, Kueue/Volcano, fair-share](/lessons/20-training-inference-scheduling-kueue-volcano)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/20-training-inference-scheduling-kueue-volcano.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)
