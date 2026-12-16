@@ -1,0 +1,169 @@
+lesson: 77
+title: "Multimodal serving as a platform product"
+derived:
+  - value: "48"
+    why: "--mm-processor-cache-gb 4 × (4 API servers + DP 8) = 48 GB of host RAM"
+  - value: "12"
+    why: "4 API servers + 8 DP engine processes"
+video:
+  - slide: title
+    heading: "Multimodal serving"
+    sub: "A Socratic walkthrough of Lesson 77"
+    say: >
+      Welcome to Lesson 77: multimodal serving as a platform product. Encoder, prefill and decode disaggregation, processor and encoder caches, preprocessing CPU budgets, per-modality capacity and SLOs, and securing media inputs.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Where does a multimodal request spend its time?"
+    say: >
+      First question. An image request comes into vLLM. Where does it spend its time? Is it all GPU?
+    pause: 8
+  - slide: answer
+    heading: "Three resources, three bottlenecks"
+    bullets:
+      - "API-server CPU: fetch, decode, HF processor (8 media threads)"
+      - "Encoder GPU (the vision tower)"
+      - "Prefill and decode"
+      - "4K JPEG on one core: 77 ms decode, ~300 ms preprocess, 10.5k tokens"
+    say: >
+      Three resources. First, the API server process on CPU: media fetch, decode and the Hugging Face processor, with 8 media-loading threads per API server by default. Then the encoder GPU. Then prefill and decode.
+      Size and alert on each separately. On one core, a 4K JPEG cost 77 milliseconds to decode and about 300 milliseconds to preprocess, and it turned into 10.5 thousand tokens.
+      That's why image TTFT can double with GPUs at 40%, while queue time stays flat. The gap is CPU or fetch, not GPU.
+  - slide: diagram
+    heading: "Gateway as media policy point → E + PD"
+    caption: "client (image_url, input_audio, video_url, uuid) → gateway: https allowlist + data URLs, caps on count/bytes/pixels/seconds, HMAC uuid, cache_salt → encoder pool → prefill/decode · text bypasses E"
+    say: >
+      The gateway is the media policy point. It allows https from allowlisted hosts plus data URLs, rejects file paths and IP literals, caps count, bytes, pixels and seconds, and rewrites client uuids.
+      Behind it are an encoder pool and a combined prefill-decode pool. Text-only requests route past the encoder.
+  - slide: question
+    q: "What's the cost knob for images?"
+    say: >
+      Second question. What's the main cost knob for image requests, and who should own it?
+    pause: 8
+  - slide: answer
+    heading: "Pixels are the cost knob"
+    bullets:
+      - "Qwen2.5-VL default max_pixels: a 12 MP photo = 15,301 tokens"
+      - "Capped at ~1 MP: 1,230 tokens"
+      - "5% of traffic with 4K images used over half the encoder GPUs"
+      - "The cap costs OCR quality → it's a product decision"
+    say: >
+      Pixels. With Qwen2.5-VL's default max pixels, a 12-megapixel photo becomes 15,301 tokens. Capped at about 1 megapixel, it's 1,230.
+      In the worked cell, the 5% of traffic carrying 4K images used over half the encoder GPUs and preprocessing cores.
+      The cap costs OCR quality, so it's a product decision that lives in the media-envelope registry.
+      And EPD isn't automatically better. vLLM's own numbers show 44 to 47% lower P90 TTFT at high concurrency, but worse per-GPU throughput at low concurrency. Start with E plus PD.
+  - slide: question
+    q: "One tenant gets another tenant's image description. How?"
+    say: >
+      Third question. One tenant gets a description of another tenant's image. How could that happen?
+    pause: 6
+  - slide: answer
+    heading: "Never trust client identity in caches"
+    bullets:
+      - "Caches keyed by media hash or client uuid"
+      - "uuid reused across tenants → shared cache entry"
+      - "Gateway HMACs uuid with the tenant key, sets cache_salt"
+      - "Regulated tenants get their own process"
+    say: >
+      Every multimodal cache is keyed by a media hash or a client uuid. A client reused a uuid across tenants, so a shared processor, encoder or prefix cache entry served the wrong image.
+      A client-chosen key is a cross-tenant integrity bug, and vLLM has had an engine crash from forged uuids. So the gateway HMACs the identity with the tenant key or strips it, and sets cache salt. Regulated tenants get their own process.
+  - slide: question
+    q: "Why is image_url a security problem?"
+    say: >
+      Last question. Why is an image URL field a security problem?
+    pause: 6
+  - slide: answer
+    heading: "Media is hostile input with a 1000× multiplier"
+    bullets:
+      - "SSRF: allowlisted host 302 → fake IMDS creds (lab)"
+      - "Allowlist, redirects off, egress proxy blocks private ranges"
+      - "Bombs: a 481 KB PNG → 484 MB decoded"
+      - "Decoders are an RCE surface"
+    say: >
+      Media is hostile input with a 1000 times multiplier, parsed by native code, inside the process that holds your model.
+      Image URL is SSRF. vLLM checks one hostname and follows redirects by default. In the lab, an allowlisted host's 302 handed back fake IMDS credentials. So allowlist, turn redirects off, and use an egress proxy that refuses private and metadata ranges after DNS resolution. Best of all, customers upload to your bucket.
+      Decompression bombs are real too: a 481-kilobyte PNG decoded to 484 megabytes. Enforce pixel and byte budgets before decode, and treat decoders as an RCE surface.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Three resources: CPU, encoder, prefill/decode"
+      - "Pixels are the cost knob"
+      - "EPD isn't automatically better"
+      - "A client-chosen cache key is a cross-tenant bug"
+      - "image_url is SSRF"
+    say: >
+      Soundbites.
+      A multimodal request uses three resources, and I size and alert on each.
+      Pixels are the cost knob, and the cap is a product decision.
+      EPD isn't automatically better. I start with E plus PD and route text past the encoder.
+      A client-chosen cache key is a cross-tenant integrity bug.
+      And image URL is SSRF.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "TTFT rises while vllm:request_queue_time_seconds stays flat. What next?"
+    hint: "CPU."
+    answer: |
+      Preprocessing is CPU-bound in the API server. Check `container_cpu_cfs_throttled_periods_total`. Fix it with `--api-server-count`, more CPU, the torchvision backend or a lower `max_pixels`.
+  - q: "Text requests slow down whenever images spike. Why?"
+    hint: "Interference."
+    answer: |
+      In a colocated pool, image prefill and the ViT share steps with text. Use a separate text pool or EPD, with text routed past E.
+  - q: "Host OOM after enabling API scale-out. Why?"
+    hint: "Replicated cache."
+    answer: |
+      The processor cache is replicated per process, so the cost is `mm_processor_cache_gb × (api + dp)`, plus 8 media threads per API server holding decoded rasters.
+  - q: "OOM on the first real 4K image even though profiling passed. Why?"
+    hint: "Size hints."
+    answer: |
+      Profiling ran with small size hints or `--skip-mm-profiling`. Profile at the max allowed size.
+  - q: "Why must SLOs be per modality class?"
+    hint: "10×."
+    answer: |
+      Text, a photo, a document and a clip differ by 10× in TTFT, so one aggregate SLO is either always red or meaningless. Define classes in a media-envelope registry.
+  - q: "Why is --enable-mm-embeds an exception-path flag?"
+    hint: "Shape."
+    answer: |
+      Client-supplied embeddings have crashed the engine with bad shapes. Keep it off on tenant pools. In EPD, embeddings should come from your own encoder pool.
+quiz:
+  - kind: mc
+    q: "Where does media decode run in vLLM?"
+    options: ["GPU", "API server process (CPU)", "Vector store", "Sidecar"]
+    answer: 1
+    explain: "Fetch, decode and the HF processor run on API-server CPU."
+  - kind: mc
+    q: "Which redirect setting is safest?"
+    options: ["Follow redirects", "VLLM_MEDIA_URL_ALLOW_REDIRECTS=0", "Allow IP literals", "Allow file://"]
+    answer: 1
+    explain: "Pair it with an allowlist and an egress proxy."
+  - kind: mc
+    q: "What should the gateway do with a client uuid?"
+    options: ["Pass it through", "HMAC it with the tenant key or strip it", "Log it", "Hash without key"]
+    answer: 1
+    explain: "Also set `cache_salt`."
+  - kind: scenario
+    q: "One customer gets a 4xx spike."
+    answer: |
+      Their origin redirects (CDN, signed-URL hop) while redirects are off, or a slow origin hits the 5 s image timeout. Check rejection reasons by origin host. Better: have them upload to your bucket.
+  - kind: scenario
+    q: "A 481 KB PNG takes down a pod."
+    answer: |
+      It's a decompression bomb (484 MB decoded) that passes default limits. Tighten pixel, per-request decode and byte budgets, and enforce them before decode.
+  - kind: capacity
+    q: "What's the host RAM cost of --mm-processor-cache-gb 4 with 4 API servers and DP 8?"
+    answer: |
+      The cache is replicated per process: 4 × (4 + 8) = 4 × **12** = **48** GB.
+  - kind: capacity
+    q: "A 12 MP photo, default vs capped max_pixels?"
+    answer: |
+      15,301 tokens at the default, and 1,230 tokens capped at ~1 MP. The cap is a product decision because it costs OCR quality.
+  - kind: security
+    q: "What are the controls against the redirect SSRF?"
+    answer: |
+      1. `--allowed-media-domains`.
+      2. `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0`.
+      3. An egress proxy that refuses private and metadata ranges after DNS resolution.
+
+      Allow only `https://` and `data:` at the gateway.
+explain_back:
+  prompt: "Explain how you'd serve a VLM as a platform."
+  answer: |
+    "Three resources, each sized and alerted on: API-server CPU, the encoder and prefill/decode. Pixels are the cost knob, set per modality class in a media-envelope registry with per-class TTFT SLOs. I start with E+PD and route text past the encoder. The gateway is the media policy point: https allowlist, caps before decode, HMAC'd uuids and cache_salt. Redirects are off and egress goes through a proxy. Decoders are an RCE surface, and regulated tenants get their own process."

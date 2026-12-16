@@ -1,0 +1,289 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:04.880
+Welcome to Lesson 70: rack-scale GPU systems in operation.
+
+2
+00:00:05.160 --> 00:00:10.814
+GB200 and GB300 NVL72, the NVLink domain as a failure domain,
+
+3
+00:00:10.814 --> 00:00:16.189
+ComputeDomains and IMEX, partial racks, cooling and power.
+
+4
+00:00:16.469 --> 00:00:18.475
+Four questions, each with a pause.
+
+5
+00:00:19.855 --> 00:00:20.943
+First question.
+
+6
+00:00:21.223 --> 00:00:25.809
+On a GB200 NVL72 rack, what is the failure domain?
+
+7
+00:00:26.089 --> 00:00:28.329
+The node, the tray, or something bigger?
+
+8
+00:00:29.309 --> 00:00:37.309
+[Pause and think — 8 seconds]
+
+9
+00:00:37.709 --> 00:00:39.096
+The NVLink domain.
+
+10
+00:00:39.376 --> 00:00:46.664
+One rack is 72 Blackwell GPUs and 36 Grace CPUs in one NVLink domain: 18 compute
+
+11
+00:00:46.664 --> 00:00:52.859
+trays, each one OS instance with 4 GPUs, plus 9 NVLink switch trays.
+
+12
+00:00:53.139 --> 00:00:55.421
+A tray failure costs 4 GPUs.
+
+13
+00:00:55.701 --> 00:01:01.295
+A switch-tray failure costs every GPU in the rack a ninth of its
+
+14
+00:01:01.295 --> 00:01:07.063
+bandwidth: 9 trays times 2 switches times 72 ports is 1,296 ports,
+
+15
+00:01:07.063 --> 00:01:11.957
+18 per GPU, so each GPU has 2 ports on each switch tray.
+
+16
+00:01:12.237 --> 00:01:15.267
+And a training job sized to the full rack has no spare.
+
+17
+00:01:16.647 --> 00:01:18.588
+Read the diagram top to bottom.
+
+18
+00:01:18.868 --> 00:01:22.454
+The out-of-band network, with BMCs, switch-tray NVOS
+
+19
+00:01:22.454 --> 00:01:25.972
+and ERoT, is its own trust boundary above the rack.
+
+20
+00:01:26.252 --> 00:01:30.348
+Inside the rack, NVLink partitions show up in Kubernetes
+
+21
+00:01:30.348 --> 00:01:33.932
+as the nvidia dot com slash gpu dot clique label.
+
+22
+00:01:34.212 --> 00:01:38.996
+Kueue schedules on that topology level, and ComputeDomains
+
+23
+00:01:38.996 --> 00:01:43.449
+run per-job IMEX daemons on TCP ports 50000 and 50005.
+
+24
+00:01:44.829 --> 00:01:45.960
+Second question.
+
+25
+00:01:46.240 --> 00:01:47.861
+One tray of 18 is down.
+
+26
+00:01:48.141 --> 00:01:50.595
+What does Kueue do with a 16-tray job?
+
+27
+00:01:50.875 --> 00:01:52.517
+And with an 18-tray job?
+
+28
+00:01:53.497 --> 00:02:01.497
+[Pause and think — 8 seconds]
+
+29
+00:02:01.897 --> 00:02:04.969
+Kueue hot-swaps if a spare tray exists in the same clique.
+
+30
+00:02:05.249 --> 00:02:06.999
+It evicts and requeues if not.
+
+31
+00:02:07.279 --> 00:02:09.668
+The 16-tray job gets a hot swap.
+
+32
+00:02:09.948 --> 00:02:14.044
+The 18-tray job has no possible replacement, so it gets requeued.
+
+33
+00:02:14.324 --> 00:02:19.012
+So the design consequence, which is the lesson's reasoning and not
+
+34
+00:02:19.012 --> 00:02:23.558
+a vendor rule, is to size big training jobs at 16 trays, 64 GPUs
+
+35
+00:02:23.558 --> 00:02:27.465
+per partition, and keep 2 trays per rack as hot spares.
+
+36
+00:02:27.745 --> 00:02:29.260
+That costs 11%.
+
+37
+00:02:29.540 --> 00:02:32.121
+A requeue from checkpoint usually costs more.
+
+38
+00:02:32.401 --> 00:02:36.369
+And you can sell the 8 idle GPUs as preemptible capacity.
+
+39
+00:02:37.749 --> 00:02:38.859
+Third question.
+
+40
+00:02:39.139 --> 00:02:42.651
+All the pods in a ComputeDomain job are Running,
+
+41
+00:02:42.651 --> 00:02:45.944
+but NCCL hangs or cuMem import fails at init.
+
+42
+00:02:46.224 --> 00:02:46.907
+Why?
+
+43
+00:02:47.887 --> 00:02:53.887
+[Pause and think — 6 seconds]
+
+44
+00:02:54.287 --> 00:02:57.508
+The worker started before its peers' IMEX daemons joined.
+
+45
+00:02:57.788 --> 00:03:00.834
+With numNodes at 0, there's no global barrier, so
+
+46
+00:03:00.834 --> 00:03:03.569
+Running doesn't mean the domain is complete.
+
+47
+00:03:03.849 --> 00:03:06.566
+The workload must barrier on its peers, with
+
+48
+00:03:06.566 --> 00:03:09.097
+an MPI launcher or a torchrun rendezvous.
+
+49
+00:03:09.377 --> 00:03:14.125
+Two other rules shape the job layout: a node belongs to one ComputeDomain
+
+50
+00:03:14.125 --> 00:03:18.287
+at a time, so schedule in whole trays, and the ComputeDomain and
+
+51
+00:03:18.287 --> 00:03:21.473
+its resource claim must be in the same namespace.
+
+52
+00:03:22.853 --> 00:03:23.941
+Last question.
+
+53
+00:03:24.221 --> 00:03:28.680
+IMEX lets a process on one tray import GPU memory from another.
+
+54
+00:03:28.960 --> 00:03:31.627
+So what is the tenancy boundary on a shared rack?
+
+55
+00:03:32.607 --> 00:03:38.607
+[Pause and think — 6 seconds]
+
+56
+00:03:39.007 --> 00:03:45.944
+A GB200 NVL72 rack is one memory fabric shared by 18 OS instances, so the boundary
+
+57
+00:03:45.944 --> 00:03:51.359
+is the NVLink partition, plus the IMEX domain, plus the channel.
+
+58
+00:03:51.639 --> 00:03:55.564
+One tenant per IMEX domain, one IMEX domain per ComputeDomain.
+
+59
+00:03:55.844 --> 00:04:00.988
+For different customers, give each tenant whole NVLink partitions configured
+
+60
+00:04:00.988 --> 00:04:05.252
+in NMX, so isolation rests on the switch fabric, not just IMEX.
+
+61
+00:04:05.532 --> 00:04:10.783
+The IMEX peer channel is unauthenticated and unencrypted by default,
+
+62
+00:04:10.783 --> 00:04:15.879
+so put a NetworkPolicy per ComputeDomain on ports 50000 and 50005.
+
+63
+00:04:16.159 --> 00:04:19.316
+And host-managed mode is single-tenant by design.
+
+64
+00:04:20.696 --> 00:04:21.656
+Soundbites.
+
+65
+00:04:21.936 --> 00:04:25.477
+On NVL72 the failure domain isn't the node.
+
+66
+00:04:25.757 --> 00:04:27.251
+It's the NVLink domain.
+
+67
+00:04:27.531 --> 00:04:31.371
+Cluster UUID is the rack and clique ID is the partition.
+
+68
+00:04:31.651 --> 00:04:36.621
+Kubernetes sees both as one label, and that's the topology level I schedule on.
+
+69
+00:04:36.901 --> 00:04:39.845
+ComputeDomains are about IMEX, not GPUs.
+
+70
+00:04:40.125 --> 00:04:43.539
+I size big jobs at 16 trays and keep 2 spares.
+
+71
+00:04:43.819 --> 00:04:47.061
+And 27 BMCs per rack is a fleet in itself.
+
+72
+00:04:47.341 --> 00:04:49.411
+Now try the walkthrough and quiz below.

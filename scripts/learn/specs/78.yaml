@@ -1,0 +1,159 @@
+lesson: 78
+title: "Realtime speech and voice serving as a platform product"
+derived: []
+video:
+  - slide: title
+    heading: "Realtime speech and voice serving"
+    sub: "A Socratic walkthrough of Lesson 78"
+    say: >
+      Welcome to Lesson 78: realtime speech and voice serving as a platform product. Streaming ASR and TTS, realtime APIs over WebSocket and WebRTC, per-stream capacity, barge-in and end-of-turn latency SLOs, and securing live audio.
+      Four questions, each with a pause.
+  - slide: question
+    q: "How do you size a voice platform: requests or streams?"
+    say: >
+      First question. How do you size a voice platform? In requests per second, like text serving?
+    pause: 8
+  - slide: answer
+    heading: "Streams, not requests"
+    bullets:
+      - "Little's law: 1,500 calls/min × 4 min = 6,000 live sessions"
+      - "Each holds an SFU connection, agent job, ASR slot (+ TTS) all call long"
+      - "ASR chunk 80 ms vs 1,120 ms: a 9× difference in GPUs"
+      - "Chunk size is a product decision"
+    say: >
+      Streams, not requests. Little's law gives 6,000 live sessions from 1,500 calls a minute at four minutes each. Every one holds an SFU connection, an agent job and an ASR slot for the whole call, plus a TTS stream while the agent talks.
+      Chunk size dominates GPU count. On NVIDIA's numbers, 80-millisecond ASR chunks instead of 1,120-millisecond chunks is a 9 times difference in GPUs. So latency mode is a product decision.
+      On a vLLM realtime ASR pool, max num seqs is your stream-slot count.
+  - slide: diagram
+    heading: "The live path"
+    caption: "caller (browser/mobile/SIP) → Opus 20 ms frames over WebRTC (DTLS-SRTP, ICE/STUN/TURN) with an ephemeral scoped token → SFU → agent → ASR stream / LLM / TTS stream · WebSocket or gRPC inside the cell"
+    say: >
+      The caller, on a browser, mobile or SIP, sends Opus in 20-millisecond frames over WebRTC with mandatory DTLS-SRTP. The token is ephemeral and scoped, minted by your backend, never the engine key.
+      The SFU connects to an agent, which drives streaming ASR, the LLM and streaming TTS over WebSocket or gRPC inside the cell.
+  - slide: question
+    q: "What's the voice SLO, and how do you budget it?"
+    say: >
+      Second question. What's the latency SLO for a voice agent, and how do you budget it across components?
+    pause: 8
+  - slide: answer
+    heading: "The silence the caller hears"
+    bullets:
+      - "SLO: end of turn → first agent audio"
+      - "Monte Carlo p95 ≈ 1.46 s vs sum of component p95s 1.84 s"
+      - "Budget the distribution of the sum; LLM tail owns ~3/4 of variance"
+      - "2% false \"incomplete\" + 3 s fallback: p99 1.9 → 3.7 s"
+    say: >
+      The SLO is the silence the caller hears: end of turn to first agent audio. In the lesson's Monte Carlo, the p95 was about 1.46 seconds, while the sum of the component p95s was 1.84 seconds. So budget the distribution of the sum. The LLM tail owned three-quarters of the variance.
+      Turn-detector mistakes don't move the median. They create a p99 cliff: 2% false incomplete calls with a 3-second fallback moved p99 from 1.9 to 3.7 seconds. So alert on the fallback rate, not just latency.
+  - slide: question
+    q: "The agent keeps talking after the user interrupts. Why?"
+    say: >
+      Third question. The user interrupts, and the agent keeps talking for a few seconds. The LLM generation was cancelled. Why is it still talking?
+    pause: 6
+  - slide: answer
+    heading: "Barge-in is a distributed cancel"
+    bullets:
+      - "TTS ran ahead of real time; audio queued in SFU and client"
+      - "Measure until the last agent packet leaves the SFU"
+      - "Flush buffers; pace TTS near real time"
+      - "Filter backchannels: \"uh-huh\" isn't an interruption"
+    say: >
+      Barge-in is a distributed cancel. Stopping generation isn't enough if TTS ran ahead of real time and seconds of audio are queued in the SFU and the client.
+      Measure barge-in stop latency until the last agent packet leaves the SFU, flush the buffers, and pace TTS near real time.
+      The opposite failure is an agent that stops for every uh-huh or cough. Use adaptive interruption and backchannel filtering, and track the false-interruption rate.
+  - slide: question
+    q: "Why can't the browser connect straight to /v1/realtime with the API key?"
+    say: >
+      Last question. vLLM guards its realtime endpoint with an API key. Why not let the browser connect directly with it?
+    pause: 6
+  - slide: answer
+    heading: "A live voice is a credential and PII"
+    bullets:
+      - "Browsers can't set Authorization on WebSockets → keys end up in URLs"
+      - "Backend mints ephemeral scoped tokens; engine keys stay server-side"
+      - "LiveKit SDK default TTL is 6 hours → set minutes"
+      - "Time-based limits: pacing ~1.25× RT, max session minutes"
+    say: >
+      Browsers can't set an Authorization header on a WebSocket, so teams put the key in the URL. Instead, the backend mints ephemeral, scoped tokens, and engine keys stay server-side. A leaked 6-hour LiveKit token, the SDK default, can be reused to join a room and listen, so set TTLs in minutes with room- and identity-scoped grants.
+      A live voice is an identity credential and PII, and the stream is a long-lived authenticated pipe into your GPU cell. Streams need time-based limits: gateway pacing around 1.25 times real time, max session minutes, and per-tenant concurrent-session quotas.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Voice capacity is streams, not requests"
+      - "The SLO is the silence the caller hears"
+      - "Alert on the fallback rate"
+      - "Barge-in is a distributed cancel"
+      - "Autoscale on slots, and drain"
+    say: >
+      Soundbites.
+      Voice capacity is streams, not requests.
+      The SLO is the silence the caller hears, and I budget the distribution of the sum.
+      Turn-detector mistakes are a p99 cliff, so I alert on the fallback rate.
+      Barge-in is a distributed cancel.
+      And autoscale on slots, not GPU utilization, and drain. A rolling update that waits out a 25-minute p99 call per wave is 100 minutes, so the deploy pipeline has to be asynchronous.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "The agent cuts users off mid-sentence. Fix?"
+    hint: "Endpointing."
+    answer: |
+      VAD-only endpointing with a short silence window is the cause. Use a turn model (LiveKit `TurnDetector`, Smart Turn, `semantic_vad`) and tune endpointing delay per use case.
+  - q: "ASR slots are full while traffic is flat. Why?"
+    hint: "Orphans."
+    answer: |
+      Engine requests were orphaned after client disconnects. Run vLLM with abort-on-cleanup (present in v0.34.0), set idle/silence timeouts, and have the gateway ping and close dead peers.
+  - q: "ASR latency drifts upward as concurrency rises. Why?"
+    hint: "Overcommit."
+    answer: |
+      Buffered streaming re-encodes windows and the slots are overcommitted. Use a cache-aware model and cap slots at 70–80%.
+  - q: "Calls drop on every deploy. Why?"
+    hint: "Grace."
+    answer: |
+      A 30 s grace period, `maxUnavailable` > 0, or HPA scale-down killing busy pods. Set `terminationGracePeriodSeconds` longer than the drain (LiveKit ships a 5-hour grace) and use drain-aware scale-down.
+  - q: "Where do WebRTC and WebSocket belong?"
+    hint: "Loss."
+    answer: |
+      Use WebRTC for the last mile, because TCP stalls on loss. Use WebSocket or gRPC inside the cell. Base64 PCM16 in JSON is about seven times Opus on the wire.
+  - q: "Why scale on slots rather than GPU utilization?"
+    hint: "Held capacity."
+    answer: |
+      A session holds a slot for its whole life regardless of GPU load. Scale on slots in use vs configured, and keep headroom for the morning ramp × provisioning lead time.
+quiz:
+  - kind: mc
+    q: "What's the right SLI for voice latency?"
+    options: ["Request p99", "End of turn → first agent audio", "GPU utilization", "HTTP 200 rate"]
+    answer: 1
+    explain: "It measures the silence the caller hears."
+  - kind: mc
+    q: "Why must you alert on the turn-detector fallback rate?"
+    options: ["It moves the median", "It creates a p99 cliff the median hides", "It's free", "Compliance"]
+    answer: 1
+    explain: "2% fallbacks took p99 from 1.9 to 3.7 s."
+  - kind: mc
+    q: "What does the browser get?"
+    options: ["The engine API key in the URL", "An ephemeral scoped token minted by the backend", "mTLS cert", "Nothing"]
+    answer: 1
+    explain: "OpenAI `ek_` tokens last 10 s–2 h. Use short-TTL LiveKit JWTs with room grants."
+  - kind: scenario
+    q: "One tenant saturates the ASR pool."
+    answer: |
+      They're pushing audio faster than real time or never closing sessions. Add gateway pacing (~1.25× RT), a max session length in minutes, and a per-tenant concurrent-session quota.
+  - kind: scenario
+    q: "There's long dead air on some turns, but the median is fine."
+    answer: |
+      The turn model said \"incomplete\" and hit the 3 s fallback, or the LLM TTFT tail hit. Track fallbacks as an SLI, use filler audio, and give voice LLM traffic a priority class.
+  - kind: capacity
+    q: "How many sessions do 1,500 calls/min at 4 minutes each make?"
+    answer: |
+      Little's law: 1,500 × 4 = **6,000** concurrent sessions, each holding a slot on every tier.
+  - kind: capacity
+    q: "What's the bandwidth at 6,000 sessions, base64 PCM16 JSON vs Opus?"
+    answer: |
+      About 2.2 Gbps vs 0.3 Gbps, roughly seven times.
+  - kind: security
+    q: "How do you stop a leaked LiveKit token from being reused?"
+    answer: |
+      Set the TTL in minutes (the SDK default is 6 hours), use room- and identity-scoped grants, limit publish sources to `microphone`, and dispatch agents server-side.
+explain_back:
+  prompt: "Explain how you'd run a voice agent platform."
+  answer: |
+    "Size in streams with Little's law. Every session holds SFU, agent, ASR and TTS slots, and chunk size is a product decision. The SLO is end of turn to first audio, budgeted as a distribution, with alerts on the fallback rate. Barge-in is a distributed cancel measured at the SFU egress. WebRTC carries the last mile, and WebSocket or gRPC runs inside the cell. I autoscale on slots, drain on deploy, and mint ephemeral scoped tokens. Streams get time-based limits."

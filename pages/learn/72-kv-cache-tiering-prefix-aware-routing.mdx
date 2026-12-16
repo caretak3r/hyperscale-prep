@@ -1,0 +1,208 @@
+---
+title: "72 — KV-cache tiering and prefix-aware routing at rack scale (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 72 — KV-cache tiering and prefix-aware routing at rack scale
+
+*Socratic companion to [Lesson 72 — KV-cache tiering and prefix-aware routing at rack scale](/lessons/72-kv-cache-tiering-prefix-aware-routing). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:03)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/72-kv-cache-tiering-prefix-aware-routing-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-72-kv-cache-tiering-prefix-aware-routing.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/72-kv-cache-tiering-prefix-aware-routing.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-72-kv-cache-tiering-prefix-aware-routing.mp4) (3.8 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Derive Qwen3-32B KV bytes per token.
+
+<details>
+<summary>Hint</summary>
+
+layers × KV heads × dims × 2 × bytes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+64 × 8 × 128 × 2 (K and V) × 2 bytes (BF16) = 256 KiB. A 32K-token prefix is 8.6 GB.
+
+</details>
+
+### Q2. A shared FS/object tier never hits across replicas. Name the causes.
+
+<details>
+<summary>Hint</summary>
+
+The hash.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+`xxhash` with a per-process random seed, different `PYTHONHASHSEED`, and a different TP, block size or dtype all produce a different digest directory. Use `sha256_cbor` with one seed per trust domain and `canonical_layout`.
+
+</details>
+
+### Q3. The router reports high prefix hits, but the engine's hits are low. Why?
+
+<details>
+<summary>Hint</summary>
+
+Index drift.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The router's `blockSizeTokens` doesn't match the engine's `--block-size`, the index is salt-blind, or entries went stale after a missed `BlockRemoved`.
+
+</details>
+
+### Q4. Hit rate collapses after an EPP restart. Why?
+
+<details>
+<summary>Hint</summary>
+
+Empty index.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The new router replica starts with an empty index, and vLLM's replay ring has no initial sync. Keep EPP `replicas: 1` per the llm-d guide, or use Dynamo's worker local indexer with a tree dump.
+
+</details>
+
+### Q5. Why must a hit-rate SLO be token-weighted?
+
+<details>
+<summary>Hint</summary>
+
+4K of 32K.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A request-level hit rate counts a 4K hit on a 32K prompt as a hit, but the 28K miss dominates prefix time. Measure tokens per tier.
+
+</details>
+
+### Q6. Why are versioning and Object Lock wrong for a KV bucket?
+
+<details>
+<summary>Hint</summary>
+
+Deletion.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+You must be able to prove deletion when a tenant offboards. KV is a disposable cache, so use versioning off and a one-day lifecycle. Weights are the opposite: you need them immutable and recoverable.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"Pods get OOMKilled after enabling the CPU tier, with no GPU errors. Why?"} options={["HBM leak", "/dev/shm counts toward the pod memory limit", "NVMe failure", "Bad block size"]} answer={1}>
+
+Raise the memory limit and the shm `sizeLimit` together with `cpu_bytes_to_use`.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"Which tier survives a routing miss or a pod restart?"} options={["HBM", "Grace", "Local NVMe", "Shared object tier"]} answer={3}>
+
+Only the shared tier is reachable from every replica.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"Who may connect to the vLLM KV event port?"} options={["Anyone in the namespace", "Only the router", "Clients", "Prometheus"]} answer={1}>
+
+Events carry token IDs and `cache_salt` in clear.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** A pod restarts, and the router keeps sending to it with misses spiking.
+
+<details>
+<summary>Show answer</summary>
+
+`AllBlocksCleared` or pod-gone wasn't processed, or events are arriving from the old pod IP. Fix the event handling and alert on index-vs-engine hit divergence.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** Plan deletion when a tenant offboards.
+
+<details>
+<summary>Show answer</summary>
+
+G2 dies with the pod, and G3 is LUKS with an ephemeral key. G4 is a bucket per salt domain with an SSE-KMS key per tenant: disable or delete the key, and the one-day lifecycle cleans up the objects.
+
+</details>
+
+**6. Capacity math.** A 32K prefix: reload from Grace, NVMe or S3 vs recompute?
+
+<details>
+<summary>Show answer</summary>
+
+8.6 GB. Recompute takes ~1.6 s. Grace ~30 ms, NVMe ~450 ms, plain S3 ~1.7 s (slower than recompute). The break-even is ~5 GB/s.
+
+</details>
+
+**7. Capacity math.** Write the hit-rate SLO.
+
+<details>
+<summary>Show answer</summary>
+
+p90 follow-up TTFT ≤ 400 ms is the SLO. The levers: ≥ 80% of follow-up prompt tokens from HBM or Grace, and ≤ 10% recomputed.
+
+</details>
+
+**8. Security.** Why must the gateway, not the client, set cache_salt?
+
+<details>
+<summary>Show answer</summary>
+
+The salt is the namespace that stops cross-tenant prefix hits (timing leaks and shared blocks). If the client sets it, the client can omit or copy it.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain your KV tiering design for an agent pool.
+
+<details>
+<summary>Model answer</summary>
+
+"I start with the arithmetic: 256 KiB/token, so 8.6 GB for 32K, and the break-even is about 5 GB/s. Grace holds the last few turns, NVMe holds sessions over tool calls, and the object tier survives misses and restarts. Precise prefix routing from KV events, with the event plane run like a database. One hash contract everywhere. SLO: follow-up TTFT, with token-weighted per-tier hit targets. Security: salt per tenant set by the gateway, ephemeral encryption keys, the event port fenced to the router."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 72 — KV-cache tiering and prefix-aware routing at rack scale](/lessons/72-kv-cache-tiering-prefix-aware-routing)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/72-kv-cache-tiering-prefix-aware-routing.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

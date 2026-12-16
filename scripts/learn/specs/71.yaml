@@ -1,0 +1,160 @@
+lesson: 71
+title: "Rack-scale inference on NVL72: disaggregation and wide EP"
+derived: []
+video:
+  - slide: title
+    heading: "Rack-scale inference on NVL72"
+    sub: "A Socratic walkthrough of Lesson 71"
+    say: >
+      Welcome to Lesson 71: rack-scale inference serving on NVL72. Disaggregated prefill and decode, wide expert parallelism inside one NVLink domain, and KV transfer with NIXL.
+      Four questions, each with a pause.
+  - slide: question
+    q: "On NVL72, what is a serving replica?"
+    say: >
+      First question. On NVL72, what is a serving replica? Is it still a pod with 8 GPUs?
+    pause: 8
+  - slide: answer
+    heading: "The replica is a slice"
+    bullets:
+      - "Prefill + decode LWS groups of whole trays"
+      - "Co-located in one NVLink partition, one ComputeDomain"
+      - "KV moves over NVLink between them"
+      - "The unit you schedule, scale, upgrade, page on and give a tenant"
+    say: >
+      The replica is a slice. Prefill groups and decode groups, each a LeaderWorkerSet group of whole trays, co-located in one NVLink partition and sharing one ComputeDomain, so KV can move over NVLink.
+      That one unit is what you schedule, scale, upgrade, page on and give to a tenant.
+  - slide: diagram
+    heading: "One slice in one NVLink partition"
+    caption: "gateway + endpoint picker (auth, strip kv_transfer_params, per-tenant cache_salt, pin revision) → prefill LWS groups → NIXL KV over NVLink → decode DEP group · one ComputeDomain / IMEX domain"
+    say: >
+      Clients reach a gateway and endpoint picker. It authenticates, strips client-supplied kv transfer params, sets a per-tenant cache salt, and pins each request to one revision.
+      Inside one NVLink partition, which is one slice, one ComputeDomain and one IMEX domain, prefill groups hand KV to a wide-EP decode group over NVLink.
+  - slide: question
+    q: "After a redeploy, KV transfer goes from a few ms to tens of ms. No errors. Why?"
+    say: >
+      Second question. After a redeploy, KV transfer time jumps from a few milliseconds to tens of milliseconds, and nothing errors. What happened?
+    pause: 8
+  - slide: answer
+    heading: "NVLink transfer is a configuration, not a default"
+    bullets:
+      - "Needs the cumem allocator, UCX_CUDA_IPC_ENABLE_MNNVL=y, an IMEX channel, P and D in the same CD"
+      - "Miss one → UCX quietly falls back from cuda_ipc to rc or tcp"
+      - "Gate every rollout on UCX_PROTO_INFO showing cuda_ipc"
+      - "8K tokens: ~0.3 GB (MLA FP8) vs ~2.7 GB (70B GQA BF16)"
+    say: >
+      KV moved off NVLink. NVLink KV transfer is a configuration, not a default. You need the cumem allocator, UCX CUDA IPC enable MNNVL set to y, an IMEX channel, and prefill and decode in the same ComputeDomain. Get any of them wrong and UCX quietly falls back from cuda ipc to RDMA or TCP.
+      So gate every rollout on UCX proto info showing cuda ipc.
+      Why it matters: an 8K-token prompt is about 0.3 gigabytes of KV for DeepSeek-style MLA in FP8, and about 2.7 gigabytes for a 70B GQA model in BF16. That's 3 milliseconds versus 54 milliseconds of wire time on NVLink versus one 400G NIC.
+  - slide: question
+    q: "Why not one 72-GPU replica per rack?"
+    say: >
+      Third question. Why not run one 72-GPU replica per rack and get the most serving GPUs?
+    pause: 8
+  - slide: answer
+    heading: "Two 8-tray slices beat one 18-tray slice"
+    bullets:
+      - "18 trays: 11% more serving GPUs"
+      - "…but every tray fault is a rack outage until the RMA"
+      - "2 × 8-tray slices + a spare tray each: a fault costs 12.5%"
+      - "Keep one free partition per pool as the rollout lane"
+    say: >
+      One 72-GPU replica buys 11% more serving GPUs and turns every tray fault into a rack outage until the RMA lands.
+      Instead, run two 8-tray slices per rack with a spare tray each, so one fault costs 12.5% and recovers in place.
+      Surge on rack-scale serving means a free partition. Keep one partition per pool as a rollout lane, so upgrades are blue-green by slice, and the router pins every request to one revision, so prefill and decode never mix versions.
+  - slide: question
+    q: "Who should be allowed to set kv_transfer_params?"
+    say: >
+      Last question. The request body carries kv transfer params, which tell the decode engine where to read KV from. Who should be allowed to set them?
+    pause: 6
+  - slide: answer
+    heading: "kv_transfer_params is attacker-controlled input"
+    bullets:
+      - "Only the gateway: strip client-supplied fields"
+      - "KV crosses NVLink, RDMA verbs and a TCP side channel"
+      - "NetworkPolicy can't fully see two of those"
+      - "Per-tenant cache_salt set by the gateway; hard tenancy = separate slices"
+    say: >
+      Only the gateway. Treat kv transfer params as attacker-controlled input: strip client-supplied fields and set them at the gateway. Client-controlled KV peer addresses have already been a vLLM CVE.
+      KV cache is tenant data moving over three channels: NVLink, which isn't IP; RDMA verbs, which bypass netfilter; and an unauthenticated TCP side channel. NetworkPolicy can't fully see the first two, so isolation is one tenant per slice and per-tenant fabric partitioning, with the side channel fenced to the set.
+      Prefix-cache hits leak through timing, so use separate slices for hard tenancy and a per-tenant cache salt, set by the gateway, for soft tenancy.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "My serving replica is a slice"
+      - "NVLink KV is a configuration, not a default"
+      - "Two 8-tray slices per rack, a spare tray each"
+      - "Surge means a free partition"
+      - "kv_transfer_params is attacker-controlled"
+    say: >
+      Soundbites.
+      On NVL72 my serving replica is a slice.
+      NVLink KV transfer is a configuration, not a default, and I gate rollouts on UCX proto info.
+      Two 8-tray slices per rack, each with a spare tray.
+      Surge means a free partition, so I keep a rollout lane.
+      And kv transfer params is attacker-controlled input.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Decode requests fail in bursts during a rollout, and P logs handshake errors. Why?"
+    hint: "Version skew."
+    answer: |
+      P/D version skew: the NIXL compatibility hash rejects the handshake. Roll P and D of a slice together (DisaggregatedSet does this), and have the router pin each request to one revision.
+  - q: "vllm:nixl_num_kv_expired_reqs is climbing on P. Cause?"
+    hint: "Lease."
+    answer: |
+      D's queue time is longer than `kv_lease_duration` (30 s) because decode is under-provisioned or stalled. Scale the decode groups or raise the lease. A longer lease holds P's blocks longer.
+  - q: "You see Potentially invalid KV blocks errors. How serious is it?"
+    hint: "Correctness."
+    answer: |
+      It's a correctness incident: D read blocks after P's lease expired and the blocks were reused. Keep `kv_load_failure_policy=fail` and check clocks and heartbeats.
+  - q: "One GPU Xid restarts the whole DEP16 decode group. Is that expected?"
+    hint: "One collective."
+    answer: |
+      Yes, without engine fault tolerance. Wide EP is one collective, so LWS recreates the whole group and you pay for a full weight load and warmup. vLLM `scale_down` with EPLB redundant experts keeps serving on fewer ranks.
+  - q: "Which SLI shows a transport fallback?"
+    hint: "p50 step."
+    answer: |
+      A step change in the p50 of `vllm:nixl_xfer_time_seconds` after a redeploy.
+  - q: "Why does maxSurge: 1 deadlock under ExclusiveTopology?"
+    hint: "No free partition."
+    answer: |
+      The surge slice needs a whole free partition, and there isn't one. Keep one partition per pool as a rollout lane.
+quiz:
+  - kind: mc
+    q: "What does UCX do if the IMEX channel is missing?"
+    options: ["Errors out", "Quietly falls back to rc or tcp", "Uses PCIe peer-to-peer", "Disables decode"]
+    answer: 1
+    explain: "That's why you check `UCX_PROTO_INFO=y`."
+  - kind: mc
+    q: "What's the right soft-tenancy control against prefix-cache timing leaks?"
+    options: ["Client-set cache_salt", "Gateway-set per-tenant cache_salt", "Turning off TLS", "Bigger batches"]
+    answer: 1
+    explain: "Salts the client sets can be omitted or forged. For hard tenancy, use separate slices."
+  - kind: mc
+    q: "What should LWS group restarts be counted from in v1.0.0?"
+    options: ["LWS metrics", "Events", "DCGM", "NCCL logs"]
+    answer: 1
+    explain: "The group-restart metrics are only on main."
+  - kind: scenario
+    q: "A client sends kv_transfer_params pointing to another host."
+    answer: |
+      The gateway must strip it and set it itself. Client-controlled KV peer addresses are an exfiltration and DoS vector.
+  - kind: scenario
+    q: "A single slice serves nothing for minutes after one Xid. What changes for the SLO?"
+    answer: |
+      Count replica availability in slice units, keep at least one spare partition per cell, and enable engine FT (scale_down + EPLB) if available.
+  - kind: capacity
+    q: "What wire time does 8K-token KV take, NVLink vs one 400G NIC?"
+    answer: |
+      MLA FP8: ~0.3 GB → ~3 ms on NVLink. 70B GQA BF16: ~2.7 GB → ~54 ms on one 400G NIC. Inside a rack, disaggregation almost always pays.
+  - kind: capacity
+    q: "Compare 1×18-tray and 2×8-tray layouts."
+    answer: |
+      18 trays gives 11% more serving GPUs, but a tray fault is a rack outage. With 2×8 plus a spare tray each, a fault costs 12.5% (1 of 8) and recovers in place.
+  - kind: security
+    q: "Name three channels KV data moves over and the control for each."
+    answer: |
+      NVLink (not IP): one tenant per slice/partition. RDMA verbs (bypass netfilter): per-tenant fabric partitioning. TCP side channel (unauthenticated): fence it to the set with NetworkPolicy.
+explain_back:
+  prompt: "Explain how you'd serve a large MoE model on NVL72."
+  answer: |
+    "The replica is a slice: prefill and decode LWS groups in one NVLink partition sharing a ComputeDomain. I gate on `UCX_PROTO_INFO` showing `cuda_ipc`, because NVLink transfer is a configuration. I run two 8-tray slices per rack with spare trays and keep a free partition as the rollout lane, and P and D upgrade together with requests pinned to a revision. The gateway owns `kv_transfer_params` and `cache_salt`. SLIs are transfer p50/p99, expired leases, and ready slices."

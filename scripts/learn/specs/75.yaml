@@ -1,0 +1,166 @@
+lesson: 75
+title: "Structured outputs and tool calling as a platform product"
+derived:
+  - value: "16"
+    why: "illustrative engine pod CPU count for the thread-pool example"
+  - value: "8"
+    why: "(16 + 1) // 2"
+video:
+  - slide: title
+    heading: "Structured outputs and tool calling"
+    sub: "A Socratic walkthrough of Lesson 75"
+    say: >
+      Welcome to Lesson 75: structured outputs and tool calling as a platform product. Guided-decoding backends in vLLM and SGLang, schema compile caches, tool-call parser drift, and the SLIs that catch a 200 nobody can use.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Where does structured output actually cost you?"
+    say: >
+      First question. Where does structured output, JSON schema or guided decoding, actually cost you in a vLLM replica? On the GPU?
+    pause: 8
+  - slide: answer
+    heading: "CPU, not GPU"
+    bullets:
+      - "Compile on a thread pool sized (cpus + 1) // 2"
+      - "Request waits in WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR"
+      - "Every step: a vocab-wide bitmask per structured row"
+      - "Lab: first compile 654 ms → prewarm before Ready"
+    say: >
+      It costs CPU, not GPU. vLLM compiles each new constraint on a thread pool sized cpus plus 1, integer-divided by 2, and the request sits in waiting for structured output grammar until compilation finishes.
+      Then, every decode step, it fills a vocab-wide bitmask per structured row while the forward pass runs.
+      In the lesson's lab on the Qwen3-32B vocab, the first compile was 654 milliseconds. So a grammar warmer sends registered schemas before the pod reports Ready, which moves that cost out of customer TTFT.
+  - slide: diagram
+    heading: "Request path with a schema gate"
+    caption: "client/agent sends tools + tool_choice or response_format → gateway tool_schema_gate (body ≤ 256 KiB, ≤ 64 tools, schema ≤ 16 KiB, depth ≤ 12, enum ≤ 1,000, new-schema rate) → engine with pinned backend → parser → tool executor"
+    say: >
+      The request path. The client or agent sends tools plus tool choice, or a response format JSON schema. The gateway runs a schema gate: body at most 256 kibibytes, at most 64 tools, a schema of at most 16 kibibytes, depth at most 12, enums at most 1,000, and a new-schema rate limit.
+      Then the engine, with a pinned backend, and the tool-call parser.
+  - slide: question
+    q: "Why never run the auto backend in production?"
+    say: >
+      Second question. vLLM's structured outputs backend can be set to auto. Why never run auto in production?
+    pause: 6
+  - slide: answer
+    heading: "auto latches the first backend"
+    bullets:
+      - "Picks per request, but the engine latches the first one"
+      - "Same request: 200 on one pod, 400 on another"
+      - "Before 0.30.0 the latch could kill the engine"
+      - "Pin the backend fleet-wide with an admission rule"
+    say: >
+      Auto picks a backend per request, but the engine latches the first one it initializes. So whether a schema works depends on what the pod served first: the same request gets a 200 on one pod and a 400, only supports one backend per engine, on another.
+      Before version 0.30.0, that latch could kill the whole engine, taking down every tenant on the pod.
+      Pin the backend fleet-wide, and enforce it with an admission rule.
+  - slide: question
+    q: "How can a structured response be HTTP 200 and still unusable?"
+    say: >
+      Third question. Name ways a structured or tool-calling response can be HTTP 200 and still be unusable to the caller.
+    pause: 8
+  - slide: answer
+    heading: "A grammar-legal prefix isn't a usable answer"
+    bullets:
+      - "finish_reason=length: valid-so-far JSON that doesn't parse"
+      - "auto without strict: hermes parser fails open into content"
+      - "Schema-violating arguments"
+      - "SLIs: parse success, schema validity, truncation share"
+    say: >
+      Constrained decoding guarantees a grammar-legal prefix, not a usable answer.
+      Finish reason length means max tokens was hit mid-object, or reasoning used up the budget, so you get valid-so-far JSON that doesn't parse. Put a gateway floor on max tokens.
+      On auto tool choice without strict, vLLM extracts tool calls from raw text, and the hermes parser fails open into content with a 200. Run tool strict level function.
+      Availability stays green while an agent fleet stalls, so measure parse success, schema validity and the truncation share.
+  - slide: question
+    q: "Why is a schema a security problem?"
+    say: >
+      Last question. Why is a caller-supplied JSON schema a security problem, and not just a validation problem?
+    pause: 6
+  - slide: answer
+    heading: "A schema is a program you compile"
+    bullets:
+      - "Compiled in C++ on the engine's CPU"
+      - "Invalid schemas and regexes have killed workers (fixed 0.9.0)"
+      - "A tool call is text the model asks you to execute"
+      - "Tool results are untrusted input back into the prompt"
+    say: >
+      A schema is a program the caller asks you to compile, with C++, on the engine's CPU. Invalid schemas, regexes and types have killed workers, and engine-fatal structured-output exceptions took down every tenant on a pod. Run vLLM 0.34.0 or later.
+      A tool call is text the model asks you to execute. A tool result is untrusted input that goes straight back into the prompt. Harden all three, with size, count, shape and new-schema rate limits at the edge.
+      And tool calling is a three-part contract: model, chat template and parser. Ship them as one signed bundle with a contract test.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Structured output costs CPU, not GPU"
+      - "I never run auto in production"
+      - "Spec decode: 1 + k rows, filled serially"
+      - "A grammar-legal prefix isn't a usable answer"
+      - "Model + template + parser = one signed bundle"
+    say: >
+      Soundbites.
+      Structured output costs CPU, not GPU.
+      I never run auto in production.
+      The mask fill is free until it's longer than the forward pass. vLLM only parallelizes it above 128 structured rows and only without speculative decoding, so a structured pool with EAGLE gets its own benchmark.
+      Constrained decoding guarantees a grammar-legal prefix, not a usable answer.
+      And model, chat template and parser ship as one signed bundle.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Structured TTFT p99 creeps up under steady load while the GPU is idle-ish. Why?"
+    hint: "Compile pool."
+    answer: |
+      Many unique schemas saturate the compile thread pool, and cache churn evicts shared entries. Add a per-tenant new-schema rate limit and a registered-schema mode.
+  - q: "ITL regressed on a structured pool after enabling speculative decoding. Why?"
+    hint: "Rows."
+    answer: |
+      With spec decode on, mask fill goes serial with `1 + k` rows per request and becomes longer than the forward pass. Lower k or `--max-num-seqs`, try `guidance`, or separate the structured pools.
+  - q: "Why does the gateway rate limit key on the combined schema-set hash?"
+    hint: "Compile unit."
+    answer: |
+      The engine compiles the combined tools/response_format set. Small variations across tools create new compiles, so keying on single schemas would let a tenant bypass the limit.
+  - q: "Why must parser, template and model ship together?"
+    hint: "Drift."
+    answer: |
+      Tool-call parsing depends on all three, and parser names aren't portable between vLLM and SGLang. A parser plugin is Python running in the server, so sign the bundle and re-run the contract test on every model, template or engine change.
+  - q: "What does --tool-strict-level function do?"
+    hint: "Fail open."
+    answer: |
+      It makes tool calls use the grammar instead of extracting them from raw text, so the parser can't fail open into `content` with a 200.
+  - q: "The first structured request after every rollout takes seconds. Fix?"
+    hint: "Warmer."
+    answer: |
+      Add a grammar warmer sidecar that sends one `max_tokens: 1` request per registered schema before readiness passes.
+quiz:
+  - kind: mc
+    q: "Where does a request wait while its grammar compiles?"
+    options: ["RUNNING", "WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR", "PREEMPTED", "SWAPPED"]
+    answer: 1
+    explain: "Compilation happens on a CPU thread pool."
+  - kind: mc
+    q: "When does vLLM fill bitmasks in parallel?"
+    options: ["Always", "Above 128 structured rows and without spec decode", "Only on SGLang", "Never"]
+    answer: 1
+    explain: "With spec decode on, each request needs `1 + k` rows, filled serially."
+  - kind: mc
+    q: "Which signals a truncated JSON response?"
+    options: ["HTTP 500", "finish_reason=length", "HTTP 400", "finish_reason=stop"]
+    answer: 1
+    explain: "Track its share as an SLI."
+  - kind: scenario
+    q: "Same request: 200 on pod A, 400 \"only supports one backend per engine\" on pod B."
+    answer: |
+      The `auto` backend latched differently on each pod. Pin `--structured-outputs-config.backend` fleet-wide and enforce it with a VAP rule.
+  - kind: scenario
+    q: "One structured request killed the engine, and every tenant on the pod failed."
+    answer: |
+      That's an engine-fatal path from pre-0.30.0 or an old invalid-schema/regex crash. Upgrade to vLLM ≥ 0.34.0 and put gateway schema limits in front.
+  - kind: capacity
+    q: "A 16-core engine pod: what's the compile thread pool size?"
+    answer: |
+      `(cpus + 1) // 2` = (16 + 1) // 2 = 8 threads. New schemas beyond that queue behind each other, so rate-limit them and prewarm registered sets.
+  - kind: capacity
+    q: "Why prewarm before Ready?"
+    answer: |
+      The first compile cost 654 ms in the lab, so without prewarming every new pod puts it on a customer's TTFT. The warmer moves it into startup.
+  - kind: security
+    q: "What gateway limits apply to tool schemas?"
+    answer: |
+      Body ≤ 256 KiB, ≤ 64 tools, schema ≤ 16 KiB, depth ≤ 12, enum ≤ 1,000, plus a per-tenant new-schema rate limit keyed on the combined schema-set hash.
+explain_back:
+  prompt: "Explain how you'd run structured outputs and tool calling for an agent fleet."
+  answer: |
+    "Structured output is CPU work, so I pin the backend, bound the cache, prewarm registered schemas before Ready, and rate-limit new schemas at the gateway with size, depth and count limits. Spec-decode pools get their own benchmark. I run tool calls strict so the parser can't fail open, and I measure parse success, schema validity and truncation share, because all of those failures return 200. Model, template and parser ship as one signed bundle with a contract test. Tool results are untrusted input."

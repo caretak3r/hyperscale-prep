@@ -1,0 +1,162 @@
+lesson: 76
+title: "Embedding, reranker and retrieval serving fleets"
+derived:
+  - value: "20"
+    why: "illustrative reduced top_n (lesson: cutting top_n from 50 to 20)"
+video:
+  - slide: title
+    heading: "Embedding, reranker and retrieval fleets"
+    sub: "A Socratic walkthrough of Lesson 76"
+    say: >
+      Welcome to Lesson 76: embedding, reranker and retrieval serving fleets. Pooling runners in vLLM, batch versus online embedding pools, index-freshness and recall SLOs, and re-embedding migrations.
+      Retrieval fails quietly: a wrong space, a stale index or a dropped tenant all return HTTP 200, fast.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Where does retrieval GPU capacity actually go?"
+    say: >
+      First question. In a RAG system with query embedding and a cross-encoder reranker, where does the GPU capacity actually go?
+    pause: 8
+  - slide: answer
+    heading: "Reranking, not embedding"
+    bullets:
+      - "Cost = QPS × candidates × pair tokens"
+      - "2,000 QPS, 50 × 380-token pairs vs 30-token queries"
+      - "60k tok/s to embed vs 38M tok/s to rerank: ≈ 633×"
+      - "Cutting top_n from 50 to 20 removes ~60% of rerankers"
+    say: >
+      Reranking. A cross-encoder scores every query-candidate pair, so cost is QPS times candidates times pair tokens.
+      In the worked example, at 2,000 QPS, query embedding is 60 thousand tokens per second, while reranking 50 candidates of about 380-token pairs is 38 million tokens per second. The ratio is 50 times 380 over 30, about 633, whatever the per-GPU throughput.
+      So top n is your biggest lever: cutting it from 50 to 20 removes about 60% of the reranker fleet. And benchmark before sizing, since the lesson's 50k tokens per second per GPU is assumed.
+  - slide: diagram
+    heading: "Online read path + ingest + migration"
+    caption: "client → gateway (only door: /v1/embeddings + /v1/rerank, tenant from token, space label) → online embed pool → vector store (alias → collection) → rerank pool · batch pool for backfill · canaries for freshness and recall"
+    say: >
+      On the read path, the gateway is the only door in. It allowlists the embeddings and rerank endpoints, and never the pooling, classify or score routes, because those skip the vLLM API key. It takes the tenant from the token.
+      Online and batch embedding pools are separate, the vector store serves through an alias, and canaries measure freshness and recall.
+  - slide: question
+    q: "After a routine embed-pool rollout, RAG answers got worse. Dashboards are green. Why?"
+    say: >
+      Second question. After a routine embed-pool rollout, RAG answers got worse, and every dashboard is green. What happened?
+    pause: 8
+  - slide: answer
+    heading: "The embedding space is the contract"
+    bullets:
+      - "Weights, tokenizer, pooling, normalization, prefix, dims, dtype"
+      - "Nothing enforces it; the store only checks dims"
+      - "Lab: model swap at 384-d → 0.089 overlap, no error"
+      - "Embed a fixed probe set on old vs new pods before rollout"
+    say: >
+      The queries now live in a different space. A stored vector is only comparable to a query produced by the same weights, tokenizer, pooling method, normalization, instruction prefix, output dimension and dtype. Nothing enforces that, and dimensions are the only thing the store checks.
+      In the lab, queries from a different 384-dimension model against the index got 0.089 overlap, with no error.
+      So embed a fixed probe set on old and new pods and compare cosine per item before the rollout reaches users. And in a migration, flip the alias and the query pool in one change.
+  - slide: question
+    q: "One small tenant says search returns almost nothing. Why?"
+    say: >
+      Third question. One small tenant says search returns almost nothing, while everyone else is fine. Why?
+    pause: 6
+  - slide: answer
+    heading: "Post-filtering starves small tenants"
+    bullets:
+      - "Shared HNSW + post-filter: 5% tenant got 1.98 of 10"
+      - "Iterative scans or a tenant-aware index: 0.97–0.99"
+      - "Recall is a per-tenant SLI"
+      - "Freshness: 5% unindexed → recall 0.94, but 44% of queries miss a neighbor"
+    say: >
+      Post-filtering in a shared HNSW index. In the lab, a 5% tenant got 1.98 results out of 10. Iterative scans in pgvector, a tenant-aware index in Qdrant, or a partition key in Milvus got it back to 0.97 to 0.99.
+      That's why recall is a per-tenant SLI. And aggregate numbers hide things: with the newest 5% unindexed, recall only dropped to 0.94, but 44% of queries lost a true neighbor.
+      So build freshness and recall yourself: a sentinel document through the real ingest path, timed until it's top-1, and a fixed query set comparing ANN against exact search.
+  - slide: question
+    q: "Why are embeddings sensitive data?"
+    say: >
+      Last question. They're just vectors of floats. Why are embeddings sensitive data?
+    pause: 6
+  - slide: answer
+    heading: "Vectors are nearly as revealing as the text"
+    bullets:
+      - "Inversion and membership attacks recover text"
+      - "Vector stores are often the least-hardened stateful service"
+      - "Signed space bundle; gateway is the only door"
+      - "Store ports unreachable; per-tenant isolation"
+    say: >
+      An embedding fleet turns private text into vectors that are nearly as revealing as the text, and stores them in a database that's often the least-hardened stateful service in the cluster.
+      Sign the space bundle: weights, tokenizer, pooling modules and prompts. Make the gateway the only door, since some vLLM pooling routes skip the API key. Keep the vector store's ports unreachable except from the retrieval service, and isolate tenants in the index.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "A pooling pod isn't a small generation pod"
+      - "The embedding space is the contract"
+      - "Rerank is where retrieval GPUs go: ~633×"
+      - "Freshness and recall are SLIs you build"
+      - "Recall is per tenant"
+    say: >
+      Soundbites.
+      A pooling pod isn't a small generation pod: one runner, one pooling task, and encoder-only models get no chunked prefill, so bound max model len on the online pool.
+      The embedding space is the contract, and nothing enforces it.
+      Reranking is where retrieval GPUs go, about 633 times the query-embedding load.
+      Freshness and recall are SLIs you build, and recall is per tenant.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why split online and batch embedding pools?"
+    hint: "Nightly spikes."
+    answer: |
+      Backfill and re-index traffic on the online pool spikes p99 every night, and long inputs on encoder-only models can't use chunked prefill. Use a separate batch pool and bound `--max-model-len` online.
+  - q: "Recall fell off a cliff right after a model upgrade, with no errors. Why?"
+    hint: "Alias."
+    answer: |
+      The query pool switched to v4 while the alias still points at v3, or the reverse. Flip them in one change, and have the gateway refuse cross-space routing.
+  - q: "There are 400s on long documents after moving from TEI to vLLM. Why?"
+    hint: "Truncation."
+    answer: |
+      TEI auto-truncated silently, while vLLM rejects over-length input when `truncate_prompt_tokens` is unset. Fix the chunker to respect `max_model_len`, and choose truncation deliberately.
+  - q: "Walk a re-embedding migration."
+    hint: "Dual-write."
+    answer: |
+      Dual-write, then backfill from source text (not from old vectors) on the batch pool, hottest data first. Shadow-read and compare. Then flip the alias and the query pool together per tenant tier, and keep the old collection for the rollback window.
+  - q: "What's the HNSW recall vs latency dial?"
+    hint: "ef."
+    answer: |
+      At M=16: ef=40 gives 0.948 recall@10 at 78 µs/query, and ef=128 gives 0.992 at 210 µs.
+  - q: "How do you serve a reranker now that score is gone?"
+    hint: "classify."
+    answer: |
+      As a `classify` model with one label, behind `/v1/rerank` at the gateway.
+quiz:
+  - kind: mc
+    q: "What's the only part of the space contract the vector store checks?"
+    options: ["Pooling", "Dimensions", "Tokenizer", "Normalization"]
+    answer: 1
+    explain: "Model swap at 384-d gave 0.089 overlap with no error."
+  - kind: mc
+    q: "Which ratio doesn't depend on per-GPU throughput?"
+    options: ["Rerank ÷ embed tokens (≈ 633×)", "GPU replicas", "Latency", "Cost per query"]
+    answer: 0
+    explain: "candidates × pair_tokens ÷ query_tokens."
+  - kind: mc
+    q: "A 5% tenant gets ~2 of 10 results. What's the cause?"
+    options: ["Bad model", "Post-filtering in a shared index", "Network", "Rate limits"]
+    answer: 1
+    explain: "Use iterative scans, a tenant-aware index or a partition key."
+  - kind: scenario
+    q: "Online embed p99 spikes every night."
+    answer: |
+      Backfill is sharing the online pool. Move it to the batch pool, bound `--max-model-len` online, and watch `vllm:request_queue_time_seconds` p99.
+  - kind: scenario
+    q: "Aggregate recall is 0.94. Is the index fine?"
+    answer: |
+      Not necessarily. With 5% unindexed, 44% of queries lost a true neighbor. Measure freshness with a sentinel canary and recall per tenant.
+  - kind: capacity
+    q: "What's the rerank vs query-embed load at 2,000 QPS?"
+    answer: |
+      Embed: 60k tok/s. Rerank: 50 × 380 ÷ 30 ≈ 633× → 38M tok/s, or 1267 GPU replicas at the assumed 50k tok/s and 60% utilization. Benchmark before you trust it.
+  - kind: capacity
+    q: "What happens if you cut top_n from 50 to 20?"
+    answer: |
+      Rerank load scales with candidates, so it drops by (50 − 20)/50, which removes about 60% of the reranker fleet.
+  - kind: security
+    q: "Which endpoints should the gateway allow?"
+    answer: |
+      Only `/v1/embeddings` and `/v1/rerank`. Never `/pooling`, `/classify`, `/score` or `/rerank`, because those skip the vLLM API key. Take the tenant from the token.
+explain_back:
+  prompt: "Explain how you'd run a retrieval fleet."
+  answer: |
+    "The space is the contract, so it's a signed bundle and every pod, collection and alias is labeled with it. Probe sets gate rollouts. Online and batch pools are separate. Rerank dominates capacity, so top_n is the first lever. Freshness and per-tenant recall come from canaries. Migrations dual-write and backfill from source, then flip the alias and query pool together. Embeddings are sensitive: the gateway is the only door, store ports are closed, and tenants are isolated in the index."

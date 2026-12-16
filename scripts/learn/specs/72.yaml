@@ -1,0 +1,160 @@
+lesson: 72
+title: "KV-cache tiering and prefix-aware routing at rack scale"
+derived: []
+video:
+  - slide: title
+    heading: "KV-cache tiering and prefix-aware routing"
+    sub: "A Socratic walkthrough of Lesson 72"
+    say: >
+      Welcome to Lesson 72: KV-cache tiering and prefix-aware routing at rack scale. HBM, Grace memory, local NVMe and shared object tiers via NIXL, LMCache and Dynamo's KV block manager.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Someone says \"just add CPU offload.\" What's the better answer?"
+    say: >
+      First question. Someone proposes: just add CPU offload for the KV cache. What does a better answer look like?
+    pause: 8
+  - slide: answer
+    heading: "KV is a storage hierarchy, with arithmetic"
+    bullets:
+      - "Qwen3-32B BF16: 64 × 8 × 128 × 2 × 2 = 256 KiB/token"
+      - "32K-token prefix = 8.6 GB; recompute ≈ 1.6 s on a GB200 superchip"
+      - "Reload: Grace ~30 ms, NVMe ~450 ms, plain S3 ~1.7 s"
+      - "Break-even ≈ 5 GB/s per replica; slower tiers get turned off"
+    say: >
+      Treat the KV cache as a storage hierarchy, with arithmetic. KV for Qwen3-32B in BF16 is 256 kibibytes per token: 64 layers times 8 KV heads times 128 dims times K and V times 2 bytes.
+      A 32K-token prefix is 8.6 gigabytes. Recomputing it takes about 1.6 seconds on a GB200 superchip. Grace memory reloads it in about 30 milliseconds, NVMe in about 450, and plain S3 in about 1.7 seconds.
+      The break-even is about 5 gigabytes per second per replica, and any tier slower than that gets turned off.
+  - slide: diagram
+    heading: "Tiers plus a router that knows where KV lives"
+    caption: "gateway/router (auth, per-tenant cache_salt, salt-aware prefix index) ← KV events · G1 HBM → G2 Grace → G3 NVMe → G4 shared object tier · same hash contract everywhere"
+    say: >
+      The gateway and router authenticate, set the cache salt per tenant, and keep a prefix index built from the engines' KV events.
+      Below them is the tier ladder: HBM, Grace memory, local NVMe, and a shared object tier. Every tier uses the same hash contract.
+  - slide: question
+    q: "You add a CPU tier and the hit rate doesn't move. Why?"
+    say: >
+      Second question. You configure a CPU tier, and the hit rate and TTFT don't change at all. Why?
+    pause: 6
+  - slide: answer
+    heading: "G2 must be bigger than G1"
+    bullets:
+      - "CPU tier ≤ GPU KV pool: offload just mirrors HBM"
+      - "Grace is only ~1.4× the HBM KV pool: the last-few-turns tier"
+      - "NVMe + object tier hold sessions across long tool calls"
+      - "CPU tier lives in /dev/shm: raise pod memory limits too"
+    say: >
+      A CPU tier no bigger than the GPU KV pool just mirrors HBM. Make G2 larger than G1 or don't bother. On GB200, Grace memory is only about 1.4 times the KV pool in HBM, so it's the last-few-turns tier.
+      NVMe and a shared object tier hold sessions across long tool calls, and only the object tier survives a routing miss or a pod restart.
+      One more gotcha: vLLM's CPU tier lives in dev shm and counts toward the pod memory limit. Raise the limit with it, or the pods get OOM-killed.
+  - slide: question
+    q: "Why is tiering without routing a lottery?"
+    say: >
+      Third question. Why is tiering without prefix-aware routing a lottery? And what does precise routing depend on?
+    pause: 6
+  - slide: answer
+    heading: "Run the event plane like a database"
+    bullets:
+      - "Without routing: a 1-in-36 lottery on an NVL72 rack"
+      - "Precise routing reads the engines' KV events"
+      - "Replay sockets, gap detection, one EPP replica or tree-dump recovery"
+      - "The hash is the contract: block size, sha256_cbor, one seed per trust domain"
+    say: >
+      Without routing, a follow-up turn has a 1-in-36 chance of landing on the replica that has its prefix on an NVL72 rack. Precise prefix routing reads the engines' KV events, so run the event plane like a database: replay sockets, gap detection, one EPP replica or Dynamo's tree-dump recovery, and alerts when the index and the engine disagree on hits.
+      And the hash is the contract: the same block size at the engine and the router, sha256 cbor, one secret seed per trust domain, and canonical layout across TP sizes. Get any of those wrong and a shared tier silently never hits.
+  - slide: question
+    q: "Offloaded KV sits on NVMe and in a bucket. What is it, security-wise?"
+    say: >
+      Last question. Offloaded KV now sits on NVMe and in an object bucket. What is it, from a security point of view?
+    pause: 6
+  - slide: answer
+    heading: "Tenant data at rest"
+    bullets:
+      - "Derived from prompts, outlives the request"
+      - "Namespacing: a salt nobody can guess, in the hash on every tier"
+      - "LUKS with an ephemeral per-pod key; SSE-KMS key per tenant"
+      - "KV events carry token IDs in clear: fence the ports to the router"
+    say: >
+      Offloaded KV is tenant data at rest. It's derived from prompts, it outlives the request, and the delete path is an LRU eviction.
+      Every tier needs namespacing, with a salt or key nobody else can guess carried into the hash, plus confidentiality at rest. KV is a cache, so its key can be ephemeral. LUKS keys die with the pod. The object tier uses SSE-KMS with a key per tenant, versioning off, and a one-day lifecycle.
+      vLLM's KV events carry token IDs and the cache salt in clear on an unauthenticated ZMQ socket. So fence the event port to the router, and treat the router as a tier-0 data store.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "256 KiB/token → 8.6 GB for a 32K prefix"
+      - "Grace is the last-few-turns tier"
+      - "Tiering without routing is a 1-in-36 lottery"
+      - "Hit rate: token-weighted, per tier"
+      - "The router is a tier-0 data store"
+    say: >
+      Soundbites.
+      256 kibibytes per token, so a 32K prefix is 8.6 gigabytes, and a tier slower than about 5 gigabytes per second loses to recompute.
+      Grace memory is the last-few-turns tier.
+      Tiering without routing is a 1-in-36 lottery.
+      My hit-rate SLO is token-weighted and per tier: at least 80% of follow-up prompt tokens from HBM or Grace, at most 10% recomputed.
+      And the router is a tier-0 data store.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Derive Qwen3-32B KV bytes per token."
+    hint: "layers × KV heads × dims × 2 × bytes."
+    answer: |
+      64 × 8 × 128 × 2 (K and V) × 2 bytes (BF16) = 256 KiB. A 32K-token prefix is 8.6 GB.
+  - q: "A shared FS/object tier never hits across replicas. Name the causes."
+    hint: "The hash."
+    answer: |
+      `xxhash` with a per-process random seed, different `PYTHONHASHSEED`, and a different TP, block size or dtype all produce a different digest directory. Use `sha256_cbor` with one seed per trust domain and `canonical_layout`.
+  - q: "The router reports high prefix hits, but the engine's hits are low. Why?"
+    hint: "Index drift."
+    answer: |
+      The router's `blockSizeTokens` doesn't match the engine's `--block-size`, the index is salt-blind, or entries went stale after a missed `BlockRemoved`.
+  - q: "Hit rate collapses after an EPP restart. Why?"
+    hint: "Empty index."
+    answer: |
+      The new router replica starts with an empty index, and vLLM's replay ring has no initial sync. Keep EPP `replicas: 1` per the llm-d guide, or use Dynamo's worker local indexer with a tree dump.
+  - q: "Why must a hit-rate SLO be token-weighted?"
+    hint: "4K of 32K."
+    answer: |
+      A request-level hit rate counts a 4K hit on a 32K prompt as a hit, but the 28K miss dominates prefix time. Measure tokens per tier.
+  - q: "Why are versioning and Object Lock wrong for a KV bucket?"
+    hint: "Deletion."
+    answer: |
+      You must be able to prove deletion when a tenant offboards. KV is a disposable cache, so use versioning off and a one-day lifecycle. Weights are the opposite: you need them immutable and recoverable.
+quiz:
+  - kind: mc
+    q: "Pods get OOMKilled after enabling the CPU tier, with no GPU errors. Why?"
+    options: ["HBM leak", "/dev/shm counts toward the pod memory limit", "NVMe failure", "Bad block size"]
+    answer: 1
+    explain: "Raise the memory limit and the shm `sizeLimit` together with `cpu_bytes_to_use`."
+  - kind: mc
+    q: "Which tier survives a routing miss or a pod restart?"
+    options: ["HBM", "Grace", "Local NVMe", "Shared object tier"]
+    answer: 3
+    explain: "Only the shared tier is reachable from every replica."
+  - kind: mc
+    q: "Who may connect to the vLLM KV event port?"
+    options: ["Anyone in the namespace", "Only the router", "Clients", "Prometheus"]
+    answer: 1
+    explain: "Events carry token IDs and `cache_salt` in clear."
+  - kind: scenario
+    q: "A pod restarts, and the router keeps sending to it with misses spiking."
+    answer: |
+      `AllBlocksCleared` or pod-gone wasn't processed, or events are arriving from the old pod IP. Fix the event handling and alert on index-vs-engine hit divergence.
+  - kind: scenario
+    q: "Plan deletion when a tenant offboards."
+    answer: |
+      G2 dies with the pod, and G3 is LUKS with an ephemeral key. G4 is a bucket per salt domain with an SSE-KMS key per tenant: disable or delete the key, and the one-day lifecycle cleans up the objects.
+  - kind: capacity
+    q: "A 32K prefix: reload from Grace, NVMe or S3 vs recompute?"
+    answer: |
+      8.6 GB. Recompute takes ~1.6 s. Grace ~30 ms, NVMe ~450 ms, plain S3 ~1.7 s (slower than recompute). The break-even is ~5 GB/s.
+  - kind: capacity
+    q: "Write the hit-rate SLO."
+    answer: |
+      p90 follow-up TTFT ≤ 400 ms is the SLO. The levers: ≥ 80% of follow-up prompt tokens from HBM or Grace, and ≤ 10% recomputed.
+  - kind: security
+    q: "Why must the gateway, not the client, set cache_salt?"
+    answer: |
+      The salt is the namespace that stops cross-tenant prefix hits (timing leaks and shared blocks). If the client sets it, the client can omit or copy it.
+explain_back:
+  prompt: "Explain your KV tiering design for an agent pool."
+  answer: |
+    "I start with the arithmetic: 256 KiB/token, so 8.6 GB for 32K, and the break-even is about 5 GB/s. Grace holds the last few turns, NVMe holds sessions over tool calls, and the object tier survives misses and restarts. Precise prefix routing from KV events, with the event plane run like a database. One hash contract everywhere. SLO: follow-up TTFT, with token-weighted per-tier hit targets. Security: salt per tenant set by the gateway, ephemeral encryption keys, the event port fenced to the router."

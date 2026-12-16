@@ -1,0 +1,161 @@
+lesson: 70
+title: "Rack-scale GPU systems in operation (GB200/GB300 NVL72)"
+derived:
+  - value: "8"
+    why: "2 spare trays × 4 GPUs = 8 idle GPUs per rack (also stated in the lesson)"
+video:
+  - slide: title
+    heading: "Rack-scale GPUs: NVL72 in operation"
+    sub: "A Socratic walkthrough of Lesson 70"
+    say: >
+      Welcome to Lesson 70: rack-scale GPU systems in operation. GB200 and GB300 NVL72, the NVLink domain as a failure domain, ComputeDomains and IMEX, partial racks, cooling and power.
+      Four questions, each with a pause.
+  - slide: question
+    q: "On NVL72, what's the failure domain: the node, or something bigger?"
+    say: >
+      First question. On a GB200 NVL72 rack, what is the failure domain? The node, the tray, or something bigger?
+    pause: 8
+  - slide: answer
+    heading: "The NVLink domain is the failure domain"
+    bullets:
+      - "72 GPUs, 36 Grace CPUs, one NVLink domain"
+      - "18 compute trays (4 GPUs each = one OS) + 9 switch trays"
+      - "Lose a tray: 4 GPUs. Lose a switch tray: 1/9 of every GPU's bandwidth"
+      - "A job sized to all 18 trays has no spare"
+    say: >
+      The NVLink domain. One rack is 72 Blackwell GPUs and 36 Grace CPUs in one NVLink domain: 18 compute trays, each one OS instance with 4 GPUs, plus 9 NVLink switch trays.
+      A tray failure costs 4 GPUs. A switch-tray failure costs every GPU in the rack a ninth of its bandwidth: 9 trays times 2 switches times 72 ports is 1,296 ports, 18 per GPU, so each GPU has 2 ports on each switch tray.
+      And a training job sized to the full rack has no spare.
+  - slide: diagram
+    heading: "One rack, one NVLink domain"
+    caption: "18 compute trays + 9 switch trays (NMX-C/NMX-T) · partitions = nvidia.com/gpu.clique · Kueue TAS + ComputeDomains · per-CD IMEX daemons on TCP 50000/50005 · OOB: BMC, NVOS, ERoT"
+    say: >
+      Read the diagram top to bottom. The out-of-band network, with BMCs, switch-tray NVOS and ERoT, is its own trust boundary above the rack.
+      Inside the rack, NVLink partitions show up in Kubernetes as the nvidia dot com slash gpu dot clique label. Kueue schedules on that topology level, and ComputeDomains run per-job IMEX daemons on TCP ports 50000 and 50005.
+  - slide: question
+    q: "One tray of 18 is down. What happens to a 16-tray job and an 18-tray job?"
+    say: >
+      Second question. One tray of 18 is down. What does Kueue do with a 16-tray job? And with an 18-tray job?
+    pause: 8
+  - slide: answer
+    heading: "Spares make a failure a hot swap"
+    bullets:
+      - "Hot swap if a spare exists in the same clique"
+      - "18-tray job: no replacement → evict and requeue"
+      - "Size big jobs at 16 trays / 64 GPUs, keep 2 spares"
+      - "Costs 11%; a requeue from checkpoint usually costs more"
+    say: >
+      Kueue hot-swaps if a spare tray exists in the same clique. It evicts and requeues if not. The 16-tray job gets a hot swap. The 18-tray job has no possible replacement, so it gets requeued.
+      So the design consequence, which is the lesson's reasoning and not a vendor rule, is to size big training jobs at 16 trays, 64 GPUs per partition, and keep 2 trays per rack as hot spares. That costs 11%. A requeue from checkpoint usually costs more. And you can sell the 8 idle GPUs as preemptible capacity.
+  - slide: question
+    q: "All pods are Running, but NCCL hangs at init. Why?"
+    say: >
+      Third question. All the pods in a ComputeDomain job are Running, but NCCL hangs or cuMem import fails at init. Why?
+    pause: 6
+  - slide: answer
+    heading: "Running ≠ the domain is complete"
+    bullets:
+      - "numNodes: 0 → no global barrier"
+      - "Worker started before peers' IMEX daemons joined"
+      - "Workload needs its own peer barrier (torchrun rendezvous, MPI)"
+      - "One CD per node; CD + claim in the same namespace"
+    say: >
+      The worker started before its peers' IMEX daemons joined. With numNodes at 0, there's no global barrier, so Running doesn't mean the domain is complete. The workload must barrier on its peers, with an MPI launcher or a torchrun rendezvous.
+      Two other rules shape the job layout: a node belongs to one ComputeDomain at a time, so schedule in whole trays, and the ComputeDomain and its resource claim must be in the same namespace.
+  - slide: question
+    q: "What's the tenancy boundary on a shared NVL72 rack?"
+    say: >
+      Last question. IMEX lets a process on one tray import GPU memory from another. So what is the tenancy boundary on a shared rack?
+    pause: 6
+  - slide: answer
+    heading: "Partition + IMEX domain + channel"
+    bullets:
+      - "The boundary isn't the node any more"
+      - "One tenant per IMEX domain, one IMEX domain per CD"
+      - "Separate customers: separate NVLink partitions in NMX"
+      - "IMEX peers unauthenticated by default → per-CD NetworkPolicy"
+    say: >
+      A GB200 NVL72 rack is one memory fabric shared by 18 OS instances, so the boundary is the NVLink partition, plus the IMEX domain, plus the channel.
+      One tenant per IMEX domain, one IMEX domain per ComputeDomain. For different customers, give each tenant whole NVLink partitions configured in NMX, so isolation rests on the switch fabric, not just IMEX.
+      The IMEX peer channel is unauthenticated and unencrypted by default, so put a NetworkPolicy per ComputeDomain on ports 50000 and 50005. And host-managed mode is single-tenant by design.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "The failure domain is the NVLink domain"
+      - "Cluster UUID = rack, clique ID = partition"
+      - "ComputeDomains are about IMEX, not GPUs"
+      - "16 trays + 2 spares: hot swap, not requeue"
+      - "27 BMCs per rack is a fleet in itself"
+    say: >
+      Soundbites.
+      On NVL72 the failure domain isn't the node. It's the NVLink domain.
+      Cluster UUID is the rack and clique ID is the partition. Kubernetes sees both as one label, and that's the topology level I schedule on.
+      ComputeDomains are about IMEX, not GPUs.
+      I size big jobs at 16 trays and keep 2 spares.
+      And 27 BMCs per rack is a fleet in itself.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "What's the difference between fabric.clusterUuid and fabric.cliqueId?"
+    hint: "Rack vs partition."
+    answer: |
+      Cluster UUID identifies the NVLink domain (the rack), and clique ID identifies the partition. Kubernetes combines them into `nvidia.com/gpu.clique`, which is the topology level you schedule on.
+  - q: "Why can't two 8-GPU jobs with separate ComputeDomains share one tray?"
+    hint: "One CD per node."
+    answer: |
+      A node can belong to only one ComputeDomain at a time. Pods get stuck at `ContainerCreating` with \"label already exists for a different ComputeDomain\". Schedule in whole trays.
+  - q: "The kubelet plugin crash-loops with \"NVLink fabric not attached\". Cause and fix?"
+    hint: "Bring-up order."
+    answer: |
+      The GPU never finished fabric registration because switch trays came up after compute trays, or because of a firmware mismatch. Check Fabric State/Status in `nvidia-smi -q`. Bring the switch trays up first, then reboot the compute tray.
+  - q: "Why must NVLink alerts be rates?"
+    hint: "Counters."
+    answer: |
+      NVLink 5 counters can't be reset. Alert on the rate of `DCGM_FI_DEV_NVLINK_RECOVERY_FAILED_TOTAL`, not on the raw count.
+  - q: "Eighteen trays show HW_POWER_BRAKE at once. Who do you page?"
+    hint: "Not GPUs."
+    answer: |
+      Page facilities: the cause is the power shelf, the CDU or facility water. Taint the rack's nodes to stop admitting work, and resume only after facilities clears it. One hot GPU is a ticket; eighteen hot trays is facilities.
+  - q: "A tray comes back from RMA and passes dcgmi diag -r 4. Is the rack ready?"
+    hint: "Out-of-band."
+    answer: |
+      Not yet. Also check fabric registration and the partition, and run a burn-in under full load (no HW_THERMAL/HW_POWER_BRAKE bits, leak sensors OK). Out-of-band, check the firmware inventory against the expected bundle and rotate the BMC credentials.
+quiz:
+  - kind: mc
+    q: "How many GPUs does losing one compute tray cost?"
+    options: ["1", "4", "8", "72"]
+    answer: 1
+    explain: "Each tray has 2 Grace + 4 Blackwell, which is one OS instance."
+  - kind: mc
+    q: "What do ComputeDomains give the pod?"
+    options: ["GPUs", "An IMEX channel and a per-job IMEX domain", "NVLink firmware", "Node labels"]
+    answer: 1
+    explain: "GPUs still come from the device plugin."
+  - kind: mc
+    q: "The job's ResourceClaim and its CD are in different namespaces. What do you do?"
+    options: ["Work around it with RBAC", "Create the CD in the job's namespace", "Use host-managed mode", "Ignore the error"]
+    answer: 1
+    explain: "This is intended. Don't work around it."
+  - kind: scenario
+    q: "A GB200 tray fails an NVLink BER check on DCGM 4.5. Open an RMA?"
+    answer: |
+      Not yet. Don't RMA GB200 trays on BER failures from DCGM older than 4.7. Upgrade DCGM and re-run the check first.
+  - kind: scenario
+    q: "CD daemons flap, and cluster DNS load spikes when CDs start."
+    answer: |
+      This is the search-domain flood, fixed in v0.5.1 (#1466). Upgrade to v0.5.1+, and check that the NetworkPolicy allows 50000/50005 between daemons of the same CD.
+  - kind: capacity
+    q: "Switch-tray arithmetic: how many ports per GPU on each switch tray?"
+    answer: |
+      9 trays × 2 switches × 72 ports = 1,296 ports, which is 18 per GPU across 72 GPUs. That's 2 ports per GPU on each switch tray, so losing one switch tray costs every GPU a ninth of its bandwidth.
+  - kind: capacity
+    q: "8 racks, each holding back 2 trays as spares. What's the Kueue nominalQuota?"
+    answer: |
+      16 trays × 4 GPUs = 64 schedulable GPUs per rack. 8 racks × 64 = **512**. The 2-tray reserve (**8** GPUs per rack) costs 11%.
+  - kind: security
+    q: "What's the compensating control for unauthenticated IMEX?"
+    answer: |
+      `IMEX_ENABLE_AUTH_ENCRYPTION=0` by default. Add a per-CD ingress NetworkPolicy on 50000/50005 selected by the CD UID label, generated when the CD is created. Give separate customers separate NVLink partitions, and don't use host-managed mode across tenants.
+explain_back:
+  prompt: "Explain how you'd run training on a fleet of NVL72 racks."
+  answer: |
+    "The rack is the failure domain, so I schedule on the `nvidia.com/gpu.clique` topology level with Kueue. Big jobs get 16 trays and 2 spares per rack, so a tray failure is a hot swap. ComputeDomains give each job its own IMEX domain. One CD per node, the same namespace, and the workload barriers on its peers because Running isn't complete. SLIs roll up per rack: healthy trays, fabric health rates and CD readiness, and rack-wide power or thermal signals page facilities. For security, separate customers get separate partitions, IMEX traffic gets a per-CD NetworkPolicy, and the 27 BMCs live on a locked-down OOB network."

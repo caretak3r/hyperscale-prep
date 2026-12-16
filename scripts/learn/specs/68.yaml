@@ -1,0 +1,172 @@
+lesson: 68
+title: "Kubernetes 1.36–1.38 for GPU & AI platforms"
+derived:
+  - value: "300"
+    why: "3 model versions × 100 GB"
+  - value: "1.05"
+    why: "1 + 5% scale-up tolerance"
+  - value: "0.8"
+    why: "1 − 20% scale-down tolerance"
+video:
+  - slide: title
+    heading: "Kubernetes 1.36–1.38 for GPU & AI"
+    sub: "A Socratic walkthrough of Lesson 68"
+    say: >
+      Welcome to Lesson 68: Kubernetes 1.36 to 1.38 for GPU and AI platforms. ImageVolume and MutatingAdmissionPolicy at GA, HPA configurable tolerance, DRA follow-ups, checkpoint and restore as an attack surface, and migrating off ingress-nginx, rolled across 120 clusters.
+      Four questions, each with a pause.
+  - slide: question
+    q: "You mount weights as an ImageVolume. Name the behaviors that surprise people."
+    say: >
+      First question. You mount model weights as an image volume, GA since 1.36. Name the ways it behaves differently from a container image, and which one breaks your signature policy.
+    pause: 8
+  - slide: answer
+    heading: "Weights as a digest-pinned OCI object"
+    bullets:
+      - "Read-only; re-resolved only when the pod is recreated"
+      - "Ignores fsGroupChangePolicy: ship files 0644"
+      - "subPath works only from 1.33"
+      - "Verifiers often check containers only, not spec.volumes"
+    say: >
+      Image volumes are read-only, and they're re-resolved only when the pod is recreated. If you rely on a moving tag, pods keep serving the old weights, so pin digests and make a change a rollout.
+      They ignore fsGroup change policy, so if files in the artifact are 0600 root, vLLM gets permission denied. Rebuild with 0644. subPath works only from 1.33.
+      The one that breaks signature policy: most image verifiers only look at containers. Your admission policy has to check spec volumes image reference too, with a negative test proving an unsigned artifact is denied.
+  - slide: diagram
+    heading: "One inference pod, every new feature"
+    caption: "MAP mutates, VAP validates · weights as a digest-pinned image volume · GPU from a DRA claim with ranked fallback · HPA with asymmetric tolerance · Gateway → HTTPRoute → InferencePool + endpoint picker"
+    say: >
+      Here's one inference pod with every 1.36 and 1.37 feature on its path. A MutatingAdmissionPolicy mutates and a ValidatingAdmissionPolicy validates. Weights come from a digest-pinned image volume, and the GPU from a DRA claim with a ranked fallback. The HPA uses asymmetric tolerance. Traffic flows from a Gateway through an HTTPRoute to an InferencePool with an endpoint picker.
+  - slide: question
+    q: "kube-controller-manager crash-loops right after the minor upgrade. Why?"
+    say: >
+      Second question. Right after the minor upgrade, kube-controller-manager crash-loops, and the log says cannot set feature gate to false, feature is locked to true. Why?
+    pause: 6
+  - slide: answer
+    heading: "Locked gates are an upgrade risk"
+    bullets:
+      - "An old --feature-gates=X=false for a now-locked gate"
+      - "DRA locked in 1.35; HPA tolerance GA + locked in 1.37"
+      - "Preflight check, not a postmortem"
+      - "On 1.35/1.36 HPA tolerance is beta and off by default"
+    say: >
+      An old feature-gates flag set X equals false for a gate that's now GA and locked: DRA in 1.35, or HPA tolerance in 1.37. The component won't start. Remove the flag from kubeadm config or static pod manifests.
+      Locked gates are a preflight check, not a postmortem.
+      The flip side: on 1.35 and 1.36 clusters, HPA tolerance is beta and off by default, so scale-up tolerance is silently ignored there.
+      On GPU pools, run it asymmetric: 5% to scale up, 20% plus a 15-minute window to scale down, because a replica takes minutes to come back.
+  - slide: question
+    q: "One GPU on an 8-GPU node throws Xid 79. What do you create?"
+    say: >
+      Third question. A single GPU on an 8-GPU node throws Xid 79. What object do you create, with which effect, and why not cordon the node?
+    pause: 6
+  - slide: answer
+    heading: "Taint the device, not the node"
+    bullets:
+      - "DeviceTaintRule on that one GPU"
+      - "NoSchedule, or NoExecute to evict its pods"
+      - "Seven healthy GPUs keep working"
+      - "Watch device-taint evictions on training pools"
+    say: >
+      Create a DeviceTaintRule for that one GPU, with NoSchedule, or NoExecute if its pods must be evicted. A bad GPU gets a device taint, not a node cordon, so the other seven healthy GPUs keep working.
+      Watch the device-taint eviction metric, though. The example SLO is zero unplanned device-taint evictions on training pools.
+      And from 1.37, a DeviceClass can map extended resource name nvidia.com slash gpu, so plain GPU requests can be served by DRA. During migration, run the device plugin and the DRA driver on different node pools.
+  - slide: question
+    q: "What does the kubelet checkpoint endpoint expose?"
+    say: >
+      Last question. What RBAC does the kubelet checkpoint endpoint need, where does the archive land, and what's in it?
+    pause: 6
+  - slide: answer
+    heading: "A checkpoint is a memory dump"
+    bullets:
+      - "Create = nodes/checkpoint create"
+      - "Archive lands on the node's disk"
+      - "Contains process memory: tokens, keys, prompts"
+      - "Restore is running untrusted state; patch runc/containerd"
+    say: >
+      A container checkpoint is a memory dump. Creating one needs create on nodes slash checkpoint, and the archive lands on the node's disk. It contains process memory, so tokens, keys, prompts and possibly weights in RAM.
+      Treat that permission like cluster-admin on the node, keep it off in production, and audit it.
+      Restoring one is running untrusted state with its own idea of your security context. This year's containerd and runc advisories are both about restore, so patch them.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "ImageVolume GA 1.36: digest-pinned, read-only"
+      - "MAP write access = cluster-admin"
+      - "Locked gates: preflight, not postmortem"
+      - "Taint the GPU, not the node"
+      - "1.38: no production until a few patches"
+    say: >
+      Soundbites.
+      ImageVolume is GA in 1.36: digest-pinned, signed, read-only, and admission checks volumes.
+      MutatingAdmissionPolicy is GA too, and write access to admission policies is cluster-admin.
+      Locked gates are a preflight check.
+      Taint the GPU, not the node.
+      And 1.38 isn't out until mid-December. Don't quote it, and don't run it in production until it's had a few patch releases.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Argo CD shows the HPA permanently OutOfSync on 1.37. Why?"
+    hint: "Quantity."
+    answer: |
+      Git says `0.05`, and the apiserver stores the Quantity as `50m`. Write `50m` in Git, or add a normalization rule.
+  - q: "A node goes DiskPressure an hour after a model rollout. Why?"
+    hint: "Image GC."
+    answer: |
+      Three model versions on the image filesystem crossed image GC thresholds, and the next pods re-pull 100+ GB. Size the image filesystem for N versions, tune `imageGCHighThresholdPercent`, and preheat only rollout versions.
+  - q: "The vLLM image pull waits behind a weight pull. Why?"
+    hint: "Serialized pulls."
+    answer: |
+      `serializeImagePulls: true` is the kubelet default. Set it to `false` with a bounded parallel pull limit.
+  - q: "What does a MutatingAdmissionPolicy need, and why is write access dangerous?"
+    hint: "Two objects."
+    answer: |
+      A policy and a binding (namespace selection goes in the binding). It can mutate any matched object in the apiserver, so it can inject sidecars, swap images or drop security contexts. That's equivalent to cluster-admin.
+  - q: "Name ingress-nginx behaviors a Gateway API translation can silently drop."
+    hint: "Annotations."
+    answer: |
+      Annotation-driven behaviors like custom timeouts and buffering, rewrite and regex semantics, and auth or rate-limit snippets. Run ingress2gateway, then re-test the behaviors that don't translate. Ingress-nginx was retired in March 2026.
+  - q: "What SLIs prove the new features are healthy?"
+    hint: "Per feature."
+    answer: |
+      - Image-volume mount errors ÷ requests, plus pull duration.
+      - MAP check errors and duration.
+      - HPA metric computation errors.
+      - Device-taint evictions.
+
+      Example SLOs: ≥ 99.9% of image-volume mounts succeed, MAP errors ≤ 0.01% of matched requests, and zero unplanned device-taint evictions on training pools.
+quiz:
+  - kind: mc
+    q: "A new model version is \"deployed,\" but pods serve the old weights. Why?"
+    options: ["Cache", "A moved tag; image volumes re-resolve only on pod recreate", "Bug", "Registry down"]
+    answer: 1
+    explain: "Pin digests in the pod template."
+  - kind: mc
+    q: "Which of these is GA *and locked* in 1.37?"
+    options: ["ImageVolume", "HPA configurable tolerance", "Pod checkpoint", "1.38 features"]
+    answer: 1
+    explain: "A component with the gate disabled won't start."
+  - kind: mc
+    q: "An image-volume pod is stuck in ContainerCreating with pull backoff. First check?"
+    options: ["GPU", "Registry auth / reference; crictl pull on the node", "CNI", "HPA"]
+    answer: 1
+    explain: "All containers wait for the volume."
+  - kind: scenario
+    q: "Why sign weights twice (`model_signing` and `cosign`)?"
+    answer: |
+      `model_signing` signs the file manifest (it catches a swapped shard inside the artifact). `cosign` signs the OCI digest (it catches a swapped artifact). Pin the signer to the release workflow identity.
+  - kind: scenario
+    q: "How do you roll 120 clusters through a minor?"
+    answer: |
+      Five waves: 2, 6, 16, 36, 60. Preflight REDs (locked-gate flags, served-API removals, admission volume checks) block the wave, and post-wave SLO gates (image-volume mount success, TTFT burn vs control) gate promotion.
+  - kind: capacity
+    q: "Weights are ~100 GB per model version, and a rollout keeps 3 versions on a node. How much image filesystem do you need?"
+    answer: |
+      3 × 100 GB = **300** GB, plus headroom above the image GC high threshold, or pods will re-pull 100+ GB after DiskPressure.
+  - kind: capacity
+    q: "With 5% scale-up and 20% scale-down tolerance, at what usage ratios does the HPA act?"
+    answer: |
+      Scale up when current/target > **1.05**, and scale down when < **0.8** (plus a 15-min stabilization window).
+  - kind: security
+    q: "Why is the VAP digest check not enough on its own?"
+    answer: |
+      A digest proves which artifact, not who produced it. You also need signature verification (pinned to the release identity) over `spec.volumes[*].image.reference`, plus a registry-prefix allowlist.
+explain_back:
+  prompt: "Explain what Kubernetes 1.36–1.37 changes for a GPU platform and how you roll it."
+  answer: |
+    "Weights become digest-pinned, signed image volumes, read-only and re-resolved only on recreate, and admission must verify volumes, not just containers. MutatingAdmissionPolicy replaces simple webhooks, and its write access is cluster-admin. HPA tolerance is GA and locked in 1.37, so I preflight for disabled gates and run asymmetric tolerance on GPU pools. DRA device taints isolate a bad GPU without cordoning. Checkpoints are memory dumps, so the endpoint is restricted and runc/containerd patched. I roll in five waves with preflight REDs and SLO gates."

@@ -1,0 +1,165 @@
+lesson: 74
+title: "Multi-LoRA and adapter serving as a platform product"
+derived:
+  - value: "65,536"
+    why: "16 GiB ÷ 256 KiB per token of Qwen3-32B BF16 KV (L72)"
+  - value: "256"
+    why: "KiB of BF16 KV per token for Qwen3-32B (L72)"
+video:
+  - slide: title
+    heading: "Multi-LoRA adapter serving"
+    sub: "A Socratic walkthrough of Lesson 74"
+    say: >
+      Welcome to Lesson 74: multi-LoRA and adapter serving as a platform product. Adapter residency and dynamic loading in vLLM, adapter-affinity routing in an InferencePool, capacity math, and the adapter supply chain.
+      Four questions, each with a pause.
+  - slide: question
+    q: "What does --max-loras actually bound?"
+    say: >
+      First question. What does vLLM's max loras flag actually bound? How many adapters the server knows about?
+    pause: 8
+  - slide: answer
+    heading: "Distinct adapters per batch = GPU slots"
+    bullets:
+      - "Not how many adapters the server knows"
+      - "Stacked lora_a/lora_b buffers pre-allocated at max rank"
+      - "Qwen3-32B: 16 MiB per unit of rank"
+      - "16 slots × rank 64 = 16 GiB carved out of KV per replica"
+    say: >
+      It isn't how many adapters the server knows. It's the number of distinct adapters allowed in one batch, which is also the number of GPU slots. The default is 1.
+      vLLM pre-allocates stacked lora a and lora b buffers, zero-padded to max lora rank, for every wrapped layer. On Qwen3-32B that's 16 mebibytes per unit of rank, so 16 slots at rank 64 cost 16 gibibytes of KV per replica.
+      So size the rank to the largest real adapter, and restrict target modules.
+  - slide: diagram
+    heading: "Adapter supply chain + residency tiers"
+    caption: "tenant dataset registry → isolated fine-tune (no egress) on base digest B → adapter_gate → digest-pinned image volume · residency: GPU slots → CPU LRU (--max-cpu-loras) → path · router sees only lora_requests_info"
+    say: >
+      The top row is the per-tenant supply chain: a dataset registry with PII scan and poisoning review, an isolated fine-tune job with no egress trained on the verified base, the adapter gate, and a digest-pinned image volume.
+      Below that are three residency tiers: GPU slots, a CPU LRU, and the path. Only one of them is visible to the router.
+  - slide: question
+    q: "One tenant's TTFT p99 jumps to seconds. Pool averages look fine. Why?"
+    say: >
+      Second question. One tenant's TTFT p99 jumps to seconds, but the pool averages look fine. What's going on, and where do you see it?
+    pause: 8
+  - slide: answer
+    heading: "Cold adapters hide in per-tenant tails"
+    bullets:
+      - "Adapter not resident: CPU-LRU miss + fetch, or max_loras full"
+      - "Budget overflow = deferred wait, not an error"
+      - "Per-adapter latency only at the router (target_model_name)"
+      - "Never fetch from object storage inside a request"
+    say: >
+      The adapter isn't resident. Either it missed the CPU LRU and is being fetched, or the max loras budget is full and the request is deferred.
+      LoRA-budget overflows aren't errors. They're deferred waits, num requests waiting by reason deferred, and they show up only as one tenant's TTFT.
+      Per-adapter latency exists only at the router, as target model name, because vLLM labels its histograms with the base name. So keep cold paths on node-local volumes and never fetch from object storage inside a request.
+  - slide: question
+    q: "Shared multi-LoRA pool or dedicated replicas?"
+    say: >
+      Third question. When do you serve an adapter from the shared pool, and when does it get dedicated replicas?
+    pause: 6
+  - slide: answer
+    heading: "Decide per adapter"
+    bullets:
+      - "Worked example: 200 Zipf adapters"
+      - "20 shared replicas vs 205 dedicated"
+      - "Split out only if traffic fills a replica or the contract needs isolation"
+      - "Static tier: digest-pinned image volumes, gated before promote"
+    say: >
+      Decide per adapter. In the lesson's worked example, 200 Zipf-distributed adapters need 20 shared replicas versus 205 dedicated ones.
+      Only split out an adapter when its traffic fills a replica or its contract needs isolation.
+      In shared pools, adapters arrive as digest-pinned image volumes, gated before promotion. A static adapter that fails to load crash-loops the whole pool, so use canary pods.
+  - slide: question
+    q: "Why is runtime LoRA loading dev-only?"
+    say: >
+      Last question. vLLM can load adapters at runtime over an API. Why is that dev-only upstream?
+    pause: 6
+  - slide: answer
+    heading: "An adapter is a model you serve but didn't build"
+    bullets:
+      - "One API key covers inference and load"
+      - "Filesystem resolver joined ../tenant-b/x and absolute paths"
+      - "Pickle adapters: quarantine-convert to safetensors"
+      - "Gate lora_alpha: compute the effective delta"
+    say: >
+      One API key covers both inference and load, and the filesystem resolver joins the request's model name onto a directory. In the lesson's test, dot dot slash tenant b and absolute paths resolved.
+      A tenant adapter is a model you serve but didn't build, loaded next to every other tenant's traffic. Accept only code-free formats through a quarantine path, convert pickle files to canonical safetensors, and never torch load in the platform path.
+      And gate the effective delta, not just the rank. lora alpha alone can make an adapter dangerous.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "--max-loras = adapters per batch = GPU slots"
+      - "16 slots × rank 64 = 16 GiB of KV"
+      - "Deferrals show up as one tenant's TTFT"
+      - "200 adapters: 20 shared vs 205 dedicated"
+      - "Runtime loading is for single-tenant dev"
+    say: >
+      Soundbites.
+      max loras is the number of distinct adapters per batch and the number of GPU slots.
+      16 slots at rank 64 cost 16 gibibytes of KV on Qwen3-32B.
+      Budget overflows are deferred waits that show up as one tenant's TTFT, and per-adapter SLIs come from the router.
+      200 adapters: 20 shared replicas versus 205 dedicated.
+      And runtime loading is for single-tenant dev, not shared pools.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why does --max-lora-rank matter even if every adapter is rank 8?"
+    hint: "Padding."
+    answer: |
+      The buffers are zero-padded to `--max-lora-rank` (default 16). Set it to the largest real rank you serve.
+  - q: "Convert 16 GiB of adapter slots into BF16 KV tokens."
+    hint: "L72."
+    answer: |
+      At 256 KiB/token for Qwen3-32B, 16 GiB ÷ 256 KiB = **65,536** tokens of KV per replica.
+  - q: "A ninth adapter arrives with --max-loras 8 and eight adapters running. What happens?"
+    hint: "Deferred."
+    answer: |
+      It waits, and `vllm:num_requests_waiting_by_reason{reason="deferred"}` shows it. It isn't an error.
+  - q: "Adapter v2 is deployed, but cached prompts still behave like v1. Why?"
+    hint: "Same path."
+    answer: |
+      `load_inplace` from the same path doesn't invalidate prefix-cache blocks keyed on (name, path). Use a new digest-named path per version.
+  - q: "You unloaded an adapter and the memory didn't come back. Why?"
+    hint: "Registry."
+    answer: |
+      `unload_lora_adapter` only drops the name from the server registry. The LRU reclaims the memory eventually. To free it now, roll the pod.
+  - q: "Name two reasons a registered adapter returns a 404."
+    hint: "Resolver."
+    answer: |
+      The resolver's base check fails (`base_model_name_or_path` ≠ the served `--model`), or the adapter store is unreachable. Register adapters explicitly instead of using resolvers.
+quiz:
+  - kind: mc
+    q: "What's the default --max-loras?"
+    options: ["1", "8", "16", "Unlimited"]
+    answer: 0
+    explain: "The default is 1 slot. The default max rank is 16."
+  - kind: mc
+    q: "Where do per-adapter TTFT SLIs come from?"
+    options: ["vLLM histograms", "Router (target_model_name)", "DCGM", "Node exporter"]
+    answer: 1
+    explain: "vLLM labels its histograms with the base's served name."
+  - kind: mc
+    q: "KV shrank and preemptions rose after enabling LoRA. What's the fix?"
+    options: ["More GPUs only", "Right-size rank, restrict target modules, fewer slots", "Disable the prefix cache", "Raise the batch size"]
+    answer: 1
+    explain: "Stacked buffers are carved out of the KV budget."
+  - kind: scenario
+    q: "The pool crash-loops after an adapter rollout."
+    answer: |
+      A static `--lora-modules` entry failed to load (rank > max, unsupported feature, bad path), and `init_static_loras` raises. Gate adapters before promotion, use canary pods, and put churny tenants on the dynamic tier.
+  - kind: scenario
+    q: "A tenant uploads adapter_model.bin and training_args.bin."
+    answer: |
+      Both are pickle, which means code. Quarantine-convert the adapter to canonical safetensors, apply the file allowlist (no `.py`, no `training_args.bin`), and never `torch.load` in the platform path.
+  - kind: capacity
+    q: "What's the HBM cost of --max-loras 16 --max-lora-rank 64 on Qwen3-32B?"
+    answer: |
+      16 MiB per rank unit × 64 × 16 slots = 16 GiB, which is about **65,536** tokens of BF16 KV.
+  - kind: capacity
+    q: "200 Zipf adapters: shared or dedicated?"
+    answer: |
+      20 shared replicas vs 205 dedicated. Split out only adapters whose traffic fills a replica or that need isolation.
+  - kind: security
+    q: "How can the filesystem resolver be abused, and what stops it?"
+    answer: |
+      The request's model name is joined onto a directory, so `../tenant-b/x` and absolute paths resolved. Don't use resolvers or runtime loading in shared pools. Deliver adapters as digest-pinned image volumes, and register them explicitly.
+explain_back:
+  prompt: "Explain your multi-LoRA platform design."
+  answer: |
+    "Adapters are models we serve but didn't build. They're trained in isolated jobs on the verified base, gated, converted to safetensors, and delivered as digest-pinned image volumes. Slots are sized to the largest real rank, because they come out of the KV budget. The router does adapter affinity, and the SLIs are per adapter at the router. A deferral is a tenant's TTFT, not an error. Adapters share a pool unless traffic or the contract says otherwise. Runtime loading is for dev only."

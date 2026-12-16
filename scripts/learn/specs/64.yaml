@@ -1,0 +1,172 @@
+lesson: 64
+title: "Mock security deep dive: the weights platform"
+derived:
+  - value: "0.364"
+    why: "0.98^50"
+  - value: "36"
+    why: "0.364 as a percent, rounded"
+  - value: "0.904"
+    why: "0.98^5"
+  - value: "90"
+    why: "0.904 as a percent, rounded"
+  - value: "5"
+    why: "illustrative break-glass human count"
+video:
+  - slide: title
+    heading: "Mock security deep dive"
+    sub: "A Socratic walkthrough of Lesson 64"
+    say: >
+      Welcome to Lesson 64: a mock security deep-dive interview. Threat-model a platform that trains on about 16K H100s, writes checkpoints to object storage, and promotes weights to three serving regions running vLLM, with customer fine-tunes.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Name the assets in priority order. Why do checkpoints rank next to final weights?"
+    say: >
+      First question. Scope out loud, then name the assets in priority order. Why do intermediate checkpoints rank next to the final weights?
+    pause: 8
+  - slide: answer
+    heading: "A checkpoint one step before release is the release"
+    bullets:
+      - "Released weights + late checkpoints; tenant data + adapters"
+      - "Signing identity + provenance; training data; eval reports"
+      - "Late checkpoints are nearly the model: same policy + expiry"
+      - "Say what's out of scope first"
+    say: >
+      Start by saying what you're not covering: corporate IT, physical security beyond the cage, alignment. Then the asset table.
+      Top: released weights, and checkpoints near the end of training. Then customer fine-tune data and adapters, the signing identity and provenance, training data, and eval and red-team reports.
+      A checkpoint one step before release is the release. It gets the same policy, plus lifecycle expiry so old ones don't accumulate.
+  - slide: diagram
+    heading: "Five trust boundaries"
+    caption: "TB1 training enclave · TB2 checkpoint + weights storage · TB3 release pipeline · TB4 serving regions · TB5 customer fine-tune tenant"
+    say: >
+      Here's the data-flow diagram with five trust boundaries: the training enclave, checkpoint and weights storage, the release pipeline, the serving regions, and the customer fine-tune tenant.
+      At every dashed edge, name the identity that crosses it. Then rank attack paths by likelihood and impact.
+  - slide: question
+    q: "Top attack path: insider or stolen creds copy a checkpoint. Why is it #1?"
+    say: >
+      Second question. Your number one attack path is an insider, or compromised human credentials, copying a checkpoint. Why is it number one, and what's the first control?
+    pause: 6
+  - slide: answer
+    heading: "Fewer readers, not better people"
+    bullets:
+      - "50 trusted people at 98% each → ~36% chance nobody leaks"
+      - "No standing human read: workloads read, humans break-glass"
+      - "Two locks: Deny-based bucket policy + dedicated KMS key"
+      - "Separate Deny statements: the AND trap"
+    say: >
+      Fifty trusted people at 98% each is about a one-in-three chance nobody leaks. The fix is fewer readers, not better people. Workloads read weights, and humans get time-boxed break-glass.
+      Then two locks: a Deny-based bucket policy with a principal allowlist and a VPC-endpoint condition, and a dedicated KMS key per security level. When one drifts, the other still fails closed.
+      Remember the AND trap: conditions in one Deny statement are ANDed, so write the principal and endpoint conditions as separate statements.
+  - slide: question
+    q: "A researcher wants torch.load(weights_only=True) on community checkpoints."
+    say: >
+      Third question. A researcher asks to load community checkpoints with torch load, weights only equals true. Give the no, and the paved road.
+    pause: 6
+  - slide: answer
+    heading: "Untrusted bytes are code execution"
+    bullets:
+      - "Parsing untrusted bytes is code execution until proven otherwise"
+      - "Convert to safetensors in a sandbox"
+      - "Only load what we produced"
+      - "Paved road: self-service intake, cached conversions"
+    say: >
+      Parsing untrusted bytes is code execution until proven otherwise. Pickle-based formats have a long history of bypasses, so the answer is no, not inside the training enclave.
+      The paved road: self-service intake that converts community checkpoints to safetensors in a sandbox, caches the conversion, and only loads what we produced.
+      Every control ships with a paved road. If a control makes a researcher copy weights to a laptop, you've made things worse.
+  - slide: question
+    q: "What does a model signature prove, and what doesn't it?"
+    say: >
+      Last question. What does a model signature prove, and what doesn't it? What do you bind into provenance to cover the gap?
+    pause: 6
+  - slide: answer
+    heading: "Signed ≠ safe"
+    bullets:
+      - "Proves: it's the artifact we released, unmodified"
+      - "Doesn't prove: it isn't backdoored or poisoned"
+      - "Gate signing on eval + red-team reports"
+      - "Provenance: weights digest ↔ run, data manifest, commit, evals"
+    say: >
+      A signature proves it's the artifact we released, unmodified. It doesn't prove it's safe. A backdoored model signed after training finished is still signed.
+      So gate signing on eval and red-team reports, and sign with a keyless identity pinned to one protected workflow with two-person promotion.
+      Provenance binds the weights digest to the training run, the data-manifest digest, the code commit, and the eval report.
+      Then serving verifies the signature at hydrate and loads from a read-only volume on a single path.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Fewer readers, not better people"
+      - "A late checkpoint is the release"
+      - "Two locks: bucket policy + key policy"
+      - "Signatures prove origin, not safety"
+      - "Every control ships with a paved road"
+    say: >
+      Soundbites.
+      Fewer readers, not better people.
+      A checkpoint one step before release is the release.
+      Two locks on the weights: a bucket policy and a key policy.
+      Signatures prove it's our artifact, not that it's safe.
+      And every control ships with a paved road. ShadowRay was somebody's dashboard, so internal GPU ports are an attack surface too.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Every hydrate fails with `AccessDenied` after a policy rollout. Why?"
+    hint: "One Deny statement."
+    answer: |
+      The VPC-endpoint and principal conditions were put in one Deny statement, or a region's endpoint ID is missing. Use separate Deny statements, list every regional `vpce-` ID, and canary one region first.
+  - q: "`kms:Decrypt` is denied even though bucket read is allowed. Why?"
+    hint: "Encryption context."
+    answer: |
+      The encryption-context condition was written for the object ARN, but Bucket Keys send the bucket ARN. Match the context S3 actually sends, and check the CloudTrail `Decrypt` event's `encryptionContext`.
+  - q: "Verification passes, but a different model serves. How?"
+    hint: "Mounts."
+    answer: |
+      The main container mounts the model volume read-write, or loads from a second path. Use a read-only mount and a single path. Hydrate writes, and the server only reads.
+  - q: "Tenant A's adapter is served to tenant B. Where could it have gone wrong?"
+    hint: "Three places."
+    answer: |
+      The adapter path was taken from the request body instead of the authenticated tenant, the cache/registry keyed adapters without tenant identity, or routing sent tenants to shared replicas without isolation. Resolve adapters from the authenticated tenant ID, and run a CI cross-tenant canary.
+  - q: "Walk the 03:00 \"140 GB read from `ckpt/`\" alert."
+    hint: "Contain, scope, preserve, communicate, root cause."
+    answer: |
+      Contain: revoke the identity's sessions and add a deny. Scope: which objects, from where (data events, VPC flow logs). Preserve: snapshot logs to the security account. Communicate: IC and legal. Root cause: how the identity got read access, and whether egress paths existed.
+  - q: "How do you measure \"only signed weights are served\"?"
+    hint: "SLI."
+    answer: |
+      Replicas whose weight digest matches a signed manifest ÷ all replicas, with a 100% target, where every miss is a security incident. Back it with admission denials and a revocation SLO measured in drills.
+quiz:
+  - kind: mc
+    q: "A signed model turns out to be backdoored. What's the gap?"
+    options: ["Weak signature", "Signing gated only on \"training finished\"", "KMS", "Network"]
+    answer: 1
+    explain: "Gate signing on eval and red-team reports, and record the data manifest in provenance."
+  - kind: mc
+    q: "Pods start without verification. Why?"
+    options: ["Bug", "Model-validation label missing; operator acts only on labeled pods", "RBAC", "Image"]
+    answer: 1
+    explain: "Use a VAP requiring the label in serving namespaces."
+  - kind: mc
+    q: "A review finds 40 researchers with checkpoint read. Fix?"
+    options: ["Training", "Time-boxed access through an approval tool + unused-access findings", "NDA", "Logging"]
+    answer: 1
+    explain: "A \"temporary\" grant never expired."
+  - kind: scenario
+    q: "Research velocity drops, and weights start appearing on laptops. Why?"
+    answer: |
+      There were controls without a paved road. Provide self-service intake, cached conversions, and eval sandboxes that bring compute to the data.
+  - kind: scenario
+    q: "How do you protect the training enclave (TB1)?"
+    answer: |
+      Dedicated accounts/VPC with no inbound internet, default-deny NetworkPolicy, Ray/Jupyter/TensorBoard never on a load balancer, IB partition keys per job tier, and trainers with a run-scoped write role on `ckpt/run-ID/` only.
+  - kind: capacity
+    q: "50 trusted readers, each 98% unlikely to leak. What's the chance nobody leaks? With **5** break-glass humans?"
+    answer: |
+      0.98^50 ≈ **0.364** (~**36**%). 0.98^5 ≈ **0.904** (~**90**%). Fewer readers is the control.
+  - kind: capacity
+    q: "An alert fires on 140 GB read from `ckpt/` at 03:00. Why alert on bytes read per identity?"
+    answer: |
+      A full checkpoint is tens to hundreds of GB. Bytes read per identity off-pattern (time, volume, prefix) is the exfiltration signal that data-event logs make measurable.
+  - kind: security
+    q: "Why is a dedicated KMS key a second lock?"
+    answer: |
+      Even if the bucket policy drifts open, reading the object requires `kms:Decrypt` under a key policy that allows only named roles, with `kms:ViaService`. Both must fail open for a leak.
+explain_back:
+  prompt: "Give your two-minute threat model of the weights platform."
+  answer: |
+    "Assets: released weights and late checkpoints (the same thing), tenant adapters, the signing identity, data and evals. Five trust boundaries: enclave, storage, release, serving and tenant. The top path is human read access, so workloads read and humans break-glass. Two locks: separate Deny statements and a dedicated KMS key. Untrusted checkpoints are converted in a sandbox. Signing is gated on evals, with provenance binding run, data, commit and evals. Serving verifies at hydrate and loads read-only. Adapters resolve from the authenticated tenant. Every control has a paved road."

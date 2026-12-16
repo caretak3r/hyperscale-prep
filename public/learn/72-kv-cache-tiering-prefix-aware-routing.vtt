@@ -1,0 +1,285 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:05.797
+Welcome to Lesson 72: KV-cache tiering and prefix-aware routing at rack scale.
+
+2
+00:00:06.077 --> 00:00:10.678
+HBM, Grace memory, local NVMe and shared object tiers
+
+3
+00:00:10.678 --> 00:00:14.845
+via NIXL, LMCache and Dynamo's KV block manager.
+
+4
+00:00:15.125 --> 00:00:17.131
+Four questions, each with a pause.
+
+5
+00:00:18.511 --> 00:00:19.599
+First question.
+
+6
+00:00:19.879 --> 00:00:23.911
+Someone proposes: just add CPU offload for the KV cache.
+
+7
+00:00:24.191 --> 00:00:25.897
+What does a better answer look like?
+
+8
+00:00:26.877 --> 00:00:34.877
+[Pause and think — 8 seconds]
+
+9
+00:00:35.277 --> 00:00:38.819
+Treat the KV cache as a storage hierarchy, with arithmetic.
+
+10
+00:00:39.099 --> 00:00:46.460
+KV for Qwen3-32B in BF16 is 256 kibibytes per token: 64 layers
+
+11
+00:00:46.460 --> 00:00:53.584
+times 8 KV heads times 128 dims times K and V times 2 bytes.
+
+12
+00:00:53.864 --> 00:00:57.448
+A 32K-token prefix is 8.6 gigabytes.
+
+13
+00:00:57.728 --> 00:01:02.997
+Recomputing it takes about 1.6 seconds on a GB200 superchip.
+
+14
+00:01:03.277 --> 00:01:08.077
+Grace memory reloads it in about 30 milliseconds, NVMe
+
+15
+00:01:08.077 --> 00:01:12.344
+in about 450, and plain S3 in about 1.7 seconds.
+
+16
+00:01:12.624 --> 00:01:16.100
+The break-even is about 5 gigabytes per second per replica,
+
+17
+00:01:16.100 --> 00:01:18.811
+and any tier slower than that gets turned off.
+
+18
+00:01:20.191 --> 00:01:24.330
+The gateway and router authenticate, set the cache salt per tenant,
+
+19
+00:01:24.330 --> 00:01:27.913
+and keep a prefix index built from the engines' KV events.
+
+20
+00:01:28.193 --> 00:01:31.998
+Below them is the tier ladder: HBM, Grace memory,
+
+21
+00:01:31.998 --> 00:01:34.871
+local NVMe, and a shared object tier.
+
+22
+00:01:35.151 --> 00:01:37.604
+Every tier uses the same hash contract.
+
+23
+00:01:38.984 --> 00:01:40.115
+Second question.
+
+24
+00:01:40.395 --> 00:01:45.387
+You configure a CPU tier, and the hit rate and TTFT don't change at all.
+
+25
+00:01:45.667 --> 00:01:46.349
+Why?
+
+26
+00:01:47.329 --> 00:01:53.329
+[Pause and think — 6 seconds]
+
+27
+00:01:53.729 --> 00:01:58.892
+A CPU tier no bigger than the GPU KV pool just mirrors HBM.
+
+28
+00:01:59.172 --> 00:02:02.116
+Make G2 larger than G1 or don't bother.
+
+29
+00:02:02.396 --> 00:02:06.793
+On GB200, Grace memory is only about 1.4 times the
+
+30
+00:02:06.793 --> 00:02:11.015
+KV pool in HBM, so it's the last-few-turns tier.
+
+31
+00:02:11.295 --> 00:02:16.002
+NVMe and a shared object tier hold sessions across long tool calls,
+
+32
+00:02:16.002 --> 00:02:20.639
+and only the object tier survives a routing miss or a pod restart.
+
+33
+00:02:20.919 --> 00:02:24.660
+One more gotcha: vLLM's CPU tier lives in dev
+
+34
+00:02:24.660 --> 00:02:28.236
+shm and counts toward the pod memory limit.
+
+35
+00:02:28.516 --> 00:02:31.609
+Raise the limit with it, or the pods get OOM-killed.
+
+36
+00:02:32.989 --> 00:02:34.099
+Third question.
+
+37
+00:02:34.379 --> 00:02:37.429
+Why is tiering without prefix-aware routing a lottery?
+
+38
+00:02:37.709 --> 00:02:39.821
+And what does precise routing depend on?
+
+39
+00:02:40.801 --> 00:02:46.801
+[Pause and think — 6 seconds]
+
+40
+00:02:47.201 --> 00:02:52.215
+Without routing, a follow-up turn has a 1-in-36 chance of landing
+
+41
+00:02:52.215 --> 00:02:56.225
+on the replica that has its prefix on an NVL72 rack.
+
+42
+00:02:56.505 --> 00:03:02.037
+Precise prefix routing reads the engines' KV events, so run the event plane like
+
+43
+00:03:02.037 --> 00:03:07.569
+a database: replay sockets, gap detection, one EPP replica or Dynamo's tree-dump
+
+44
+00:03:07.569 --> 00:03:12.271
+recovery, and alerts when the index and the engine disagree on hits.
+
+45
+00:03:12.551 --> 00:03:18.465
+And the hash is the contract: the same block size at the engine and the router,
+
+46
+00:03:18.465 --> 00:03:24.753
+sha256 cbor, one secret seed per trust domain, and canonical layout across TP sizes.
+
+47
+00:03:25.033 --> 00:03:28.489
+Get any of those wrong and a shared tier silently never hits.
+
+48
+00:03:29.869 --> 00:03:30.957
+Last question.
+
+49
+00:03:31.237 --> 00:03:35.227
+Offloaded KV now sits on NVMe and in an object bucket.
+
+50
+00:03:35.507 --> 00:03:37.747
+What is it, from a security point of view?
+
+51
+00:03:38.727 --> 00:03:44.727
+[Pause and think — 6 seconds]
+
+52
+00:03:45.127 --> 00:03:47.644
+Offloaded KV is tenant data at rest.
+
+53
+00:03:47.924 --> 00:03:51.031
+It's derived from prompts, it outlives the request,
+
+54
+00:03:51.031 --> 00:03:53.407
+and the delete path is an LRU eviction.
+
+55
+00:03:53.687 --> 00:03:57.693
+Every tier needs namespacing, with a salt or key nobody else can
+
+56
+00:03:57.693 --> 00:04:01.324
+guess carried into the hash, plus confidentiality at rest.
+
+57
+00:04:01.604 --> 00:04:04.271
+KV is a cache, so its key can be ephemeral.
+
+58
+00:04:04.551 --> 00:04:06.215
+LUKS keys die with the pod.
+
+59
+00:04:06.495 --> 00:04:11.702
+The object tier uses SSE-KMS with a key per tenant, versioning off,
+
+60
+00:04:11.702 --> 00:04:16.754
+and a one-day lifecycle. vLLM's KV events carry token IDs and the
+
+61
+00:04:16.754 --> 00:04:20.873
+cache salt in clear on an unauthenticated ZMQ socket.
+
+62
+00:04:21.153 --> 00:04:26.231
+So fence the event port to the router, and treat the router as a tier-0 data store.
+
+63
+00:04:27.611 --> 00:04:28.571
+Soundbites.
+
+64
+00:04:28.851 --> 00:04:34.659
+256 kibibytes per token, so a 32K prefix is 8.6 gigabytes, and a tier
+
+65
+00:04:34.659 --> 00:04:39.709
+slower than about 5 gigabytes per second loses to recompute.
+
+66
+00:04:39.989 --> 00:04:42.464
+Grace memory is the last-few-turns tier.
+
+67
+00:04:42.744 --> 00:04:45.859
+Tiering without routing is a 1-in-36 lottery.
+
+68
+00:04:46.139 --> 00:04:52.066
+My hit-rate SLO is token-weighted and per tier: at least 80% of follow-up
+
+69
+00:04:52.066 --> 00:04:56.613
+prompt tokens from HBM or Grace, at most 10% recomputed.
+
+70
+00:04:56.893 --> 00:04:59.304
+And the router is a tier-0 data store.
+
+71
+00:04:59.584 --> 00:05:01.653
+Now try the walkthrough and quiz below.

@@ -1,0 +1,208 @@
+---
+title: "75 — Structured outputs and tool calling as a platform product (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 75 — Structured outputs and tool calling as a platform product
+
+*Socratic companion to [Lesson 75 — Structured outputs and tool calling as a platform product](/lessons/75-structured-outputs-tool-calling-platform). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:56)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/75-structured-outputs-tool-calling-platform-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-75-structured-outputs-tool-calling-platform.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/75-structured-outputs-tool-calling-platform.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-75-structured-outputs-tool-calling-platform.mp4) (3.8 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Structured TTFT p99 creeps up under steady load while the GPU is idle-ish. Why?
+
+<details>
+<summary>Hint</summary>
+
+Compile pool.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Many unique schemas saturate the compile thread pool, and cache churn evicts shared entries. Add a per-tenant new-schema rate limit and a registered-schema mode.
+
+</details>
+
+### Q2. ITL regressed on a structured pool after enabling speculative decoding. Why?
+
+<details>
+<summary>Hint</summary>
+
+Rows.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+With spec decode on, mask fill goes serial with `1 + k` rows per request and becomes longer than the forward pass. Lower k or `--max-num-seqs`, try `guidance`, or separate the structured pools.
+
+</details>
+
+### Q3. Why does the gateway rate limit key on the combined schema-set hash?
+
+<details>
+<summary>Hint</summary>
+
+Compile unit.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The engine compiles the combined tools/response_format set. Small variations across tools create new compiles, so keying on single schemas would let a tenant bypass the limit.
+
+</details>
+
+### Q4. Why must parser, template and model ship together?
+
+<details>
+<summary>Hint</summary>
+
+Drift.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Tool-call parsing depends on all three, and parser names aren't portable between vLLM and SGLang. A parser plugin is Python running in the server, so sign the bundle and re-run the contract test on every model, template or engine change.
+
+</details>
+
+### Q5. What does --tool-strict-level function do?
+
+<details>
+<summary>Hint</summary>
+
+Fail open.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+It makes tool calls use the grammar instead of extracting them from raw text, so the parser can't fail open into `content` with a 200.
+
+</details>
+
+### Q6. The first structured request after every rollout takes seconds. Fix?
+
+<details>
+<summary>Hint</summary>
+
+Warmer.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Add a grammar warmer sidecar that sends one `max_tokens: 1` request per registered schema before readiness passes.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"Where does a request wait while its grammar compiles?"} options={["RUNNING", "WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR", "PREEMPTED", "SWAPPED"]} answer={1}>
+
+Compilation happens on a CPU thread pool.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"When does vLLM fill bitmasks in parallel?"} options={["Always", "Above 128 structured rows and without spec decode", "Only on SGLang", "Never"]} answer={1}>
+
+With spec decode on, each request needs `1 + k` rows, filled serially.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"Which signals a truncated JSON response?"} options={["HTTP 500", "finish_reason=length", "HTTP 400", "finish_reason=stop"]} answer={1}>
+
+Track its share as an SLI.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Same request: 200 on pod A, 400 "only supports one backend per engine" on pod B.
+
+<details>
+<summary>Show answer</summary>
+
+The `auto` backend latched differently on each pod. Pin `--structured-outputs-config.backend` fleet-wide and enforce it with a VAP rule.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** One structured request killed the engine, and every tenant on the pod failed.
+
+<details>
+<summary>Show answer</summary>
+
+That's an engine-fatal path from pre-0.30.0 or an old invalid-schema/regex crash. Upgrade to vLLM ≥ 0.34.0 and put gateway schema limits in front.
+
+</details>
+
+**6. Capacity math.** A 16-core engine pod: what's the compile thread pool size?
+
+<details>
+<summary>Show answer</summary>
+
+`(cpus + 1) // 2` = (16 + 1) // 2 = 8 threads. New schemas beyond that queue behind each other, so rate-limit them and prewarm registered sets.
+
+</details>
+
+**7. Capacity math.** Why prewarm before Ready?
+
+<details>
+<summary>Show answer</summary>
+
+The first compile cost 654 ms in the lab, so without prewarming every new pod puts it on a customer's TTFT. The warmer moves it into startup.
+
+</details>
+
+**8. Security.** What gateway limits apply to tool schemas?
+
+<details>
+<summary>Show answer</summary>
+
+Body ≤ 256 KiB, ≤ 64 tools, schema ≤ 16 KiB, depth ≤ 12, enum ≤ 1,000, plus a per-tenant new-schema rate limit keyed on the combined schema-set hash.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you'd run structured outputs and tool calling for an agent fleet.
+
+<details>
+<summary>Model answer</summary>
+
+"Structured output is CPU work, so I pin the backend, bound the cache, prewarm registered schemas before Ready, and rate-limit new schemas at the gateway with size, depth and count limits. Spec-decode pools get their own benchmark. I run tool calls strict so the parser can't fail open, and I measure parse success, schema validity and truncation share, because all of those failures return 200. Model, template and parser ship as one signed bundle with a contract test. Tool results are untrusted input."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 75 — Structured outputs and tool calling as a platform product](/lessons/75-structured-outputs-tool-calling-platform)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/75-structured-outputs-tool-calling-platform.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

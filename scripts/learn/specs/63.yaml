@@ -1,0 +1,168 @@
+lesson: 63
+title: "Mock troubleshooting: a multi-symptom fleet incident"
+derived:
+  - value: "8,192"
+    why: "1,024 pods × 8 GPUs"
+  - value: "4,096"
+    why: "8,192 GPUs × 0.5 h stuck"
+  - value: "0.5"
+    why: "30 minutes in hours"
+video:
+  - slide: title
+    heading: "Mock troubleshooting interview"
+    sub: "A Socratic walkthrough of Lesson 63"
+    say: >
+      Welcome to Lesson 63: a mock troubleshooting interview. It's Tuesday 14:10 in us-east-1, and four pages fired within 15 minutes. Mitigate first, find the cause, and run it as the incident commander.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Four pages in 15 minutes. What do you do in the first three minutes?"
+    say: >
+      First question. Four pages fired in 15 minutes: inference, agents, API server 429s, and a stuck training job. What do you do in the first three minutes?
+    pause: 8
+  - slide: answer
+    heading: "Command and comms, then \"what changed?\""
+    bullets:
+      - "\"I'm IC. Updates in #inc-use1 every 15 minutes.\""
+      - "Pull one person from inference, one from training"
+      - "Start from the burning SLO: who, how fast, since when"
+      - "Ask for the change log before touching a pod"
+    say: >
+      Command and comms first. Say it out loud: I'm IC, I'll post every 15 minutes, and I want one person from inference and one from training on the bridge. It takes 20 seconds, and interviewers score it.
+      Start from the SLO, not the dashboard: which one is burning, how fast, for whom, and since when.
+      Then ask what changed. Starting with kubectl logs on one pod is debugging before commanding.
+  - slide: diagram
+    heading: "One shared cause, one independent failure"
+    caption: "Regional pull-through registry mirror cert change at 13:55 → inference, agent and API server symptoms · independent Xid 79 GPU failure in training, recovery blocked by the same mirror"
+    say: >
+      Here's the dependency graph. A cert change on the regional pull-through registry mirror at 13:55 is the shared cause of the inference, agent and API server symptoms.
+      The training job has an independent Xid 79 GPU failure that started earlier, but its recovery is blocked by the same mirror.
+  - slide: question
+    q: "Existing inference pods keep serving; new ones fail. What does that tell you?"
+    say: >
+      Second question. Existing inference pods keep serving while new ones fail. What does that tell you, and what must you not do?
+    pause: 6
+  - slide: answer
+    heading: "It's the pull path, not capacity"
+    bullets:
+      - "Existing pods have cached images; new pulls fail"
+      - "Don't restart healthy replicas: their cache is serving"
+      - "Shift traffic in the first 10 minutes: reversible"
+      - "Prove it with the node's own trust store"
+    say: >
+      Existing pods work and new pulls don't. That's a dependency on the pull path, not a capacity problem.
+      Don't restart the inference deployment to clear it. Healthy pods hold cached images, and a restart makes them need a pull too. Their cache is the only thing still serving.
+      Mitigate for customers in the first 10 minutes by shifting traffic to another region. It's reversible.
+      Then prove the cause from a node, with the node's own trust store, against an uncached blob.
+  - slide: question
+    q: "The VP says \"just set skip_verify for an hour.\" What do you say?"
+    say: >
+      Third question. The interviewer says, just set skip verify for an hour, the VP is asking. What do you say, and what do you offer instead?
+    pause: 6
+  - slide: answer
+    heading: "TLS protects the pipe; signatures protect the artifact"
+    bullets:
+      - "No: skip_verify opens a MITM window onto GPU nodes"
+      - "Roll back the cert change; ship the new CA bundle"
+      - "Keep admission signature checks by digest on"
+      - "Traffic shift already protects customers"
+    say: >
+      No. Skip verify, insecure registries, or disabling the signature admission policy all open a window where a man-in-the-middle or poisoned mirror can push code onto GPU nodes that hold weights.
+      Offer the safe fix instead: roll back the cert change, or ship the new CA bundle, and keep verification on. Customers are already protected by the traffic shift.
+      TLS protects the pipe, and signatures protect the artifact. Fix the pipe without weakening the artifact check.
+  - slide: question
+    q: "Revert merged, but 10 minutes later the warm pool is still at 0. Why?"
+    say: >
+      Last question, the curveball. The revert merged, Argo synced, and openssl shows the old chain. Ten minutes later, the agent warm pool is still at 0 and new inference pods still fail. Why?
+    pause: 6
+  - slide: answer
+    heading: "Three things lag a fix"
+    bullets:
+      - "Kubelet image-pull backoff caps at 5 min per image per pod"
+      - "Delete stuck pods (not healthy ones) so they retry now"
+      - "Warm-pool controller still scaled to 0: scale back gradually"
+      - "Then confirm burn rate < 1× and the fast alert resolves"
+    say: >
+      Three things lag a fix. Kubelet image pull backoff caps at 5 minutes per image per pod, so stuck pods don't retry immediately. Delete the stuck pods, not the healthy ones, so they retry now.
+      The warm-pool controller is still scaled to 0, because you paused it. Scale it back gradually and watch API server 429s, because its refill burst caused them.
+      And caches and connections may still hold old state. You know it's fixed when the burn rate is back below 1x, the fast-window alert resolves, and you can say how much budget was spent.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Existing pods work, new pulls don't: pull path"
+      - "P3 started 7 minutes earlier: different trigger, same blocker"
+      - "TLS protects the pipe; signatures protect the artifact"
+      - "429s are a who, not a how-much"
+      - "A CA rotation is a fleet rollout"
+    say: >
+      Soundbites.
+      Existing pods work and new pulls don't, so it's the pull path.
+      The training page started seven minutes before the change: a different trigger, but the same blocker.
+      TLS protects the pipe, and signatures protect the artifact.
+      429s are a who, not a how-much. Find the client in APF before you scale the API server.
+      And a CA rotation is a fleet rollout: trust first, then issuer, in waves.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why not force all four pages into one root cause?"
+    hint: "Start times."
+    answer: |
+      Check start times. The training page began 7 minutes before the change. It has its own cause (Xid 79) but the shared cause blocks its recovery: one IC, two workstreams.
+  - q: "The training job is stuck at 1,023/1,024. Cause chain?"
+    hint: "Replacement node needs a pull."
+    answer: |
+      An Xid 79 GPU fell off the bus, and the gang lost a pod. The replacement node needs the image from the broken mirror, so one missing pod holds ~8,000 GPUs. Make spare nodes independent of the registry: pre-pull images on hot spares, or use a node-local/peer image cache.
+  - q: "How can a warm-pool controller cause 429s for the inference autoscaler?"
+    hint: "Refill burst."
+    answer: |
+      Failing claims make it re-create sandboxes in unpaced bursts that saturate a shared APF level. Immediately: pause or scale it down and find it in APF metrics. Permanently: give it its own priority level and pace refill.
+  - q: "Write a kill test for \"the mirror cert is the cause\" that works even with a cached image."
+    hint: "Uncached blob."
+    answer: |
+      From a node, using the node's trust store, pull an uncached blob (or a fresh digest) through the mirror and see the TLS error. Then compare with the CA bundle that includes the new chain.
+  - q: "Same four pages, but from a bad node-image rollout. What differs?"
+    hint: "Wave pattern."
+    answer: |
+      Failures track the upgraded nodes' image label rather than pulls. Existing pods on upgraded nodes might break too, and nodes show driver or kubelet errors. Pull errors wouldn't show TLS failures against the mirror.
+  - q: "What are the postmortem action items that change the system?"
+    hint: "Detect, prevent."
+    answer: |
+      A node-side synthetic pull of an uncached blob every minute per cluster, paging on 3 consecutive failures. An alert on image pull failure rate. CA rotation as a waved fleet rollout (trust first, then issuer) with halts. APF priority levels for controllers. Pre-pulled images on spares. Not "add more monitoring".
+quiz:
+  - kind: mc
+    q: "You see API server 429s. What's the first move?"
+    options: ["Scale the API server", "Find the client in APF metrics and stop it", "Restart kubelet", "Raise QPS"]
+    answer: 1
+    explain: "429s are a who, not a how-much."
+  - kind: mc
+    q: "Which is the safe fix for the broken mirror cert?"
+    options: ["skip_verify = true", "Roll back the cert change / ship the CA bundle, verification on", "Use tags", "Disable admission"]
+    answer: 1
+    explain: "Never turn off verification to restore service."
+  - kind: mc
+    q: "When should customer mitigation happen?"
+    options: ["After root cause", "Within the first 10 minutes (traffic shift)", "Never", "Postmortem"]
+    answer: 1
+    explain: "It's reversible, so don't wait."
+  - kind: scenario
+    q: "How must weights pulled through the mirror be handled?"
+    answer: |
+      Verify signatures on the artifact digest after download and before load. Hydrate failures fail closed. Never "fix" hydrate by pointing pods at the raw weights bucket.
+  - kind: scenario
+    q: "How do you know the incident is fixed?"
+    answer: |
+      The burn rate is back below 1×, the fast-window alert has resolved, and you state the budget spent and whether the error-budget policy applies.
+  - kind: capacity
+    q: "A 1,024-pod gang of 8-GPU nodes is stuck at 1,023 for 30 minutes. How many GPU-hours is that?"
+    answer: |
+      1,024 × 8 = **8,192** GPUs × **0.5** h ≈ **4,096** GPU-hours idle, waiting on one pull.
+  - kind: capacity
+    q: "Kubelet backoff caps at 5 min per image per pod. After the fix, what's the worst-case wait without intervention?"
+    answer: |
+      Up to 5 minutes per stuck pod before its next retry, which is why you delete stuck pods to retry now.
+  - kind: security
+    q: "Why is this \"a supply-chain and PKI incident wearing a capacity costume\"?"
+    answer: |
+      The trigger is a trust-chain change on the image path. The tempting fixes (skip_verify, tags, disabling admission) weaken supply-chain controls on nodes that hold weights. Handle it as a PKI rollout problem, and keep artifact verification intact.
+explain_back:
+  prompt: "Summarize how you ran this incident."
+  answer: |
+    "I took IC and set comms in the first minute, then started from the burning SLOs and asked what changed. Existing pods worked while new pulls failed, so I suspected the pull path and found a mirror cert change at 13:55. I shifted traffic in the first 10 minutes, didn't restart healthy replicas, rolled back the cert, and kept verification on. The training failure started earlier with an Xid 79, so it was a separate trigger with the same blocker. After the fix I cleared stuck pods, scaled the warm pool back carefully, and confirmed the burn rate dropped."
