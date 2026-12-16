@@ -1,0 +1,181 @@
+lesson: 29
+title: "Training reliability at scale: checkpoint/restart, elastic, stragglers"
+derived:
+  - value: "10,080"
+    why: "minutes per week (7 × 1440)"
+  - value: "100.8"
+    why: "10,080 × 1% minutes per week checkpoint age may exceed 30 min"
+video:
+  - slide: title
+    heading: "Training reliability at scale"
+    sub: "A Socratic walkthrough of Lesson 29"
+    say: >
+      Welcome to Lesson 29. Lessons 18 through 28 built the GPU fleet and mostly served from it. Now the other big tenant: a synchronous training job spanning thousands of GPUs for weeks, where one bad GPU stalls every rank.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why does MTTF fall as 1/N, and how do you pick a checkpoint interval?"
+    say: >
+      First question. Why does mean time to failure fall as one over N for a training job? And how do you pick the checkpoint interval?
+    pause: 7
+  - slide: answer
+    heading: "Checkpoint cadence is a formula, not a vibe"
+    bullets:
+      - "MTTF = 1 / (N_nodes × r_f); any node failing stops all"
+      - "Young: τ_opt ≈ √(2 · δ · M)"
+      - "δ = GPU-blocking checkpoint cost; M = MTTF"
+      - "Recompute τ from the live failure rate"
+    say: >
+      In synchronous training, any node failing stops every rank, so the job's failure rate is the node failure rate times the number of nodes. MTTF is one over N times r f. Meta measured about 6.5 failures per thousand node-days. At 16,000 GPUs, MTTF is under two hours.
+      Young's formula gives the interval: tau is the square root of 2 times delta times M, where delta is the checkpoint cost that blocks the GPUs and M is MTTF.
+      So checkpoint cadence is a formula, recomputed from the live failure rate, not a vibe.
+  - slide: diagram
+    heading: "Fault → detect → classify → cordon/replace → restart → resume"
+    caption: "NCCL watchdog + flight recorder · DCGM XID / row-remap · per-rank straggler detection · podFailurePolicy · async sharded checkpoints · ETTR"
+    say: >
+      Here's the pipeline. A fault is detected by the NCCL watchdog and flight recorder, DCGM XID and row-remap health, or per-rank straggler detection.
+      It's classified with a pod failure policy, the bad node is cordoned and replaced, the job restarts, and it resumes from the last committed async sharded checkpoint.
+      The SLI over all of it is ETTR, effective training time ratio.
+  - slide: question
+    q: "At 4,096 GPUs, MTTF ≈ 7.2 h. Compare δ = 5 min, R = 15 min with δ = 10 s, R = 3 min."
+    say: >
+      Second question. The lesson's table puts a 4,096 GPU job at about 7.2 hours MTTF. Compare a 5 minute synchronous checkpoint with 15 minute restart, against a 10 second async checkpoint with 3 minute restart. What happens to the interval, the waste and ETTR?
+    pause: 8
+  - slide: answer
+    heading: "Past a few thousand GPUs, restart time wins"
+    bullets:
+      - "δ 5 min, R 15 min → τ 66 min, waste 18.7%, ETTR ~0.81"
+      - "δ 10 s, R 3 min → τ 12 min, waste 3.5%, ETTR ~0.97"
+      - "Async sharded saves get δ to ~10 s"
+      - "Then attack R: detect, replace, reload"
+    say: >
+      With a 5 minute checkpoint and 15 minute restart, Young gives about 66 minutes between checkpoints, waste is 18.7%, and ETTR is about 0.81.
+      With a 10 second async checkpoint and 3 minute restart, the interval drops to 12 minutes, waste to 3.5%, and ETTR rises to about 0.97.
+      Async sharded saves get delta to about 10 seconds. After that, all the remaining waste is in restart: detection, replacement and reload. That's where you invest past a few thousand GPUs.
+  - slide: question
+    q: "Every rank reports the same step time, but throughput is 6% down. Find the straggler."
+    say: >
+      Third question. Every rank reports 1.42 seconds per step, but throughput is 6% below baseline, with no errors. How do you find the straggler, and what do you do?
+    pause: 7
+  - slide: answer
+    heading: "The straggler waits least"
+    bullets:
+      - "Sync training: all ranks report the same step time"
+      - "Straggler = rank that waits least in the all-reduce"
+      - "Causes: throttled GPU, downtrained PCIe, IB errors"
+      - "Evict at the next checkpoint boundary"
+    say: >
+      In synchronous training, every rank finishes the step together, so step time is identical. Measure per-rank compute time instead. The straggler is the rank that waits least in the all-reduce, because everyone else is waiting for it.
+      Common causes are a throttled GPU, a downtrained PCIe link, or InfiniBand symbol errors.
+      Don't kill the job mid-interval. Evict the node at the next checkpoint boundary.
+  - slide: question
+    q: "Why must you taint before restarting, and what classifies a failure?"
+    say: >
+      Last question. Why must you taint the bad node before restarting the gang? And how do you classify failures before you retry?
+    pause: 6
+  - slide: answer
+    heading: "Taint first, restart second"
+    bullets:
+      - "Restart races cordon → gang lands back on the bad GPU"
+      - "Taint-on-detect; BlockingRecreate; pre-flight dcgmi diag"
+      - "Disruptions restart free; code bugs fail fast"
+      - "NCCL timeout: 10 min default; lower to 2–5 min"
+    say: >
+      If the restart races the cordon, JobSet recreates the gang right back onto the bad GPU, and you burn the restart budget. So taint on detect, use blocking recreate, and add a pre-flight init container that runs a DCGM diagnostic.
+      Classify before you retry. Node disruptions restart for free, code bugs fail fast, and everything else counts against max restarts.
+      And there's no NCCL timeout environment variable. It's the process group timeout, 10 minutes by default. Lower it to 2 to 5 minutes, and turn on the flight recorder so a hang names its culprit rank.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "MTTF falls as 1/N; Young/Daly is a formula"
+      - "Past a few thousand GPUs, restart time beats checkpoint time"
+      - "The straggler waits least in the all-reduce"
+      - "Taint first, restart second"
+      - "A checkpoint is crown jewels plus a pickle"
+    say: >
+      Soundbites.
+      MTTF falls as one over N, and Young and Daly make checkpoint cadence a formula.
+      Past a few thousand GPUs, restart time beats checkpoint time.
+      The straggler is the rank that waits least in the all-reduce.
+      Taint first, restart second.
+      And a checkpoint is crown jewels plus a pickle: prefix-scoped write identity, KMS, a signed hash manifest, and verify before load.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Walk an async DCP checkpoint. What blocks the GPUs, and what makes it \"committed\"?"
+    hint: "Stage, upload, commit."
+    answer: |
+      Only the staging copy (device → pinned host RAM) blocks training. Upload happens in the background. It's committed when `.metadata` + manifest + a `COMMITTED` marker exist, and only then does the `latest` pointer flip, after verification. Starting a second save before the first finishes doubles pinned RAM and can OOM-kill the trainer, so keep one save in flight and wait on the future.
+  - q: "The loss jumped right after resume. What wasn't checkpointed?"
+    hint: "Optimizer-side state."
+    answer: |
+      The LR scheduler, `global_step`, or grad scaler, so warm-up re-ran. Checkpoint the scheduler + step, and add a resume-equivalence test in CI.
+  - q: "There's duplicated or skipped data after resume. Why?"
+    hint: "World size."
+    answer: |
+      The dataloader position wasn't saved, or the elastic world size changed the per-rank shards. Use `StatefulDataLoader` state and a global-sample-index sampler, and hold world size fixed (MIN=MAX).
+  - q: "The process hangs forever after XID 79 while pods stay Running. Why?"
+    hint: "Watchdog stuck."
+    answer: |
+      The watchdog thread is stuck in a CUDA call on a dead GPU. Set `TORCH_NCCL_ENABLE_MONITORING=1` with a heartbeat timeout, and have NPD apply a `NoExecute` taint for fatal XIDs.
+  - q: "`503 SlowDown` when writing checkpoints at scale. What's the fix?"
+    hint: "Prefixes."
+    answer: |
+      All ranks are writing under one object-store prefix. Use hash-prefixed keys, an NVMe tier and then upload, staggered uploads, and Lustre striping.
+  - q: "Which SLIs replace \"pod Running\" for training?"
+    hint: "Goodput, age, recovery."
+    answer: |
+      - **Job goodput:** committed progress ÷ GPU time held, with redone steps subtracted.
+      - **Checkpoint age:** the RPO of the run.
+      - Time to recover.
+      - Hang detection: steps/min at zero while pods are Running.
+      - Failure classification (infra vs user).
+
+      Example SLOs: weekly goodput ≥ 90%, checkpoint age ≤ 30 min for 99% of minutes, and recovery ≤ 20 min p95.
+quiz:
+  - kind: mc
+    q: "The job restarts and lands on the same bad node until `maxRestarts` is exhausted. What's the fix?"
+    options: ["Raise maxRestarts", "Taint-on-detect before restart + BlockingRecreate + pre-flight diag", "Disable restarts", "Bigger timeout"]
+    answer: 1
+    explain: "The restart raced the cordon while the node was still Ready."
+  - kind: mc
+    q: "Where does the default 10-minute NCCL hang timeout come from?"
+    options: ["NCCL_TIMEOUT env var", "The process-group timeout (default 10 min)", "Kubelet", "JobSet"]
+    answer: 1
+    explain: "There's no NCCL_TIMEOUT env var. Lower `timeout=` to 2–5 min."
+  - kind: mc
+    q: "Every node join/leave restarts all 4,096 GPUs. Why?"
+    options: ["A bug in NCCL", "torchrun elastic semantics: a membership change means a global restart", "Spot", "Kueue"]
+    answer: 1
+    explain: "Don't run elastic MIN below MAX for pretraining. Batch replacements at checkpoint boundaries."
+  - kind: scenario
+    q: "Resume picked a broken checkpoint with missing shards. Why, and what's the fix?"
+    answer: |
+      A crash during async upload, and resume chose the "highest step". Use a commit protocol (`.metadata` + manifest + `COMMITTED`), and flip `latest` only after verification.
+  - kind: scenario
+    q: "Checkpoint interval \"felt right\", but ETTR is 0.6 at 16k GPUs. What's wrong?"
+    answer: |
+      A synchronous 5 min δ with R ≈ 15 min. Go async with plan caching (δ ~10 s), recompute τ with Young/Daly from the live r_f, and use spares + in-job restart to shrink R.
+  - kind: capacity
+    q: "From the lesson's table at 4,096 GPUs (MTTF 7.2 h), compare δ = 5 min / R = 15 min with δ = 10 s / R = 3 min."
+    answer: |
+      - **δ = 5 min, R = 15 min:** τ ≈ 66 min, waste 18.7%, ETTR ~0.81.
+      - **δ = 10 s, R = 3 min:** τ ≈ 12 min, waste 3.5%, ETTR ~0.97.
+
+      Once δ is small, R dominates.
+  - kind: capacity
+    q: "Example SLO: checkpoint age ≤ 30 min for 99% of minutes. How many minutes per week may it exceed 30 min?"
+    answer: |
+      A week is **10,080** minutes, × 1% ≈ **100.8** minutes. A single long upload stall or failed save chain can burn that, so alert on checkpoint age itself.
+  - kind: security
+    q: "Name three ways an attacker with write access to the checkpoint bucket can hurt the run, and the controls that stop them."
+    answer: |
+      - Poisoning weights or optimizer moments so a backdoor survives training.
+      - Planting a pickle that runs code on the next resume.
+      - Stealing weights + optimizer state to keep training a copy.
+
+      Controls: per-job prefix-scoped write identity, KMS, a signed hash manifest, verify-before-load, and safe (non-pickle) formats.
+explain_back:
+  prompt: "Explain how you keep a 4,096-GPU training run productive for weeks."
+  answer: |
+    "MTTF falls as one over N, about 7.2 hours at 4,096 GPUs, so checkpoint cadence comes from Young: the square root of 2δM. Async sharded saves cut δ to about ten seconds, so the remaining waste is restart time. I detect fast with a lowered NCCL timeout, the flight recorder, DCGM, and per-rank straggler detection, then taint before restart so the gang doesn't land back on the bad GPU. I classify failures so disruptions restart free and bugs fail fast, then resume from a committed checkpoint with scheduler, step, and dataloader state.
+
+    ETTR is the SLI, and checkpoints are protected with prefix-scoped identity, KMS, and signed manifests verified before load."

@@ -1,0 +1,216 @@
+---
+title: "36 — Multi-region DR & failover for inference: traffic shift, hydrate, RTO/RPO (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 36 — Multi-region DR & failover for inference: traffic shift, hydrate, RTO/RPO
+
+*Socratic companion to [Lesson 36 — Multi-region DR & failover for inference: traffic shift, hydrate, RTO/RPO](/lessons/36-multi-region-dr-failover-inference). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:01)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/36-multi-region-dr-failover-inference-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-36-multi-region-dr-failover-inference.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/36-multi-region-dr-failover-inference.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-36-multi-region-dr-failover-inference.mp4) (3.8 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. A 5-minute RTO is requested for a 70B chat model. Which posture?
+
+<details>
+<summary>Hint</summary>
+
+Warm digests.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Active-active or warm standby, with the signed digest already preheated on survivor nodes and headroom reserved. Cold standby can't meet it because hydrate + provision alone exceed the budget. Be honest that RPO_weights = CRR lag and RPO_KV is infinite.
+
+</details>
+
+### Q2. Traffic flaps between regions. Why?
+
+<details>
+<summary>Hint</summary>
+
+Shallow probes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+TCP health is green while the inference SLO is red, and there's no hysteresis. Use inference-aware probes, multi-signal confirmation, and a human gate for full-region shifts.
+
+</details>
+
+### Q3. Someone quoted a 5 s RTO from a blog. What's wrong?
+
+<details>
+<summary>Hint</summary>
+
+Same GPU.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+That's Dynamo shadow / process recovery on the **same GPU**. Use it for device-preserving restarts. Regional DR still needs hydrate + provision.
+
+</details>
+
+### Q4. Failback: how do you avoid bouncing traffic twice?
+
+<details>
+<summary>Hint</summary>
+
+Treat it as a deploy.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Treat failback as a planned shift: preheat the recovered region, verify the same signed digests and bundle (admission, cosign), run the ready-gate with synthetic TTFT, then step weights back slowly with hysteresis, never all at once.
+
+</details>
+
+### Q5. Sticky sessions broke and customers are angry. What went wrong?
+
+<details>
+<summary>Hint</summary>
+
+KV promise.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Someone promised cross-region KV continuity. Document reconnect, design clients for resume, and never sell RPO_KV as zero.
+
+</details>
+
+### Q6. Which SLIs make DR measurable?
+
+<details>
+<summary>Hint</summary>
+
+Drills.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Failover RTO from game days.
+- Survivor readiness (digest warm + spare capacity).
+- External probe success per region.
+- Training RPO (checkpoint age).
+- Replication lag.
+
+Example SLOs: inference RTO ≤ 15 min at p90 across quarterly drills, training RPO ≤ 30 min, and survivor preheated for 100% of tier-1 models.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"The survivor OOMs into a preemption storm after the shift. What was skipped?"} options={["DNS update", "The headroom check / KV seat math before weights moved", "Failback", "Signing"]} answer={1}>
+
+Do the capacity math first, brownout `max_tokens`, and shed low-priority tenants.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"Warm capacity vanished mid-failover. Why?"} options={["Spot reclaim", "HPA/KEDA scaled in during registry lag", "Bad DNS", "Admission"]} answer={1}>
+
+Freeze `paused-replicas` as step 1 (L28, L35).
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"What's RPO_KV for cross-region failover?"} options={["Zero", "Infinite: clients must reconnect", "CRR lag", "DNS TTL"]} answer={1}>
+
+Design clients to resume, and say it out loud.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** "Same model", but quality regressed after failover. Why?
+
+<details>
+<summary>Show answer</summary>
+
+The CatalogBundle/prompt/toolset lagged behind the weights. Geo-replicate the bundle as a unit, and include the bundle digest in the ready-gate (L33).
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** The region recovers and the object store / WAN melts. Why?
+
+<details>
+<summary>Show answer</summary>
+
+A hydrate storm: every node pulling 140 GB at once. Cap `maxSurge`, preheat via P2P, stagger node joins, and pause non-critical scale-outs.
+
+</details>
+
+**6. Capacity math.** Budget an RTO: detect 2 min, decide 3 min, stepped shift 5 min, preheated survivor (no hydrate debt), warm-up 4 min. Does it meet a 15-min p90 RTO?
+
+<details>
+<summary>Show answer</summary>
+
+2 + 3 + 5 + max(0, hydrate − preheat) = 0 + 4 = **14** min, just under 15. If the survivor weren't preheated, hydrate debt alone would blow the budget. That's why the posture is the architecture.
+
+</details>
+
+**7. Security.** Why must CRR preserve provenance?
+
+<details>
+<summary>Show answer</summary>
+
+Replication that strips signatures, attestations, or Object Lock lets unverified bytes into the survivor. Mirror OCI artifacts with their signatures, CRR buckets with retention/Object Lock, and verify after replicating. The ready-gate requires the **same** attested digest the release gate approved.
+
+</details>
+
+**8. Security.** "Make the bucket public so CRR works". Response?
+
+<details>
+<summary>Show answer</summary>
+
+No. Use least-privilege replication roles defined ahead of time, and the security lead owns IAM changes. Widened IAM and public buckets are not DR levers.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you fail inference over to another region safely.
+
+<details>
+<summary>Model answer</summary>
+
+"RTO is detect + decide + shift + hydrate debt + warm-up, so the posture is the architecture. A tight RTO needs warm standby with signed digests already preheated. RPO_weights is CRR lag and RPO_KV is infinite, so clients reconnect. On failover I freeze scale-in, pass a ready-gate (same attested digest and bundle, synthetic TTFT green, headroom checked), then step route weights while watching survivor burn, with brownout before overload.
+
+No public mirrors or admission bypass: pre-signed regional mirrors and least-privilege CRR are already in place. Failback is a planned, preheated, stepped shift."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 36 — Multi-region DR & failover for inference: traffic shift, hydrate, RTO/RPO](/lessons/36-multi-region-dr-failover-inference)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/36-multi-region-dr-failover-inference.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

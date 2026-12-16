@@ -1,0 +1,216 @@
+---
+title: "28 — Inference autoscaling & scale-to-zero: token-metric HPA/KEDA, warm pools (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 28 — Inference autoscaling & scale-to-zero: token-metric HPA/KEDA, warm pools
+
+*Socratic companion to [Lesson 28 — Inference autoscaling & scale-to-zero: token-metric HPA/KEDA, warm pools](/lessons/28-inference-autoscaling-scale-to-zero). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:16)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/28-inference-autoscaling-scale-to-zero-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-28-inference-autoscaling-scale-to-zero.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/28-inference-autoscaling-scale-to-zero.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-28-inference-autoscaling-scale-to-zero.mp4) (4.2 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Pods are Pending for 20+ min with `InsufficientInstanceCapacity`. What do you do?
+
+<details>
+<summary>Hint</summary>
+
+ICE.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+GPU ICE with a NodePool that's too narrow. Widen the families/zones, keep a reservation-backed floor, spill to another cell (L24), and alert on `karpenter_cloudprovider_errors_total`.
+
+</details>
+
+### Q2. Pods are Ready, but the first requests time out. Why?
+
+<details>
+<summary>Hint</summary>
+
+Readiness semantics.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Readiness means the port is open before weights or graphs have loaded. Use readiness that generates a token, a `startupProbe` budget, and warm-up before Ready.
+
+</details>
+
+### Q3. `startupProbe` kills pods during cold hydrate in a loop. What's the fix?
+
+<details>
+<summary>Hint</summary>
+
+Budget math.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Make `failureThreshold × periodSeconds` ≥ p99 cold start, and fix the hydrate (L27).
+
+</details>
+
+### Q4. Users see truncated streams at scale-in. Why?
+
+<details>
+<summary>Hint</summary>
+
+PDB.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Pods are deleted with generations in flight, and PDBs don't cover HPA scale-in. Add a `preStop` drain until `num_requests_running == 0`, a longer termination grace period, and slower scale-down.
+
+</details>
+
+### Q5. What's the warm-capacity ladder?
+
+<details>
+<summary>Hint</summary>
+
+Per SLO tier.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Warm capacity is bought per SLO tier: hot floors (running replicas) for paying tenants, placeholder-warmed nodes for bursts, which skip node launch and driver, and zero for the long tail. Each rung removes cold-start bars at an idle cost.
+
+</details>
+
+### Q6. Which SLIs govern autoscaling?
+
+<details>
+<summary>Hint</summary>
+
+Lead vs SLO.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- TTFT during scale events.
+- Leading inputs: waiting requests, KV usage, and queue time p95.
+- Scale latency: desired → Ready.
+- The first-request penalty after zero.
+- Autoscaler health (`keda_scaler_errors_total`).
+
+Example SLOs: TTFT ≤ 1 s for 99% **including** ramps, new replicas Ready within 5 min for 95% of events, and scale-to-zero first request ≤ 60 s.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"A model at 0 never wakes. Why?"} options={["Bad GPU", "The trigger reads engine /metrics, which don't exist at zero", "Too many replicas", "Wrong PDB"]} answer={1}>
+
+Wake on the activator, interceptor, or EPP queue.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"It scales 10 s late, then overshoots. What's the cause?"} options={["Too few nodes", "The metric lag chain (scrape + rule + poll + sync)", "Spot", "Weights"]} answer={1}>
+
+Push metrics or use router-side signals, with a shorter scrape for trigger series only.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"Who owns zero-to-one vs one-to-N?"} options={["HPA both", "KEDA zero\u2192one; its generated HPA one\u2192N", "Karpenter", "Knative always"]} answer={1}>
+
+One owner per Deployment, and one external-metrics APIService per cluster.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** A KV trigger stopped working after an engine upgrade. Diagnose.
+
+<details>
+<summary>Show answer</summary>
+
+`vllm:gpu_cache_usage_perc` was removed, and `ignoreNullValues` read its absence as 0. Use `vllm:kv_cache_usage_perc`, assert metric names in CI, and alert on `absent()`.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** The first pod after wake melts and TTFT spikes for minutes. What's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+The whole buffered queue got dumped on one replica (thundering herd). Use `activation-scale: 2+`, a router per-pod concurrency cap, and queue-based scaling to N on wake.
+
+</details>
+
+**6. Capacity math.** A tenant sets `maxReplicaCount: 500` on 8-GPU replicas. At $3–10 per GPU-hour, what's the hourly exposure?
+
+<details>
+<summary>Show answer</summary>
+
+500 × 8 = **4,000** GPUs, so **$12,000–$40,000** per hour. That's why scaling objects need RBAC, GitOps, caps, and audit.
+
+</details>
+
+**7. Capacity math.** What does a hot floor of one 8-GPU replica cost in GPU-hours per 30-day month?
+
+<details>
+<summary>Show answer</summary>
+
+8 × 720 = **5,760** GPU-hours. That's the idle price of removing the whole cold-start waterfall for a tier. Buy it for paying tenants, not the long tail.
+
+</details>
+
+**8. Security.** Who should be able to edit ScaledObjects and ClusterTriggerAuthentication?
+
+<details>
+<summary>Show answer</summary>
+
+Tenants get create/update on `scaledobjects` only in their own namespace, through GitOps. The platform owns `ClusterTriggerAuthentication`, and every ScaledObject/HPA change is audit-logged. Also scope `external.metrics.k8s.io` reads, since metric values leak other tenants' traffic.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you'd autoscale an LLM serving pool, including scale-to-zero.
+
+<details>
+<summary>Model answer</summary>
+
+"I scale on leading signals (waiting requests, KV usage, TTFT burn), never CPU or GPU util. KEDA owns zero-to-one, and its HPA owns one-to-N, with the scale-up window set to the measured cold start so loading pods don't stack. At zero there's no engine metrics endpoint, so the activator, interceptor, or router queue wakes the model, with activation scale ≥ 2 and concurrency caps against the herd.
+
+Warm capacity is bought per SLO tier, scale-in drains streams in preStop, and ICE spills to other cells. Because the autoscaler spends GPU-hours (500 × 8-GPU replicas can cost $40,000/hour), scaling objects are RBAC'd, capped, and audited, and the wake path is authenticated."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 28 — Inference autoscaling & scale-to-zero: token-metric HPA/KEDA, warm pools](/lessons/28-inference-autoscaling-scale-to-zero)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/28-inference-autoscaling-scale-to-zero.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

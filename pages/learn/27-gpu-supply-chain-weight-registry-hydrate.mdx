@@ -1,0 +1,221 @@
+---
+title: "27 — GPU supply chain: weight registries, checkpoint lifecycle, cold-start hydrate (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 27 — GPU supply chain: weight registries, checkpoint lifecycle, cold-start hydrate
+
+*Socratic companion to [Lesson 27 — GPU supply chain: weight registries, checkpoint lifecycle, cold-start hydrate](/lessons/27-gpu-supply-chain-weight-registry-hydrate). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:44)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/27-gpu-supply-chain-weight-registry-hydrate-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-27-gpu-supply-chain-weight-registry-hydrate.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/27-gpu-supply-chain-weight-registry-hydrate.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-27-gpu-supply-chain-weight-registry-hydrate.mp4) (3.7 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Walk the cold-start waterfall and give one fix per stage.
+
+<details>
+<summary>Hint</summary>
+
+Node → first token.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Node provision:** warm pool or faster provisioning.
+- **Driver:** baked node images.
+- **Image:** lazy loading works here.
+- **Weights:** cell-local replica + P2P + preheat.
+- **HBM load:** streamed loader with concurrency.
+- **Compile:** persist `torch.compile`/Triton caches keyed by engine+model digest. Otherwise every restart pays +50 s.
+
+</details>
+
+### Q2. A new model rollout causes Node `DiskPressure` evictions. Why?
+
+<details>
+<summary>Hint</summary>
+
+Double-store.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The compressed + unpacked double-store, and old digests never GC'd. Size NVMe for 2× the hot set, set registry + node retention, and use a dedicated imagefs.
+
+</details>
+
+### Q3. Weight load is 10× slower than the storage spec. What are the causes?
+
+<details>
+<summary>Hint</summary>
+
+Single stream.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A single-stream loader, Lustre stripe count 1, or FUSE without parallel download. Use `runai_streamer` with concurrency, `lfs setstripe -c -1`, or GCS FUSE parallel download/file cache.
+
+</details>
+
+### Q4. Half the fleet answers differently. What happened?
+
+<details>
+<summary>Hint</summary>
+
+Mutable refs.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A mutable tag or the HF `main` revision. Pin digests in manifests, and have admission reject tag-only references.
+
+</details>
+
+### Q5. P2P is installed, but origin egress hasn't changed. Why?
+
+<details>
+<summary>Hint</summary>
+
+Peers blocked.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+NetPol/SGs block peers, or the daemon isn't in the mirror config. Allow peer ports node-to-node, verify containerd `hosts.toml`, and alert on the P2P hit ratio.
+
+</details>
+
+### Q6. Which SLIs make up cold-start observability?
+
+<details>
+<summary>Hint</summary>
+
+Waterfall SLIs.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Pod creation → Ready (not `kubelet_pod_start_sli_duration_seconds`, which excludes pulls).
+- Image/artifact pull duration.
+- Engine weight load and startup time.
+- Replication freshness (cells preheated before the traffic shift).
+- Checkpoint commit success.
+
+Example SLOs: p95 cold start ≤ 3 min for a 70B model from an in-cell mirror, 100% of cells preheated before a canary, and 99.9% of checkpoint commits succeed.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"Scale-up takes 20+ min and the registry returns 429/503. What's the fix?"} options={["Bigger origin only", "P2P fan-out + cell-local replica + preheat on promotion", "Lazy loading", "Retry harder"]} answer={1}>
+
+A thundering herd on the origin. Also rate-limit concurrent pulls.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"Random pods cold-start slowly on \"warm\" nodes. Why?"} options={["Bad GPUs", "Kubelet image GC evicted the model artifact", "DNS", "Spot"]} answer={1}>
+
+Tune GC thresholds, pin via a preloader, and track a per-node cache-hit metric.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"Training throughput drops 15\u201330% around saves. What's the fix?"} options={["Save less data", "dcp.async_save, staged to host RAM/NVMe, staggered ranks", "Bigger bucket", "Disable checkpoints"]} answer={1}>
+
+Synchronous checkpointing stalls the gang.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** The checkpoint bucket bill doubles every month. Diagnose and fix.
+
+<details>
+<summary>Show answer</summary>
+
+There's no retention ladder, and incomplete multipart uploads pile up. Add lifecycle rules by `ckpt-class`, abort incomplete MPUs, and promote-then-delete.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** A job can't restore on a different GPU count. What's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+The checkpoint uses a hand-rolled per-rank format. Use DCP resharding, or consolidate at promotion.
+
+</details>
+
+**6. Capacity math.** 100 nodes pull a 140 GB model from one 100 Gb/s origin. How long does it take?
+
+<details>
+<summary>Show answer</summary>
+
+100 × 140 = **14,000** GB = **112,000** Gb. 112,000 ÷ 100 = **1,120** s ≈ **18.7** min, roughly the lesson's "19-minute outage". P2P fan-out brings it back to ~45 s, and preheat-on-promotion takes it off the scale-up path entirely.
+
+</details>
+
+**7. Security.** Explain the `IfNotPresent` credential gap and how to close it.
+
+<details>
+<summary>Show answer</summary>
+
+A pod **without** pull credentials can use a private weight artifact that another tenant's pod already pulled to that node. Close it with dedicated node pools per trust domain (L25) and kubelet credential verification for cached images.
+
+</details>
+
+**8. Security.** Where must signatures be verified?
+
+<details>
+<summary>Show answer</summary>
+
+**At hydrate, not just at push.** Admission (policy-controller / Kyverno `verifyImages`, which also covers ImageVolume refs) checks them, and the preloader re-verifies the digest before marking the cache ready. Replicas, caches, and P2P peers are each new trust boundaries.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how a 70B model gets from training to HBM in a new cell quickly and safely.
+
+<details>
+<summary>Model answer</summary>
+
+"Training saves async, sharded checkpoints with commit markers, and I restore only what committed. Promotion drops optimizer state (checkpoints are 7–8× the serving size), converts, verifies, and signs an OCI weight artifact referenced by digest. Promotion preheats cell-local replicas and node caches via P2P, because 100 nodes × 140 GB from one 100 Gb/s origin takes about 19 minutes, while P2P makes it about 45 seconds.
+
+Pods mount weights read-only and stream them into HBM, and I measure cold start as a waterfall. Signatures are verified at hydrate, and trust-domain node pools close the IfNotPresent credential gap."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 27 — GPU supply chain: weight registries, checkpoint lifecycle, cold-start hydrate](/lessons/27-gpu-supply-chain-weight-registry-hydrate)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/27-gpu-supply-chain-weight-registry-hydrate.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

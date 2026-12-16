@@ -1,0 +1,210 @@
+---
+title: "21 — Inference serving SLOs: TTFT/TPOT/goodput, continuous batching, KV cache (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 21 — Inference serving SLOs: TTFT/TPOT/goodput, continuous batching, KV cache
+
+*Socratic companion to [Lesson 21 — Inference serving SLOs: TTFT/TPOT/goodput, continuous batching, KV cache](/lessons/21-inference-serving-slos-ttft-tpot-kvcache). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:48)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/21-inference-serving-slos-ttft-tpot-kvcache-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-21-inference-serving-slos-ttft-tpot-kvcache.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/21-inference-serving-slos-ttft-tpot-kvcache.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-21-inference-serving-slos-ttft-tpot-kvcache.mp4) (3.7 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. p99 TTFT explodes, but tok/s still looks "fine". Why?
+
+<details>
+<summary>Hint</summary>
+
+Queue + prefill.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The waiting queue or a long-prefill head-of-line block, or static-ish batching. Use continuous batching + chunked prefill, bound the queue, admit on KV, and alert on histograms.
+
+</details>
+
+### Q2. TPOT spikes as concurrency rises. What do you change?
+
+<details>
+<summary>Hint</summary>
+
+Batch width.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+KV pressure, a batch that's too wide, or HBM bandwidth. Lower `max_num_seqs`, add replicas, and check KV util. Don't chase tok/s.
+
+</details>
+
+### Q3. Why is `max_num_seqs` cargo-culting dangerous?
+
+<details>
+<summary>Hint</summary>
+
+Derive it.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+It has to be derived from HBM, the model, max context, and head config, then load-tested. A copied value over-admits (OOM) or under-uses the GPU.
+
+</details>
+
+### Q4. Multi-LoRA serving shows p99 chaos. What's happening?
+
+<details>
+<summary>Hint</summary>
+
+Noisy neighbor.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A hot adapter is a noisy neighbor, and there are cold swaps. Pin hot LoRAs, isolate tenants, and cap concurrent adapters. Multi-LoRA densifies GPUs, but it doesn't repeal noisy-neighbor SLOs.
+
+</details>
+
+### Q5. A training job lands on inference nodes. What's the fix?
+
+<details>
+<summary>Hint</summary>
+
+Lessons 18 and 20.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Inference taints + flavors and a separate CQ (L18, L20). Training gangs and inference SLOs don't share a pool without isolation.
+
+</details>
+
+### Q6. How do you measure ITL correctly, and how do you measure goodput?
+
+<details>
+<summary>Hint</summary>
+
+Weighting + join.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+`vllm:inter_token_latency_seconds` is token-weighted (one sample per gap), while `request_time_per_output_token` is request-weighted, so choose deliberately. Goodput needs a **per-request join** at the router or in logs (TTFT and ITL and E2E). Two histograms can't give you that.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"What does TTFT include?"} options={["Only decode time", "Queue wait + prefill (+ cold start) until the first token", "The whole request", "Gaps between tokens"]} answer={1}>
+
+It's sensitive to long prompts and head-of-line prefill.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"Under burst, the engine OOMs and crashes. What's the cause?"} options={["Too few replicas", "Over-admitting relative to free KV blocks", "Prefix cache", "Edge rate limit"]} answer={1}>
+
+Tighten `--gpu-memory-utilization` / max seqs, and add admission control before the engine.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"Which is the leading indicator before TTFT burns?"} options={["CPU %", "vllm:kv_cache_usage_perc / num_requests_waiting", "Pod count", "Image size"]} answer={1}>
+
+KV seats and the waiting queue lead. Preemptions too.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Goodput collapses while throughput stays high. Explain.
+
+<details>
+<summary>Show answer</summary>
+
+You're counting tokens from requests that timed out or were cancelled. Define goodput under the SLO, shed load, and expose reject counters.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** The edge is wide open and the cluster is burning. What's the fix order?
+
+<details>
+<summary>Show answer</summary>
+
+Armor/WAF + per-tenant QPS at the gateway (L7) **before** KV admission. Edge rate limits stop abuse, and KV admission protects the SLO.
+
+</details>
+
+**6. Capacity math.** Example SLOs: TTFT ≤ 1 s for 99% of chat requests and 99.9% availability, both over 28 days. At 1,000,000 chat requests a day, what's the daily slow-TTFT allowance, and how many unavailable minutes does the window allow?
+
+<details>
+<summary>Show answer</summary>
+
+TTFT: 1,000,000 × 1% = **10,000** requests a day may exceed 1 s. Availability: 28 × 1440 × 0.1% ≈ **40.32** minutes per 28-day window.
+
+</details>
+
+**7. Security.** A finding says the inference SA can `s3:PutObject`. What's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+Training IAM was copied. Split the SAs, and give serving read-only GetObject only (L13, L14). Use RO PVC/CSI mounts and a separate pull Job for hydration.
+
+</details>
+
+**8. Security.** An unsigned vLLM image is running in prod. What's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+Cosign verify at admission, plus digest pins and an SBOM (L12). The engine and CUDA stack are high-value. Sign the vLLM image like you sign the weights.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you'd define and protect an LLM serving SLO.
+
+<details>
+<summary>Model answer</summary>
+
+"I define SLOs on TTFT, which is queue plus prefill, and on inter-token latency, and I report goodput: requests that meet TTFT and ITL and E2E, joined per request. Throughput alone hides timeouts. Continuous batching with chunked prefill keeps long prompts from stalling streams.
+
+Capacity is KV cache in HBM. Free blocks are the seats, so I admit on KV and autoscale on queue depth and KV utilization, never CPU. Serving pools are isolated from training. Weights load read-only through a GetObject-only identity, images are signed and pinned, and the edge rate-limits per tenant."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 21 — Inference serving SLOs: TTFT/TPOT/goodput, continuous batching, KV cache](/lessons/21-inference-serving-slos-ttft-tpot-kvcache)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/21-inference-serving-slos-ttft-tpot-kvcache.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

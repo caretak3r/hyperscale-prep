@@ -1,0 +1,171 @@
+lesson: 23
+title: "GPU observability: DCGM, NCCL tests, roofline capacity planning"
+derived:
+  - value: "16,000"
+    why: "illustrative fleet GPU count"
+  - value: "16"
+    why: "16,000 × 0.1%"
+video:
+  - slide: title
+    heading: "GPU observability: DCGM, NCCL, roofline"
+    sub: "A Socratic walkthrough of Lesson 23"
+    say: >
+      Welcome to Lesson 23. Lessons 18 through 22 built GPU pools, fabric, scheduling and serving. Now: how do you see the silicon? DCGM, NCCL canaries and roofline capacity planning.
+      Four questions, each with a pause.
+  - slide: question
+    q: "What does dcgm-exporter give you that nvidia-smi doesn't, and which join keys matter?"
+    say: >
+      First question. What does dcgm-exporter give you that nvidia-smi doesn't? And which join keys matter?
+    pause: 6
+  - slide: answer
+    heading: "nvidia-smi is a flashlight; DCGM is the smoke detector"
+    bullets:
+      - "nvidia-smi: human snapshot, not a scrape API"
+      - "DCGM: health, diagnostics, continuous fields"
+      - "dcgm-exporter :9400 → Prometheus"
+      - "Join on GPU UUID / MIG UUID; indices lie"
+    say: >
+      nvidia-smi is a human snapshot, a flashlight. Don't SSH-loop it as monitoring. The listed failure is a silent TPOT regression while GPUs looked fine in a once-a-day smi check.
+      DCGM is the cluster GPU manager, with health, diagnostics and continuous fields, and dcgm-exporter on port 9400 feeds Prometheus. That's the smoke detector.
+      Join on GPU UUID or MIG UUID, never on index. Indices lie across reboots.
+  - slide: diagram
+    heading: "GPU → DCGM → Prometheus → ops"
+    caption: "SM · HBM · clocks · ECC · NVLink → dcgm-exporter → XID / throttle / ECC alerts → cordon, drain, RMA · NCCL canaries · roofline"
+    say: >
+      Here's the loop. Silicon exposes SM, HBM, power, clocks, ECC and NVLink state through DCGM.
+      Prometheus scrapes the exporter, and alert rules fire on XID, throttling and ECC.
+      Operators cordon and drain, decide between soft reset and RMA, and feed cell capacity.
+      In parallel, NCCL canaries keep fabric baselines, and a roofline panel turns all of it into capacity.
+  - slide: question
+    q: "Walk an XID page from alert to cordon, drain, and soft reset vs RMA."
+    say: >
+      Second question. Walk an XID page from the alert through cordon and drain, to the soft reset versus RMA decision.
+    pause: 7
+  - slide: answer
+    heading: "Soft reset ≠ RMA"
+    bullets:
+      - "XID alert → cordon → drain → quarantine UUID"
+      - "Same UUID flaps after reboot → hardware: RMA"
+      - "Uncorrectable row remaps: drain + RMA, not reboot loop"
+      - "MIG fault: quarantine the MIG UUID, not the whole node"
+    say: >
+      The XID alert pages. Cordon the node, drain it, and quarantine the GPU UUID.
+      A soft reset may clear a transient fault. But if the same UUID flaps after reboot, it's hardware. Stop the soft reset loop and RMA it.
+      Non-zero uncorrectable remapped rows also mean drain and RMA, not a reboot loop.
+      And if one MIG workload dies while its siblings are fine, that's a partition fault. Quarantine the MIG UUID rather than draining the whole node blindly.
+      One gotcha: the XID field is a gauge of the last XID, so alert on changes, not on the value.
+  - slide: question
+    q: "When do you run NCCL canaries, and how do you read BusBw vs AlgBw?"
+    say: >
+      Third question. When do you run NCCL canaries? And how do you read bus bandwidth versus algorithm bandwidth against a baseline?
+    pause: 6
+  - slide: answer
+    heading: "BusBw is the hardware story"
+    bullets:
+      - "Canaries on node join, after NIC flap, and nightly"
+      - "BusBw = hardware story; AlgBw = app story"
+      - "BusBw 40% of baseline, AlgBw ok-ish → fabric"
+      - "Baseline both per topology"
+    say: >
+      On node join, after a NIC flap or maintenance, and nightly. Not once at cluster birth.
+      BusBw is the hardware story and AlgBw is the app story, so baseline both per topology.
+      The lesson's failure: BusBw at 40% of baseline while AlgBw looks OK-ish. That's fabric congestion, PFC, or a miswired rail. Quarantine the rail, and don't trust AlgBw alone.
+  - slide: question
+    q: "Place prefill and decode on a roofline, and define cell capacity."
+    say: >
+      Last question. Place prefill and decode on a roofline. And define cell capacity in terms of four resources.
+    pause: 6
+  - slide: answer
+    heading: "The minimum wins"
+    bullets:
+      - "Ridge point = peak FLOPs / peak HBM BW"
+      - "Prefill → compute roof; decode → HBM roof"
+      - "Don't size decode on SM util"
+      - "Cell capacity = min(FLOPs, HBM BW, fabric, KV seats)"
+    say: >
+      The ridge point is peak FLOPs divided by peak HBM bandwidth. Left of it you're memory-bound, right of it compute-bound.
+      Prefill sits toward the compute roof, and decode toward the HBM roof. So low SM utilization on decode is expected, and you don't size both on SM util. If decode SM is low and TPOT burns, check HBM and KV seats.
+      Cell capacity is the minimum of FLOPs, HBM bandwidth, fabric and KV seats. The minimum wins.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Join on GPU UUID; indices lie"
+      - "XID → cordon → drain → quarantine; soft reset ≠ RMA"
+      - "Canaries on join, after NIC flap, and nightly"
+      - "Cell capacity = min of four resources"
+      - ":9400 is sensitive: NetPol the scrape path"
+    say: >
+      Soundbites.
+      Join on GPU UUID. Indices lie across reboots.
+      XID page, cordon, drain, quarantine. Soft reset is not RMA.
+      Canaries on join, after NIC flap, and nightly.
+      Cell capacity is the minimum of FLOPs, HBM bandwidth, fabric and KV seats.
+      And port 9400 is sensitive, so NetworkPolicy the scrape path and ban PII labels.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Prometheus OOMs and the bills are huge after you add DCGM. Why?"
+    hint: "Cardinality."
+    answer: |
+      High-cardinality pod/tenant labels on DCGM. Labeldrop, hash digests, and keep user IDs out of metrics.
+  - q: "The prefill pool shows \"underutilized\" SMs, yet TTFT burns. What's going on?"
+    hint: "Lesson 22."
+    answer: |
+      Prefill is waiting on KV transfer or the router (L22). Stitch in the PD metrics, and don't scale only on SM util.
+  - q: "NCCL init hangs after NIC maintenance. What do you do?"
+    hint: "Canary on reclaim."
+    answer: |
+      The `NCCL_IB_HCA` or GDR path is wrong. Run a canary on reclaim, pin the HCA, and check topology (L19).
+  - q: "How do you turn DCGM metrics into SLIs?"
+    hint: "Causes, not SLIs."
+    answer: |
+      DCGM metrics are mostly **causes**. Promote a few to fleet SLIs: healthy schedulable GPUs vs reserve, XID rate (use `changes()` on the last-XID gauge, or `DCGM_EXP_XID_ERRORS_TOTAL`), memory health (row remap failures), throttling, and NCCL busBW vs baseline. Keep the rest for diagnosis.
+  - q: "What's the dcgm-exporter 4.9.0 upgrade gotcha?"
+    hint: "Bitmask fields."
+    answer: |
+      Metric renames, plus 4.9.0 rejects raw bitmask fields such as clock-event reasons. Move throttle alerts to `DCGM_EXP_CLOCK_EVENTS_TOTAL` before upgrading. Throttling shows up as a TPOT regression on "healthy" GPUs.
+  - q: "How do you stitch one operator narrative across layers?"
+    hint: "Silicon → fabric → SLO."
+    answer: |
+      Silicon (DCGM) + fabric (NCCL canaries) + TTFT/TPOT + PD transfer/MoE metrics, joined on UUID/node/pool, give one burn-rate story from a hardware fault to user impact.
+quiz:
+  - kind: mc
+    q: "\"Pages on random nodes nightly\". What's missing?"
+    options: ["More dashboards", "A remediation loop: cordon + drain automation, quarantine UUID, RMA policy", "nvidia-smi cron", "Bigger Prometheus"]
+    answer: 1
+    explain: "XID/ECC alerts with no remediation loop just page people."
+  - kind: mc
+    q: "Which metric is a *gauge of the last XID*?"
+    options: ["DCGM_EXP_XID_ERRORS_TOTAL", "DCGM_FI_DEV_XID_ERRORS", "DCGM_EXP_CLOCK_EVENTS_TOTAL", "DCGM_FI_DEV_ROW_REMAP_FAILURE"]
+    answer: 1
+    explain: "Use `changes()` on it, or enable the per-XID counter."
+  - kind: mc
+    q: "Decode shows low SM util and TPOT is burning. What do you check?"
+    options: ["Add more FLOPs", "HBM/KV seats: decode is memory-bandwidth-bound", "NCCL AlgBw", "Prefill queue"]
+    answer: 1
+    explain: "Low SM is expected for decode. Look at KV exhaustion (L21)."
+  - kind: scenario
+    q: "BusBw is 40% of baseline, but AlgBw is \"ok-ish\". Diagnose."
+    answer: |
+      Fabric congestion, PFC, or a miswired rail. Compare against the BusBw baseline, quarantine the rail, and don't trust AlgBw alone.
+  - kind: scenario
+    q: "A canary Job mounts prod weights and uses `train-sa`. What's wrong, and what's the fix?"
+    answer: |
+      A copied serving template plus a convenience SA. Use separate `nccl-canary`/`dcgm-exporter` SAs, no weight mounts on diagnostics, and a VAP that denies the training SA on obs pods.
+  - kind: capacity
+    q: "Example SLO: under 0.1% of GPUs with uncorrectable row remaps outstanding for more than 24 h. How many can a 16,000-GPU fleet carry?"
+    answer: |
+      16,000 × 0.1% = **16** GPUs. Past that, the drain/RMA pipeline is too slow, and bad memory keeps serving traffic.
+  - kind: security
+    q: "Who should be able to scrape `:9400`?"
+    answer: |
+      Only Prometheus or the metrics namespace, via NetPol. Deny training and app namespaces, and optionally use mTLS (L9, L10). DCGM reveals utilization, SKUs, and sometimes pod/model labels.
+  - kind: security
+    q: "What label hygiene does GPU telemetry need?"
+    answer: |
+      No user IDs, prompt hashes, or raw model names. Use pool + short digest + UUID, and aggregate tenant labels behind ACLed systems rather than public Grafana.
+explain_back:
+  prompt: "Explain your GPU observability loop, from silicon to capacity plan."
+  answer: |
+    "dcgm-exporter runs on every GPU node, and I join on GPU and MIG UUID. XID, ECC/row-remap, and throttle alerts drive cordon, drain, and quarantine, then soft reset or RMA if the UUID flaps. NCCL all_reduce canaries run on join, after NIC changes, and nightly, and I compare BusBw to a per-topology baseline.
+
+    For capacity I use the roofline. Prefill is compute-bound and decode is HBM-bound, so cell capacity is the minimum of FLOPs, HBM bandwidth, fabric, and KV seats. Port 9400 is NetPol'd, labels carry no PII, and canaries use their own SAs with no weight mounts."

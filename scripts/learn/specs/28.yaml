@@ -1,0 +1,183 @@
+lesson: 28
+title: "Inference autoscaling & scale-to-zero: token-metric HPA/KEDA, warm pools"
+derived:
+  - value: "4,000"
+    why: "500 replicas × 8 GPUs"
+  - value: "12,000"
+    why: "4,000 GPUs × $3/GPU-hour"
+  - value: "40,000"
+    why: "4,000 GPUs × $10/GPU-hour"
+  - value: "5,760"
+    why: "1 replica × 8 GPUs × 720 h hot floor per month"
+  - value: "720"
+    why: "30 days × 24 h"
+video:
+  - slide: title
+    heading: "Inference autoscaling & scale-to-zero"
+    sub: "A Socratic walkthrough of Lesson 28"
+    say: >
+      Welcome to Lesson 28. Lesson 21 said autoscale on queue depth and KV utilization, not CPU, in one paragraph. This is the long version, where the interviewer keeps asking, and then what happens?
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why are GPU util and CPU bad LLM scaling triggers, and what do you scale on?"
+    say: >
+      First question. Why are GPU utilization and CPU bad scaling triggers for an LLM server? What do you scale on instead?
+    pause: 6
+  - slide: answer
+    heading: "GPU util is a dashboard, not a trigger"
+    bullets:
+      - "CPU: tokenizer / HTTP threads, barely moves"
+      - "GPU util: 100% at 2 streams and at 200"
+      - "Scale on queue (num_requests_waiting), KV, TTFT burn"
+      - "gpu_cache_usage_perc removed: use kv_cache_usage_perc"
+    say: >
+      CPU measures tokenizer and HTTP threads. It barely moves with load, so you never scale.
+      GPU utilization reads 100% at 2 streams and at 200. It's a dashboard, not a trigger. The failure is GPU util at 100%, the HPA idle, and TTFT p95 at 4 times the SLO.
+      Scale on requests waiting, KV cache usage and TTFT burn.
+      And watch metric names. vLLM removed GPU cache usage percent, and KV cache usage percent replaced it. A trigger that ignores null values reads the missing metric as zero and silently stops working. Assert metric names in CI, and alert on absent.
+  - slide: diagram
+    heading: "Demand → autoscaler → Pending → node provisioner → cold start → Ready → router"
+    caption: "HPA / KEDA / Knative KPA / LLM-aware router · wake signal from outside at zero · GPU node launch · driver · image + weights · warm-capacity ladder"
+    say: >
+      Here's the loop. A demand signal feeds one of four autoscaler planes: the HPA, KEDA, Knative's KPA, or an LLM-aware router.
+      New replicas go Pending, the node provisioner launches GPU nodes, and then comes the cold-start waterfall: driver readiness, image and weight hydrate, load, warm-up, Ready. Only then does the router send traffic.
+      A warm-capacity ladder shortcuts parts of that waterfall, and scale-down has its own safety rules.
+  - slide: question
+    q: "A model is at zero replicas and a request arrives. Walk the wake path."
+    say: >
+      Second question. A model is scaled to zero and a request arrives. Walk the wake path. What signal fires, and why can't it be the engine's requests-waiting metric?
+    pause: 7
+  - slide: answer
+    heading: "At zero there's no /metrics"
+    bullets:
+      - "Wake from what's holding the request"
+      - "Knative activator / KEDA interceptor / EPP queue"
+      - "First pod melts? activation-scale 2+, concurrency cap"
+      - "Scale-to-zero has its own SLO: first request ≤ 60 s"
+    say: >
+      At zero replicas there's no engine and no metrics endpoint, so a trigger on engine metrics never fires. The model never wakes.
+      The wake signal has to come from whatever is holding the request: the Knative activator, the KEDA HTTP interceptor, or the router's EPP queue.
+      Then watch the thundering herd. Dumping the whole buffered queue on the first replica melts it. Use an activation scale of 2 or more, a per-pod concurrency cap at the router, and queue-based scaling straight to N.
+      Scale-to-zero pays its cold start from someone's TTFT budget, so give it its own labeled SLO, like the first request after idle completing within 60 seconds.
+  - slide: question
+    q: "Replicas oscillate 4 → 9 → 4. Why, and what are the fixes?"
+    say: >
+      Third question. Your pool keeps overshooting and flapping, 4 replicas to 9 and back to 4. Explain the HPA math, and give fixes.
+    pause: 6
+  - slide: answer
+    heading: "Stabilization window ≈ cold start"
+    bullets:
+      - "Loading pods don't absorb load, but count as replicas"
+      - "Window shorter than cold start → stacks replicas"
+      - "scaleUp.stabilizationWindowSeconds ≈ cold start"
+      - "scalingModifiers: demand minus pending; slower scale-down"
+    say: >
+      The external average-value metric divides demand across replicas, but loading pods don't absorb load yet. With a scale-up window shorter than cold start, the HPA sees demand unchanged and keeps adding replicas that are still loading weights. Then they all come up and it scales back down.
+      Set the scale-up stabilization window to your measured cold start. Use scaling modifiers to subtract pending capacity from demand, and slow down scale-down.
+      Also, KEDA owns zero to one, and the HPA it generates owns one to N. One owner per deployment.
+  - slide: question
+    q: "How can a careless tenant make the autoscaler spend GPUs?"
+    say: >
+      Last question. The autoscaler is a spend API. How can an attacker or careless tenant make it spend GPUs, and what stops each?
+    pause: 6
+  - slide: answer
+    heading: "An autoscaler is an API that spends GPU-hours"
+    bullets:
+      - "maxReplicaCount 500 × 8 GPUs = 4,000 GPUs"
+      - "At $3–10/GPU-hour: $12,000–$40,000 per hour"
+      - "RBAC: tenants edit ScaledObjects only via GitOps"
+      - "Authenticate the wake path; cap replicas; audit"
+    say: >
+      Anyone with edit on a ScaledObject can set max replicas to 500. On 8-GPU replicas that's 4,000 GPUs. At 3 to 10 dollars per GPU-hour, that's 12,000 to 40,000 dollars an hour. Cost DoS is as real as any data-plane exploit.
+      So tenants edit scaling objects only in their own namespace through GitOps, and the platform owns trigger authentication. Audit every change.
+      Unauthenticated requests to a zero-scaled model also buy GPUs, so authenticate the wake path.
+      And cap it in several places: replica maximums, namespace quota, node pool limits. Every scale-out also mints new hydrates, so signatures still apply.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "GPU util is a dashboard, not a trigger"
+      - "At zero, the wake signal comes from what holds the request"
+      - "Scale-up window ≈ measured cold start"
+      - "PDBs don't protect streams from scale-in; preStop does"
+      - "Autoscalers spend GPU-hours: cap and authenticate"
+    say: >
+      Soundbites.
+      GPU util is a dashboard, not a trigger.
+      At zero there's no metrics endpoint, so the wake signal comes from whatever holds the request.
+      Set the scale-up window to your measured cold start.
+      PDBs don't protect streams from HPA scale-in. The preStop drain does.
+      And an autoscaler is an API that spends GPU-hours, so cap it and authenticate the wake path.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Pods are Pending for 20+ min with `InsufficientInstanceCapacity`. What do you do?"
+    hint: "ICE."
+    answer: |
+      GPU ICE with a NodePool that's too narrow. Widen the families/zones, keep a reservation-backed floor, spill to another cell (L24), and alert on `karpenter_cloudprovider_errors_total`.
+  - q: "Pods are Ready, but the first requests time out. Why?"
+    hint: "Readiness semantics."
+    answer: |
+      Readiness means the port is open before weights or graphs have loaded. Use readiness that generates a token, a `startupProbe` budget, and warm-up before Ready.
+  - q: "`startupProbe` kills pods during cold hydrate in a loop. What's the fix?"
+    hint: "Budget math."
+    answer: |
+      Make `failureThreshold × periodSeconds` ≥ p99 cold start, and fix the hydrate (L27).
+  - q: "Users see truncated streams at scale-in. Why?"
+    hint: "PDB."
+    answer: |
+      Pods are deleted with generations in flight, and PDBs don't cover HPA scale-in. Add a `preStop` drain until `num_requests_running == 0`, a longer termination grace period, and slower scale-down.
+  - q: "What's the warm-capacity ladder?"
+    hint: "Per SLO tier."
+    answer: |
+      Warm capacity is bought per SLO tier: hot floors (running replicas) for paying tenants, placeholder-warmed nodes for bursts, which skip node launch and driver, and zero for the long tail. Each rung removes cold-start bars at an idle cost.
+  - q: "Which SLIs govern autoscaling?"
+    hint: "Lead vs SLO."
+    answer: |
+      - TTFT during scale events.
+      - Leading inputs: waiting requests, KV usage, and queue time p95.
+      - Scale latency: desired → Ready.
+      - The first-request penalty after zero.
+      - Autoscaler health (`keda_scaler_errors_total`).
+
+      Example SLOs: TTFT ≤ 1 s for 99% **including** ramps, new replicas Ready within 5 min for 95% of events, and scale-to-zero first request ≤ 60 s.
+quiz:
+  - kind: mc
+    q: "A model at 0 never wakes. Why?"
+    options: ["Bad GPU", "The trigger reads engine /metrics, which don't exist at zero", "Too many replicas", "Wrong PDB"]
+    answer: 1
+    explain: "Wake on the activator, interceptor, or EPP queue."
+  - kind: mc
+    q: "It scales 10 s late, then overshoots. What's the cause?"
+    options: ["Too few nodes", "The metric lag chain (scrape + rule + poll + sync)", "Spot", "Weights"]
+    answer: 1
+    explain: "Push metrics or use router-side signals, with a shorter scrape for trigger series only."
+  - kind: mc
+    q: "Who owns zero-to-one vs one-to-N?"
+    options: ["HPA both", "KEDA zero→one; its generated HPA one→N", "Karpenter", "Knative always"]
+    answer: 1
+    explain: "One owner per Deployment, and one external-metrics APIService per cluster."
+  - kind: scenario
+    q: "A KV trigger stopped working after an engine upgrade. Diagnose."
+    answer: |
+      `vllm:gpu_cache_usage_perc` was removed, and `ignoreNullValues` read its absence as 0. Use `vllm:kv_cache_usage_perc`, assert metric names in CI, and alert on `absent()`.
+  - kind: scenario
+    q: "The first pod after wake melts and TTFT spikes for minutes. What's the fix?"
+    answer: |
+      The whole buffered queue got dumped on one replica (thundering herd). Use `activation-scale: 2+`, a router per-pod concurrency cap, and queue-based scaling to N on wake.
+  - kind: capacity
+    q: "A tenant sets `maxReplicaCount: 500` on 8-GPU replicas. At $3–10 per GPU-hour, what's the hourly exposure?"
+    answer: |
+      500 × 8 = **4,000** GPUs, so **$12,000–$40,000** per hour. That's why scaling objects need RBAC, GitOps, caps, and audit.
+  - kind: capacity
+    q: "What does a hot floor of one 8-GPU replica cost in GPU-hours per 30-day month?"
+    answer: |
+      8 × 720 = **5,760** GPU-hours. That's the idle price of removing the whole cold-start waterfall for a tier. Buy it for paying tenants, not the long tail.
+  - kind: security
+    q: "Who should be able to edit ScaledObjects and ClusterTriggerAuthentication?"
+    answer: |
+      Tenants get create/update on `scaledobjects` only in their own namespace, through GitOps. The platform owns `ClusterTriggerAuthentication`, and every ScaledObject/HPA change is audit-logged. Also scope `external.metrics.k8s.io` reads, since metric values leak other tenants' traffic.
+explain_back:
+  prompt: "Explain how you'd autoscale an LLM serving pool, including scale-to-zero."
+  answer: |
+    "I scale on leading signals (waiting requests, KV usage, TTFT burn), never CPU or GPU util. KEDA owns zero-to-one, and its HPA owns one-to-N, with the scale-up window set to the measured cold start so loading pods don't stack. At zero there's no engine metrics endpoint, so the activator, interceptor, or router queue wakes the model, with activation scale ≥ 2 and concurrency caps against the herd.
+
+    Warm capacity is bought per SLO tier, scale-in drains streams in preStop, and ICE spills to other cells. Because the autoscaler spends GPU-hours (500 × 8-GPU replicas can cost $40,000/hour), scaling objects are RBAC'd, capped, and audited, and the wake path is authenticated."

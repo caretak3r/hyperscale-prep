@@ -1,0 +1,172 @@
+lesson: 22
+title: "Prefill/decode disaggregation & MoE serving topology"
+derived:
+  - value: "2,000,000"
+    why: "illustrative KV transfers per day"
+  - value: "200"
+    why: "2,000,000 × 0.01%"
+video:
+  - slide: title
+    heading: "Prefill/decode disaggregation & MoE"
+    sub: "A Socratic walkthrough of Lesson 22"
+    say: >
+      Welcome to Lesson 22. Lesson 21 defined TTFT, TPOT and KV cache as capacity. Now we split the serving engine: prefill and decode on separate pools, KV moving between them over RDMA, and mixture-of-experts topology on the fleet.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why do co-located prefill and decode fight, and how does that create TTFT vs TPOT tension?"
+    say: >
+      First question. Why do co-located prefill and decode fight each other? And how does that create tension between TTFT and TPOT?
+    pause: 7
+  - slide: answer
+    heading: "One HBM wallet, two appetites"
+    bullets:
+      - "Prefill: compute (SM)-bound, owns TTFT"
+      - "Decode: memory-bandwidth-bound, owns TPOT"
+      - "Prefill bursts steal SM/HBM → TPOT spikes"
+      - "Decode keeps HBM full → prefill queues, TTFT climbs"
+    say: >
+      Prefill is compute-bound. It wants a fat batch of prompt tokens and lots of FLOPs, and it owns TTFT.
+      Decode is memory-bandwidth-bound. It wants many concurrent sequences holding KV seats, and it owns TPOT.
+      Put them on the same GPU and they share one HBM wallet. Prefill bursts steal SMs and bandwidth, so in-flight decode TPOT spikes. Decode keeps HBM full, so prefill queues and TTFT climbs.
+      The listed failure is TTFT fine when co-located, but TPOT dying under load.
+  - slide: diagram
+    heading: "Gateway → Prefill → KV over RDMA → Decode"
+    caption: "PD router picks a pair · prefill pool (TTFT) · KV transfer via RDMA / NVLink (Mooncake / NIXL) · decode pool (TPOT, KV seats) · MoE EP all-to-all"
+    say: >
+      Here's the disaggregated path. The gateway handles auth and rate limits, then a PD router picks a prefill and decode pair.
+      Prefill workers compute the prompt and produce short-lived KV.
+      That KV moves over RDMA or NVLink, with Mooncake or NIXL, to decode workers, whose KV seats are the capacity.
+      Mixture-of-experts adds expert parallel dispatch and combine, which is all-to-all traffic on the RDMA fabric.
+  - slide: question
+    q: "What are the moving parts of PD disaggregation, and how do you size each?"
+    say: >
+      Second question. What are the moving parts of prefill decode disaggregation, and how do you size each one?
+    pause: 6
+  - slide: answer
+    heading: "Two pools + a KV transfer budget"
+    bullets:
+      - "Prefill: scale on queue / TTFT"
+      - "Decode: scale on KV util"
+      - "KV handoff latency is part of TTFT"
+      - "Transfer stall → timeout, recompute, or failover"
+    say: >
+      Two pools plus a KV transfer budget, each sized on its own signal. A dual HPA scales prefill on its queue or TTFT, and decode on KV utilization.
+      If prefill is under-provisioned, or the router is imbalanced, decode starves on empty batches.
+      And KV handoff latency is part of TTFT. If transfer p99 eats the budget, TTFT regresses after you disaggregate. Use same-rail placement, measure the handoff histogram, and on a stall, time out and recompute or fail over. RDMA flaps are SLO pages.
+      If the fabric can't carry KV, don't disaggregate for the résumé.
+  - slide: question
+    q: "How do you express MoE capacity, and what causes expert hotspots?"
+    say: >
+      Third question. How do you express mixture-of-experts capacity? And what causes expert hotspots?
+    pause: 6
+  - slide: answer
+    heading: "Active experts × seats, not GPU count"
+    bullets:
+      - "MoE capacity = active experts × seats"
+      - "Imbalanced routing / cold experts → TPOT skew"
+      - "EPLB; admit on hot-expert queue; widen EP carefully"
+      - "Prefill EP ≠ decode EP: don't mix on one island"
+    say: >
+      MoE capacity is active experts times seats, not GPU count vanity.
+      Imbalanced routing or cold experts create hotspots, which show up as TPOT skew across decode ranks. Use the expert-parallel load balancer, admit on the hot-expert queue, and widen expert parallelism carefully.
+      And prefill EP and decode EP are different shapes, so don't mix them on one island. MoE all-to-all congestion usually means the EP fabric is shared with training, or on the wrong NIC.
+  - slide: question
+    q: "Which security controls are specific to PD and MoE paths?"
+    say: >
+      Last question. Disaggregation multiplies trust boundaries. Which security controls are specific to prefill, decode and expert paths?
+    pause: 6
+  - slide: answer
+    heading: "Disaggregation multiplies trust boundaries"
+    bullets:
+      - "Separate SAs: prefill-readonly, decode-readonly, expert-readonly"
+      - "RO weight mounts; no PutObject on any serve SA"
+      - "Sign both role images; digest-pin expert pods"
+      - "NetPol the RDMA CIDR: allow only P↔D + edge"
+    say: >
+      Every role hydrates weights, speaks on an RDMA fabric and sits near customer traffic.
+      Separate service accounts per role, all read-only, and never PutObject on any serving SA.
+      Sign both role images, and digest-pin the expert pods too. The failure is an unsigned decode image scaled out because only prefill was verified.
+      And put NetworkPolicy on the RDMA CIDR. Default deny, allowing only prefill to decode and the edge. Expert all-to-all is not the public internet, and an open policy lets prefill move laterally into training.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Co-located prefill + decode share one HBM wallet"
+      - "Disagg = two pools + a KV transfer budget"
+      - "KV handoff latency is part of TTFT"
+      - "MoE capacity is active experts × seats"
+      - "If the fabric can't carry KV, don't disaggregate"
+    say: >
+      Soundbites.
+      Co-located prefill and decode share one HBM wallet, so TTFT and TPOT will fight.
+      Disaggregation is two pools plus a KV transfer budget, each sized on its own signal.
+      KV handoff latency is part of TTFT.
+      MoE capacity is active experts times seats.
+      And if the fabric can't carry KV, don't disaggregate for the résumé.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Streams hang because KV transfer stalls. What are the likely causes?"
+    hint: "Lesson 19."
+    answer: |
+      An RDMA flap, the wrong NIC, or no GPUDirect. Pin the IB device, use topology affinity (L19), and on timeout, recompute or fail over.
+  - q: "When would you recompute KV rather than transfer it?"
+    hint: "Transfer cost vs budget."
+    answer: |
+      When the transfer would cost more of the TTFT budget than re-prefilling: short prompts, a stalled or flapping fabric, or a pair on different rails. Recompute is also the fallback on transfer timeout.
+  - q: "Prefill and decode got co-scheduled on the same node. Why?"
+    hint: "Flavors."
+    answer: |
+      Missing taints or a shared flavor. Use separate ResourceFlavors + taints, plus admission checks. Training gangs, prefill, and decode get three flavors and three NetPol stories.
+  - q: "A weight pull fails on only one role. Where do you look?"
+    hint: "Per-role WI."
+    answer: |
+      That role's SA is missing GetObject, or its WI binding is wrong. Use per-role WI, audit it, and let a pull Job hydrate a RO PVC.
+  - q: "How does disaggregation split the SLO?"
+    hint: "Two pools + handoff."
+    answer: |
+      Prefill owns TTFT, decode owns ITL, and the KV handoff sits in between, each with its own SLI (prefill time, inter-token latency, and NIXL transfer time/failures). Example SLOs: TTFT ≤ 1 s for 99%, ITL ≤ 50 ms for 99% of gaps, KV transfer p99 ≤ 10% of the TTFT budget, and < 0.01% of transfers failing. The customer SLA is unchanged, but the internal budget is split.
+  - q: "Both pools are burning with the edge wide open. What comes first?"
+    hint: "Lesson 7."
+    answer: |
+      Armor/WAF + per-tenant QPS at the gateway (L7), **before** PD admission.
+quiz:
+  - kind: mc
+    q: "Which phase is memory-bandwidth-bound and owns TPOT?"
+    options: ["Prefill", "Decode", "KV transfer", "Routing"]
+    answer: 1
+    explain: "Prefill is compute (SM)-bound and owns TTFT."
+  - kind: mc
+    q: "TTFT regresses after you disaggregate. What's the likely cause?"
+    options: ["Too many decode pods", "KV transfer p99 ate the TTFT budget", "MoE imbalance", "Wrong SA"]
+    answer: 1
+    explain: "Use same-rail placement, Mooncake locality, and measure the handoff histogram."
+  - kind: mc
+    q: "What should the dual HPA scale on?"
+    options: ["CPU for both", "Prefill on queue/TTFT, decode on KV util", "Decode on TTFT, prefill on KV", "GPU count"]
+    answer: 1
+    explain: "Each pool is sized on its own signal."
+  - kind: scenario
+    q: "Decode batches are empty after the split. Diagnose."
+    answer: |
+      Prefill is under-provisioned or the router is imbalanced. Scale prefill on queue/TTFT and use sticky PD pairs.
+  - kind: scenario
+    q: "MoE all-to-all congestion appears during training bursts. What's the fix?"
+    answer: |
+      The EP fabric is shared with training, or traffic is on the wrong NIC. Use a dedicated RDMA CIDR with NetPol, and isolate training gangs (L20).
+  - kind: capacity
+    q: "Example SLOs: KV transfer p99 ≤ 10% of a 1 s TTFT budget, and < 0.01% of transfers failing. What's the transfer p99 ceiling, and how many failures a day are allowed at 2,000,000 transfers?"
+    answer: |
+      Transfer p99 ≤ 1 s × 10% = **100 ms**. Failures: 2,000,000 × 0.01% = **200** a day. Above that, the fabric is spending prefill's TTFT budget and you should consider recompute or failover.
+  - kind: security
+    q: "Prefill moved laterally into training. What failed?"
+    answer: |
+      NetPol was too open. Default-deny, and allow only the P↔D RDMA CIDR + edge (L9, L14).
+  - kind: security
+    q: "Should a single shared `inference` SA serve prefill, decode, and experts?"
+    answer: |
+      No. Use separate `prefill-readonly` / `decode-readonly` / `expert-readonly` SAs with GetObject-only WI, and **no PutObject** on any serving SA (L13). Never put the training SA on serving pods.
+explain_back:
+  prompt: "Explain when and how you'd disaggregate prefill and decode."
+  answer: |
+    "Co-located prefill and decode share one HBM wallet. Compute-bound prefill bursts spike TPOT, and memory-bound decode keeps prefill queued. Disaggregation gives two pools plus a KV transfer budget. Prefill scales on queue/TTFT and decode on KV utilization, and the KV handoff over RDMA counts toward TTFT, so it needs same-rail placement and a recompute fallback. If the fabric can't carry KV, I don't do it.
+
+    MoE capacity is active experts × seats, balanced with EPLB. Each role gets its own read-only SA and signed image, and NetPol restricts the RDMA CIDR to prefill↔decode."

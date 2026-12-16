@@ -1,0 +1,223 @@
+---
+title: "29 — Training reliability at scale: checkpoint/restart, elastic, stragglers (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 29 — Training reliability at scale: checkpoint/restart, elastic, stragglers
+
+*Socratic companion to [Lesson 29 — Training reliability at scale: checkpoint/restart, elastic, stragglers](/lessons/29-training-reliability-checkpoint-elastic). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:54)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/29-training-reliability-checkpoint-elastic-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-29-training-reliability-checkpoint-elastic.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/29-training-reliability-checkpoint-elastic.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-29-training-reliability-checkpoint-elastic.mp4) (3.7 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Walk an async DCP checkpoint. What blocks the GPUs, and what makes it "committed"?
+
+<details>
+<summary>Hint</summary>
+
+Stage, upload, commit.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Only the staging copy (device → pinned host RAM) blocks training. Upload happens in the background. It's committed when `.metadata` + manifest + a `COMMITTED` marker exist, and only then does the `latest` pointer flip, after verification. Starting a second save before the first finishes doubles pinned RAM and can OOM-kill the trainer, so keep one save in flight and wait on the future.
+
+</details>
+
+### Q2. The loss jumped right after resume. What wasn't checkpointed?
+
+<details>
+<summary>Hint</summary>
+
+Optimizer-side state.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The LR scheduler, `global_step`, or grad scaler, so warm-up re-ran. Checkpoint the scheduler + step, and add a resume-equivalence test in CI.
+
+</details>
+
+### Q3. There's duplicated or skipped data after resume. Why?
+
+<details>
+<summary>Hint</summary>
+
+World size.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The dataloader position wasn't saved, or the elastic world size changed the per-rank shards. Use `StatefulDataLoader` state and a global-sample-index sampler, and hold world size fixed (MIN=MAX).
+
+</details>
+
+### Q4. The process hangs forever after XID 79 while pods stay Running. Why?
+
+<details>
+<summary>Hint</summary>
+
+Watchdog stuck.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The watchdog thread is stuck in a CUDA call on a dead GPU. Set `TORCH_NCCL_ENABLE_MONITORING=1` with a heartbeat timeout, and have NPD apply a `NoExecute` taint for fatal XIDs.
+
+</details>
+
+### Q5. `503 SlowDown` when writing checkpoints at scale. What's the fix?
+
+<details>
+<summary>Hint</summary>
+
+Prefixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+All ranks are writing under one object-store prefix. Use hash-prefixed keys, an NVMe tier and then upload, staggered uploads, and Lustre striping.
+
+</details>
+
+### Q6. Which SLIs replace "pod Running" for training?
+
+<details>
+<summary>Hint</summary>
+
+Goodput, age, recovery.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Job goodput:** committed progress ÷ GPU time held, with redone steps subtracted.
+- **Checkpoint age:** the RPO of the run.
+- Time to recover.
+- Hang detection: steps/min at zero while pods are Running.
+- Failure classification (infra vs user).
+
+Example SLOs: weekly goodput ≥ 90%, checkpoint age ≤ 30 min for 99% of minutes, and recovery ≤ 20 min p95.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"The job restarts and lands on the same bad node until `maxRestarts` is exhausted. What's the fix?"} options={["Raise maxRestarts", "Taint-on-detect before restart + BlockingRecreate + pre-flight diag", "Disable restarts", "Bigger timeout"]} answer={1}>
+
+The restart raced the cordon while the node was still Ready.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"Where does the default 10-minute NCCL hang timeout come from?"} options={["NCCL_TIMEOUT env var", "The process-group timeout (default 10 min)", "Kubelet", "JobSet"]} answer={1}>
+
+There's no NCCL_TIMEOUT env var. Lower `timeout=` to 2–5 min.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"Every node join/leave restarts all 4,096 GPUs. Why?"} options={["A bug in NCCL", "torchrun elastic semantics: a membership change means a global restart", "Spot", "Kueue"]} answer={1}>
+
+Don't run elastic MIN below MAX for pretraining. Batch replacements at checkpoint boundaries.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Resume picked a broken checkpoint with missing shards. Why, and what's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+A crash during async upload, and resume chose the "highest step". Use a commit protocol (`.metadata` + manifest + `COMMITTED`), and flip `latest` only after verification.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** Checkpoint interval "felt right", but ETTR is 0.6 at 16k GPUs. What's wrong?
+
+<details>
+<summary>Show answer</summary>
+
+A synchronous 5 min δ with R ≈ 15 min. Go async with plan caching (δ ~10 s), recompute τ with Young/Daly from the live r_f, and use spares + in-job restart to shrink R.
+
+</details>
+
+**6. Capacity math.** From the lesson's table at 4,096 GPUs (MTTF 7.2 h), compare δ = 5 min / R = 15 min with δ = 10 s / R = 3 min.
+
+<details>
+<summary>Show answer</summary>
+
+- **δ = 5 min, R = 15 min:** τ ≈ 66 min, waste 18.7%, ETTR ~0.81.
+- **δ = 10 s, R = 3 min:** τ ≈ 12 min, waste 3.5%, ETTR ~0.97.
+
+Once δ is small, R dominates.
+
+</details>
+
+**7. Capacity math.** Example SLO: checkpoint age ≤ 30 min for 99% of minutes. How many minutes per week may it exceed 30 min?
+
+<details>
+<summary>Show answer</summary>
+
+A week is **10,080** minutes, × 1% ≈ **100.8** minutes. A single long upload stall or failed save chain can burn that, so alert on checkpoint age itself.
+
+</details>
+
+**8. Security.** Name three ways an attacker with write access to the checkpoint bucket can hurt the run, and the controls that stop them.
+
+<details>
+<summary>Show answer</summary>
+
+- Poisoning weights or optimizer moments so a backdoor survives training.
+- Planting a pickle that runs code on the next resume.
+- Stealing weights + optimizer state to keep training a copy.
+
+Controls: per-job prefix-scoped write identity, KMS, a signed hash manifest, verify-before-load, and safe (non-pickle) formats.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you keep a 4,096-GPU training run productive for weeks.
+
+<details>
+<summary>Model answer</summary>
+
+"MTTF falls as one over N, about 7.2 hours at 4,096 GPUs, so checkpoint cadence comes from Young: the square root of 2δM. Async sharded saves cut δ to about ten seconds, so the remaining waste is restart time. I detect fast with a lowered NCCL timeout, the flight recorder, DCGM, and per-rank straggler detection, then taint before restart so the gang doesn't land back on the bad GPU. I classify failures so disruptions restart free and bugs fail fast, then resume from a committed checkpoint with scheduler, step, and dataloader state.
+
+ETTR is the SLI, and checkpoints are protected with prefix-scoped identity, KMS, and signed manifests verified before load."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 29 — Training reliability at scale: checkpoint/restart, elastic, stragglers](/lessons/29-training-reliability-checkpoint-elastic)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/29-training-reliability-checkpoint-elastic.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

@@ -1,0 +1,293 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:02.107
+Welcome to Lesson 22.
+
+2
+00:00:02.387 --> 00:00:07.827
+Lesson 21 defined TTFT, TPOT and KV cache as capacity.
+
+3
+00:00:08.107 --> 00:00:13.582
+Now we split the serving engine: prefill and decode on separate pools, KV moving
+
+4
+00:00:13.582 --> 00:00:18.304
+between them over RDMA, and mixture-of-experts topology on the fleet.
+
+5
+00:00:18.584 --> 00:00:20.589
+Four questions, each with a pause.
+
+6
+00:00:21.969 --> 00:00:23.057
+First question.
+
+7
+00:00:23.337 --> 00:00:26.601
+Why do co-located prefill and decode fight each other?
+
+8
+00:00:26.881 --> 00:00:30.615
+And how does that create tension between TTFT and TPOT?
+
+9
+00:00:31.595 --> 00:00:38.595
+[Pause and think — 7 seconds]
+
+10
+00:00:38.995 --> 00:00:40.509
+Prefill is compute-bound.
+
+11
+00:00:40.789 --> 00:00:45.653
+It wants a fat batch of prompt tokens and lots of FLOPs, and it owns TTFT.
+
+12
+00:00:45.933 --> 00:00:48.067
+Decode is memory-bandwidth-bound.
+
+13
+00:00:48.347 --> 00:00:52.848
+It wants many concurrent sequences holding KV seats, and it owns TPOT.
+
+14
+00:00:53.128 --> 00:00:57.032
+Put them on the same GPU and they share one HBM wallet.
+
+15
+00:00:57.312 --> 00:01:02.155
+Prefill bursts steal SMs and bandwidth, so in-flight decode TPOT spikes.
+
+16
+00:01:02.435 --> 00:01:07.043
+Decode keeps HBM full, so prefill queues and TTFT climbs.
+
+17
+00:01:07.323 --> 00:01:12.869
+The listed failure is TTFT fine when co-located, but TPOT dying under load.
+
+18
+00:01:14.249 --> 00:01:15.999
+Here's the disaggregated path.
+
+19
+00:01:16.279 --> 00:01:19.092
+The gateway handles auth and rate limits, then
+
+20
+00:01:19.092 --> 00:01:21.783
+a PD router picks a prefill and decode pair.
+
+21
+00:01:22.063 --> 00:01:25.647
+Prefill workers compute the prompt and produce short-lived KV.
+
+22
+00:01:25.927 --> 00:01:30.543
+That KV moves over RDMA or NVLink, with Mooncake or NIXL,
+
+23
+00:01:30.543 --> 00:01:34.673
+to decode workers, whose KV seats are the capacity.
+
+24
+00:01:34.953 --> 00:01:39.050
+Mixture-of-experts adds expert parallel dispatch and combine,
+
+25
+00:01:39.050 --> 00:01:42.207
+which is all-to-all traffic on the RDMA fabric.
+
+26
+00:01:43.587 --> 00:01:44.717
+Second question.
+
+27
+00:01:44.997 --> 00:01:48.287
+What are the moving parts of prefill decode disaggregation,
+
+28
+00:01:48.287 --> 00:01:49.904
+and how do you size each one?
+
+29
+00:01:50.884 --> 00:01:56.884
+[Pause and think — 6 seconds]
+
+30
+00:01:57.284 --> 00:02:01.721
+Two pools plus a KV transfer budget, each sized on its own signal.
+
+31
+00:02:02.001 --> 00:02:08.487
+A dual HPA scales prefill on its queue or TTFT, and decode on KV utilization.
+
+32
+00:02:08.767 --> 00:02:11.891
+If prefill is under-provisioned, or the router is
+
+33
+00:02:11.891 --> 00:02:14.697
+imbalanced, decode starves on empty batches.
+
+34
+00:02:14.977 --> 00:02:18.199
+And KV handoff latency is part of TTFT.
+
+35
+00:02:18.479 --> 00:02:24.345
+If transfer p99 eats the budget, TTFT regresses after you disaggregate.
+
+36
+00:02:24.625 --> 00:02:28.080
+Use same-rail placement, measure the handoff histogram,
+
+37
+00:02:28.080 --> 00:02:31.345
+and on a stall, time out and recompute or fail over.
+
+38
+00:02:31.625 --> 00:02:33.972
+RDMA flaps are SLO pages.
+
+39
+00:02:34.252 --> 00:02:38.241
+If the fabric can't carry KV, don't disaggregate for the résumé.
+
+40
+00:02:39.621 --> 00:02:40.731
+Third question.
+
+41
+00:02:41.011 --> 00:02:43.784
+How do you express mixture-of-experts capacity?
+
+42
+00:02:44.064 --> 00:02:45.963
+And what causes expert hotspots?
+
+43
+00:02:46.943 --> 00:02:52.943
+[Pause and think — 6 seconds]
+
+44
+00:02:53.343 --> 00:02:58.228
+MoE capacity is active experts times seats, not GPU count vanity.
+
+45
+00:02:58.508 --> 00:03:01.850
+Imbalanced routing or cold experts create hotspots,
+
+46
+00:03:01.850 --> 00:03:04.929
+which show up as TPOT skew across decode ranks.
+
+47
+00:03:05.209 --> 00:03:09.116
+Use the expert-parallel load balancer, admit on the hot-expert
+
+48
+00:03:09.116 --> 00:03:12.015
+queue, and widen expert parallelism carefully.
+
+49
+00:03:12.295 --> 00:03:17.415
+And prefill EP and decode EP are different shapes, so don't mix them on one island.
+
+50
+00:03:17.695 --> 00:03:21.490
+MoE all-to-all congestion usually means the EP fabric
+
+51
+00:03:21.490 --> 00:03:24.713
+is shared with training, or on the wrong NIC.
+
+52
+00:03:26.093 --> 00:03:27.181
+Last question.
+
+53
+00:03:27.461 --> 00:03:30.171
+Disaggregation multiplies trust boundaries.
+
+54
+00:03:30.451 --> 00:03:34.845
+Which security controls are specific to prefill, decode and expert paths?
+
+55
+00:03:35.825 --> 00:03:41.825
+[Pause and think — 6 seconds]
+
+56
+00:03:42.225 --> 00:03:45.274
+Every role hydrates weights, speaks on an RDMA
+
+57
+00:03:45.274 --> 00:03:47.793
+fabric and sits near customer traffic.
+
+58
+00:03:48.073 --> 00:03:51.237
+Separate service accounts per role, all read-only,
+
+59
+00:03:51.237 --> 00:03:53.641
+and never PutObject on any serving SA.
+
+60
+00:03:53.921 --> 00:03:57.740
+Sign both role images, and digest-pin the expert pods too.
+
+61
+00:03:58.020 --> 00:04:01.046
+The failure is an unsigned decode image scaled
+
+62
+00:04:01.046 --> 00:04:03.545
+out because only prefill was verified.
+
+63
+00:04:03.825 --> 00:04:06.727
+And put NetworkPolicy on the RDMA CIDR.
+
+64
+00:04:07.007 --> 00:04:10.655
+Default deny, allowing only prefill to decode and the edge.
+
+65
+00:04:10.935 --> 00:04:14.491
+Expert all-to-all is not the public internet, and an open
+
+66
+00:04:14.491 --> 00:04:17.548
+policy lets prefill move laterally into training.
+
+67
+00:04:18.928 --> 00:04:19.888
+Soundbites.
+
+68
+00:04:20.168 --> 00:04:26.568
+Co-located prefill and decode share one HBM wallet, so TTFT and TPOT will fight.
+
+69
+00:04:26.848 --> 00:04:32.523
+Disaggregation is two pools plus a KV transfer budget, each sized on its own signal.
+
+70
+00:04:32.803 --> 00:04:35.875
+KV handoff latency is part of TTFT.
+
+71
+00:04:36.155 --> 00:04:39.269
+MoE capacity is active experts times seats.
+
+72
+00:04:39.549 --> 00:04:43.688
+And if the fabric can't carry KV, don't disaggregate for the résumé.
+
+73
+00:04:43.968 --> 00:04:46.037
+Now try the walkthrough and quiz below.

@@ -1,0 +1,185 @@
+lesson: 27
+title: "GPU supply chain: weight registries, checkpoint lifecycle, cold-start hydrate"
+derived:
+  - value: "14,000"
+    why: "100 nodes × 140 GB"
+  - value: "112,000"
+    why: "14,000 GB × 8 bits = gigabits"
+  - value: "1,120"
+    why: "112,000 Gb / 100 Gb/s = seconds ≈ 19 min"
+  - value: "18.7"
+    why: "1,120 s / 60"
+video:
+  - slide: title
+    heading: "Weight registries & cold-start hydrate"
+    sub: "A Socratic walkthrough of Lesson 27"
+    say: >
+      Welcome to Lesson 27. Lesson 13 made weights trustworthy. This lesson makes them arrive fast: weight registries, the checkpoint lifecycle, and the economics of cold-start hydration.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why does lazy loading help engine images but barely help inference weights?"
+    say: >
+      First question. Lazy loading, like SOCI or eStargz, speeds up container images. Why does it barely help inference weights? And what does help?
+    pause: 6
+  - slide: answer
+    heading: "Weights aren't images"
+    bullets:
+      - "Images: few % of files touched at start"
+      - "Weights: all bytes, once, sequentially into HBM"
+      - "15 GB (8B FP16) → 140 GB (70B) → 700 GB+"
+      - "What helps: bandwidth, locality, fan-out"
+    say: >
+      A container image is lazily accessed. Only a few percent of files are touched at start, so fetching on demand wins.
+      Weights are read entirely, once, sequentially, into HBM before the first token. Lazy loading barely helps when you need 100% of the bytes.
+      And they're big: 15 gigabytes for an 8B model at FP16, 140 for 70B, 700 plus for the largest.
+      What helps is bandwidth, locality and fan-out: cell-local replicas, peer-to-peer distribution, node caches and streamed loaders.
+  - slide: diagram
+    heading: "Train → checkpoint tiers → promote → registry → cells → node cache → HBM"
+    caption: "Tier 0 host RAM / NVMe · Tier 1 object store with commit marker · promotion signs OCI weight artifacts · cell replicas · P2P preheat · RO mount · streamed load"
+    say: >
+      Here's the supply chain. Training saves async to host RAM or NVMe, then to the object store as sharded checkpoints with a commit marker.
+      Promotion drops optimizer state, converts, verifies and signs an OCI weight artifact.
+      The registry replicates to cells, peer-to-peer preheats node caches, and pods mount read-only and stream the weights into HBM.
+      The object store is the warehouse, the OCI registry is the manifest, and the model registry is the ledger. Pin by digest everywhere.
+  - slide: question
+    q: "100 nodes pull a 140 GB model from a 100 Gb/s origin. How long?"
+    say: >
+      Second question. Do the arithmetic. 100 nodes each pull a 140 gigabyte model from one origin with 100 gigabits per second. How long does it take, and what changes it?
+    pause: 8
+  - slide: answer
+    heading: "Preheat on promotion, not on scale-up"
+    bullets:
+      - "100 × 140 GB = 14,000 GB = 112,000 Gb"
+      - "112,000 Gb ÷ 100 Gb/s = 1,120 s ≈ 19 min"
+      - "P2P fan-out: back to ~45 s"
+      - "Registry 429/503 = thundering herd"
+    say: >
+      100 times 140 is 14,000 gigabytes, which is 112,000 gigabits. Divided by 100 gigabits per second, that's 1,120 seconds, about 19 minutes. That's an outage, not a scale-up.
+      Peer-to-peer fan-out with Dragonfly or Spegel turns it back into roughly a 45-second load, because each node pulls from peers instead of the origin.
+      And preheat on promotion, not on scale-up, so the bytes are already in the cell before traffic needs them. Registry 429s and 503s during scale-up are the thundering herd.
+  - slide: question
+    q: "How big is a training checkpoint vs its serving artifact, and what does promotion do?"
+    say: >
+      Third question. How big is a 70B training checkpoint compared with its serving artifact? And what does promotion drop, convert, verify and sign?
+    pause: 6
+  - slide: answer
+    heading: "Checkpoints are 7–8× bigger"
+    bullets:
+      - "Training checkpoint = weights + optimizer state"
+      - "Promotion drops optimizer state, converts, verifies, signs"
+      - "Async sharded saves + commit marker"
+      - "Restore only what COMMITTED"
+    say: >
+      A training checkpoint is 7 to 8 times bigger than the serving artifact, because it carries optimizer state. Promotion drops that, converts to the serving format, verifies and signs.
+      Save checkpoints asynchronously and sharded, with a commit marker. Synchronous saves stall the gang and drop throughput 15 to 30 percent.
+      And restore only committed directories. Restoring a partial checkpoint after preemption is how you get crashes or NaNs.
+  - slide: question
+    q: "Explain the IfNotPresent cached-image credential gap."
+    say: >
+      Last question. Explain the IfNotPresent cached-image credential gap, and how you close it.
+    pause: 6
+  - slide: answer
+    heading: "Verify at hydrate, not just at push"
+    bullets:
+      - "IfNotPresent: a pod without creds reuses cached weights"
+      - "Fix: node pools per trust domain; credential verification"
+      - "Admission rejects refs without @sha256"
+      - "Every cache and P2P peer is a new trust boundary"
+    say: >
+      With IfNotPresent, a pod without pull credentials can use a private weight artifact that another tenant's pod already pulled to that node. Close it with dedicated node pools per trust domain, and with kubelet's credential verification for cached images.
+      Admission rejects any reference without a sha256 digest, and Hugging Face pulls pin to a commit SHA.
+      And verify signatures at hydrate time, not just at push. Replicas, caches and peers are each new trust boundaries.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Weights need 100% of bytes before the first token"
+      - "Preheat on promotion, not on scale-up"
+      - "Measure cold start as a waterfall"
+      - "Restore only what committed"
+      - "Verify at hydrate, not just at push"
+    say: >
+      Soundbites.
+      Weights aren't images. Inference needs 100% of the bytes before the first token.
+      Preheat on promotion, not on scale-up.
+      Measure cold start as a waterfall, node, driver, image, weights, HBM, compile, then fix the biggest bar.
+      Async sharded saves with a commit marker, and restore only what committed.
+      And verify at hydrate, not just at push.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Walk the cold-start waterfall and give one fix per stage."
+    hint: "Node → first token."
+    answer: |
+      - **Node provision:** warm pool or faster provisioning.
+      - **Driver:** baked node images.
+      - **Image:** lazy loading works here.
+      - **Weights:** cell-local replica + P2P + preheat.
+      - **HBM load:** streamed loader with concurrency.
+      - **Compile:** persist `torch.compile`/Triton caches keyed by engine+model digest. Otherwise every restart pays +50 s.
+  - q: "A new model rollout causes Node `DiskPressure` evictions. Why?"
+    hint: "Double-store."
+    answer: |
+      The compressed + unpacked double-store, and old digests never GC'd. Size NVMe for 2× the hot set, set registry + node retention, and use a dedicated imagefs.
+  - q: "Weight load is 10× slower than the storage spec. What are the causes?"
+    hint: "Single stream."
+    answer: |
+      A single-stream loader, Lustre stripe count 1, or FUSE without parallel download. Use `runai_streamer` with concurrency, `lfs setstripe -c -1`, or GCS FUSE parallel download/file cache.
+  - q: "Half the fleet answers differently. What happened?"
+    hint: "Mutable refs."
+    answer: |
+      A mutable tag or the HF `main` revision. Pin digests in manifests, and have admission reject tag-only references.
+  - q: "P2P is installed, but origin egress hasn't changed. Why?"
+    hint: "Peers blocked."
+    answer: |
+      NetPol/SGs block peers, or the daemon isn't in the mirror config. Allow peer ports node-to-node, verify containerd `hosts.toml`, and alert on the P2P hit ratio.
+  - q: "Which SLIs make up cold-start observability?"
+    hint: "Waterfall SLIs."
+    answer: |
+      - Pod creation → Ready (not `kubelet_pod_start_sli_duration_seconds`, which excludes pulls).
+      - Image/artifact pull duration.
+      - Engine weight load and startup time.
+      - Replication freshness (cells preheated before the traffic shift).
+      - Checkpoint commit success.
+
+      Example SLOs: p95 cold start ≤ 3 min for a 70B model from an in-cell mirror, 100% of cells preheated before a canary, and 99.9% of checkpoint commits succeed.
+quiz:
+  - kind: mc
+    q: "Scale-up takes 20+ min and the registry returns 429/503. What's the fix?"
+    options: ["Bigger origin only", "P2P fan-out + cell-local replica + preheat on promotion", "Lazy loading", "Retry harder"]
+    answer: 1
+    explain: "A thundering herd on the origin. Also rate-limit concurrent pulls."
+  - kind: mc
+    q: "Random pods cold-start slowly on \"warm\" nodes. Why?"
+    options: ["Bad GPUs", "Kubelet image GC evicted the model artifact", "DNS", "Spot"]
+    answer: 1
+    explain: "Tune GC thresholds, pin via a preloader, and track a per-node cache-hit metric."
+  - kind: mc
+    q: "Training throughput drops 15–30% around saves. What's the fix?"
+    options: ["Save less data", "dcp.async_save, staged to host RAM/NVMe, staggered ranks", "Bigger bucket", "Disable checkpoints"]
+    answer: 1
+    explain: "Synchronous checkpointing stalls the gang."
+  - kind: scenario
+    q: "The checkpoint bucket bill doubles every month. Diagnose and fix."
+    answer: |
+      There's no retention ladder, and incomplete multipart uploads pile up. Add lifecycle rules by `ckpt-class`, abort incomplete MPUs, and promote-then-delete.
+  - kind: scenario
+    q: "A job can't restore on a different GPU count. What's the fix?"
+    answer: |
+      The checkpoint uses a hand-rolled per-rank format. Use DCP resharding, or consolidate at promotion.
+  - kind: capacity
+    q: "100 nodes pull a 140 GB model from one 100 Gb/s origin. How long does it take?"
+    answer: |
+      100 × 140 = **14,000** GB = **112,000** Gb. 112,000 ÷ 100 = **1,120** s ≈ **18.7** min, roughly the lesson's "19-minute outage". P2P fan-out brings it back to ~45 s, and preheat-on-promotion takes it off the scale-up path entirely.
+  - kind: security
+    q: "Explain the `IfNotPresent` credential gap and how to close it."
+    answer: |
+      A pod **without** pull credentials can use a private weight artifact that another tenant's pod already pulled to that node. Close it with dedicated node pools per trust domain (L25) and kubelet credential verification for cached images.
+  - kind: security
+    q: "Where must signatures be verified?"
+    answer: |
+      **At hydrate, not just at push.** Admission (policy-controller / Kyverno `verifyImages`, which also covers ImageVolume refs) checks them, and the preloader re-verifies the digest before marking the cache ready. Replicas, caches, and P2P peers are each new trust boundaries.
+explain_back:
+  prompt: "Explain how a 70B model gets from training to HBM in a new cell quickly and safely."
+  answer: |
+    "Training saves async, sharded checkpoints with commit markers, and I restore only what committed. Promotion drops optimizer state (checkpoints are 7–8× the serving size), converts, verifies, and signs an OCI weight artifact referenced by digest. Promotion preheats cell-local replicas and node caches via P2P, because 100 nodes × 140 GB from one 100 Gb/s origin takes about 19 minutes, while P2P makes it about 45 seconds.
+
+    Pods mount weights read-only and stream them into HBM, and I measure cold start as a waterfall. Signatures are verified at hydrate, and trust-domain node pools close the IfNotPresent credential gap."

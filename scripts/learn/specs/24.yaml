@@ -1,0 +1,176 @@
+lesson: 24
+title: "Multi-cluster inference routing & capacity planning across cells"
+derived:
+  - value: "4"
+    why: "illustrative number of cells in a region"
+  - value: "25"
+    why: "1/4 of traffic per cell normally"
+  - value: "33.3"
+    why: "1/3 of traffic per surviving cell after losing one (N+1)"
+video:
+  - slide: title
+    heading: "Multi-cluster inference routing"
+    sub: "A Socratic walkthrough of Lesson 24"
+    say: >
+      Welcome to Lesson 24. You've built GPU pools, fabric, scheduling, serving and observability inside a cell. Now route across cells: how traffic picks a cell, how capacity is computed, and how one red cell doesn't take the fleet with it.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Define a cell vs a region vs a pool, and why independent control planes matter."
+    say: >
+      First question. Define a cell, a region and a pool. And why do independent control planes matter for blast radius?
+    pause: 6
+  - slide: answer
+    heading: "Cells are blast-radius units"
+    bullets:
+      - "Cell: independent K8s control plane + inference stack"
+      - "Region: shared edge GLB, compliance, latency budget"
+      - "Pool: prefill / decode / SKU inside a cell"
+      - "Fail, upgrade, or drain one cell without going offline"
+    say: >
+      A cell is an independent Kubernetes control plane plus its inference stacks. You can fail, upgrade or drain one cell without taking the product offline.
+      A region is the shared edge, compliance boundary and latency budget, with a failover peer. Not a single etcd.
+      Pools, like prefill, decode or a SKU, live inside a cell.
+      Independent control planes mean a bad change or a mesh outage stays in one cell. The listed failure is a shared mesh root that takes every cell down at once, so keep separate trust domains per cell.
+  - slide: diagram
+    heading: "Edge → Gateway → Cells → capacity/health control plane"
+    caption: "Anycast GLB + DDoS · Gateway API / Envoy weighted routes · Cells A/B/C with prefill + decode + KV · KV seats, XID, NCCL, burn feed weights"
+    say: >
+      Here's the picture. Clients hit an anycast global load balancer with DDoS protection, then a regional Gateway or Envoy layer with weighted routes and burn gates.
+      Each cell runs its own prefill and decode pools with KV.
+      A capacity and health control plane rolls up KV seats, PD pools, the roofline, SLO burn, XID and NCCL health, and feeds that back into the route weights. Canaries shift traffic by digest.
+  - slide: question
+    q: "Write cell_admit = min(...) with five inputs."
+    say: >
+      Second question. Write the cell admit formula with five inputs, and say which signal should move a cell's weight to zero first in an XID storm.
+    pause: 7
+  - slide: answer
+    heading: "The minimum wins"
+    bullets:
+      - "cell_admit = min(KV seats, prefill FLOPs, decode HBM, fabric, SLO budget)"
+      - "Round-robin RPS ignores KV → one cell SLO-red"
+      - "XID / NCCL / TTFT burn all move weight"
+      - "GPUs green ≠ cell green"
+    say: >
+      Cell admit is the minimum of KV seats, prefill FLOPs, decode HBM bandwidth, fabric, and the remaining SLO budget. The minimum wins, and you should expose which term is binding.
+      Balanced RPS with round robin ignores KV seats, so one cell goes SLO red while the others look fine.
+      In an XID storm, health must reach capacity. The lesson's failure is XIDs on 20% of decode while the router still sends full weight. Roll XID and throttle into cell health, and use a fabric OK term so MoE isn't admitted when NCCL is red.
+  - slide: question
+    q: "Free at the edge vs sticky in the cell: why is cross-cell KV a bad default?"
+    say: >
+      Third question. Routing is free at the edge but sticky inside the cell. Why is moving decode KV across cells usually a bad default?
+    pause: 6
+  - slide: answer
+    heading: "Don't teleport KV cross-cell"
+    bullets:
+      - "Edge picks a cell freely; decode sticks for KV"
+      - "Cross-cell KV couples failure domains"
+      - "After failover: accept reconnect / re-prefill, brownout"
+      - "Retry budgets + outlier ejection, or red cells amplify"
+    say: >
+      The edge picks a cell freely, but decode is sticky inside the cell because the KV lives there.
+      Shipping KV between cells couples failure domains, which is exactly what cells exist to avoid. After failover, accept reconnects and re-prefill, with brownout if needed. Don't invent cross-cell KV under fire.
+      And use retry budgets with outlier ejection. Unlimited retries on a dying cell double its load, and one red cell becomes a retry amplifier for every region.
+  - slide: question
+    q: "How must each cell be sized to survive N+1?"
+    say: >
+      Last question. The example SLO says each cell meets TTFT while carrying its share plus N+1 failover load. With four equal cells, how big must each one be?
+    pause: 6
+  - slide: answer
+    heading: "Size for the survivors"
+    bullets:
+      - "4 cells: 25% of traffic each normally"
+      - "Lose one: 3 cells carry 33.3% each"
+      - "Each cell sized for 33.3%, not 25%"
+      - "Drains finish (traffic below 1%) within 5 min"
+    say: >
+      Normally each of four cells carries 25% of traffic. Lose one, and the three survivors carry about 33.3% each.
+      So each cell must meet TTFT at 33.3%, measured in KV seats and the other admit terms, not 25%. Headroom is what lets you meet TTFT during a cell loss.
+      The same SLO says drains finish, with traffic below 1%, within 5 minutes. Measure failover correctness as traffic shifted versus intended.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Cells are blast-radius units"
+      - "Free at the edge, sticky in the cell"
+      - "cell_admit = min(...): the minimum wins"
+      - "GPUs green ≠ cell green"
+      - "Retry budgets + outlier ejection"
+    say: >
+      Soundbites.
+      Cells are blast-radius units with independent control planes.
+      Free at the edge for cell pick, and sticky inside the cell for decode KV.
+      Cell admit is a minimum, and the minimum wins.
+      GPUs green doesn't mean cell green.
+      And retry budgets plus outlier ejection, or one red cell becomes a retry amplifier.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Walk a digest-pinned canary across cells."
+    hint: "Hydrate → shift → pause → rollback."
+    answer: |
+      Hydrate the new digest offline, with readiness gated on the digest and Gateway weight 0 until ready. Shift weight gradually with `x-model-digest` pinned, auto-pause on SLO burn, and roll back by weight. Canary a **cell or pool**, and never mix digests inside one sticky pool. Never `:latest` across cells.
+  - q: "One cell dies and **all** regions return 5xx. Why?"
+    hint: "Retries."
+    answer: |
+      Edge retries with no budget, or not enough healthy weights left. Use outlier ejection + a retry budget, and keep ≥ 2 green cells in the weights.
+  - q: "TTFT is fine at the edge, but TPOT burns after failover. Why?"
+    hint: "Sticky decode."
+    answer: |
+      The sticky decode session was lost, causing a re-prefill storm. Accept reconnect, use brownout, and **don't** invent cross-cell KV under fire.
+  - q: "The GLB health check (TCP:443) is green while serving is in brownout. What's the fix?"
+    hint: "Deep health."
+    answer: |
+      The health check is too shallow. Base health on SLO and capacity signals, not TCP. GPUs green ≠ cell green.
+  - q: "Weight hydration races traffic. What's the fix?"
+    hint: "Readiness."
+    answer: |
+      Hydrate offline, gate readiness on the digest, and keep Gateway weight at 0 until ready.
+  - q: "Which SLIs turn per-cell SLOs into a global SLO?"
+    hint: "Edge outcome."
+    answer: |
+      - Global availability at the edge/router (`llm_d_epp_request_outcome_total`). The SLA uses this.
+      - Per-cell TTFT and goodput.
+      - Cell admit headroom: ready endpoints, KV utilization, and queue.
+      - Failover correctness (traffic shifted ÷ intended).
+
+      Example SLOs: 99.9% global over 28 days, each cell meets TTFT ≤ 1 s for 99% at its share plus N+1, and drains below 1% within 5 min.
+quiz:
+  - kind: mc
+    q: "\"Balanced\" RPS, but one cell is SLO-red. Why?"
+    options: ["Too many cells", "Round-robin ignores KV seats / roofline", "mTLS", "Canary"]
+    answer: 1
+    explain: "Route on `cell_admit = min(...)` and expose the binding term."
+  - kind: mc
+    q: "NCCL is red, yet MoE is still being admitted. What's missing?"
+    options: ["A DCGM exporter", "A `fabric_ok` term in min(); block EP admits", "More replicas", "A sticky key"]
+    answer: 1
+    explain: "A fabric gate belongs in the admit formula."
+  - kind: mc
+    q: "The capacity dashboard shows only SM util. What should it show?"
+    options: ["CPU", "KV seats + HBM + FLOPs + fabric + burn", "Pod count", "RPS only"]
+    answer: 1
+    explain: "SM util alone is a vanity metric (L23)."
+  - kind: scenario
+    q: "A cross-AZ \"cell\" flaps whenever one switch has trouble. What's wrong?"
+    answer: |
+      The cell isn't a fault domain. Revisit the topology and run sibling cells per AZ (L1, L5).
+  - kind: scenario
+    q: "Drain a yellow cell without retry-amplifying it."
+    answer: |
+      Outlier-eject first, enforce a retry budget with hedged cancel, brown out, and shift weight off the cell. Verify traffic drops below 1% within the drain SLO.
+  - kind: capacity
+    q: "Four equal cells serve a region. To meet TTFT under N+1, what share of global traffic must each cell handle?"
+    answer: |
+      Normally **25%** each. After losing one, the three survivors carry **33.3%** each, so size every cell's admit terms (KV seats first) for 33.3%.
+  - kind: security
+    q: "The router SA can `PutObject` on weight buckets. What's the fix?"
+    answer: |
+      Training WI was reused. Routers get GetObject-only or no weight creds at all (L13). No training SA on routers.
+  - kind: security
+    q: "Name controls on the routing path across cells."
+    answer: |
+      Signed weights + digest pins (no `:latest`), private registries, RO mounts, GetObject-only WI, no training SA on routers, default-deny NetPol between cells allowing only gateway ferry CIDRs (L9), per-cell mTLS trust domains, and no casual cross-cell KV.
+explain_back:
+  prompt: "Explain how traffic picks a cell and how the fleet survives one red cell."
+  answer: |
+    "Cells are blast-radius units with independent control planes. The edge GLB picks a region, and Gateway or Envoy weights pick a cell from cell_admit, the minimum of KV seats, prefill FLOPs, decode HBM, fabric health, and SLO budget, so XID storms and NCCL failures move weight. Inside a cell, decode is sticky for KV, and I don't move KV across cells.
+
+    When a cell goes red, outlier ejection and retry budgets keep it from amplifying, and survivors are sized for N+1: with four cells, each handles 33.3%. Canaries are digest-pinned, and routers are GetObject-only with NetPol and mTLS between cells."

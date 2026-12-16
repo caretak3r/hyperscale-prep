@@ -1,0 +1,305 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:01.936
+Welcome to Lesson 30.
+
+2
+00:00:02.216 --> 00:00:06.525
+Lesson 29 kept a big training job alive through hardware failure.
+
+3
+00:00:06.805 --> 00:00:10.890
+This lesson covers the other way the same job wastes money while
+
+4
+00:00:10.890 --> 00:00:14.528
+every pod reports Running: the GPUs are waiting for data.
+
+5
+00:00:14.808 --> 00:00:16.813
+Four questions, each with a pause.
+
+6
+00:00:18.193 --> 00:00:19.281
+First question.
+
+7
+00:00:19.561 --> 00:00:24.596
+Do the bytes per second math for pre-tokenized LLM training versus a vision model.
+
+8
+00:00:24.876 --> 00:00:26.903
+Which one is actually bandwidth-bound?
+
+9
+00:00:27.883 --> 00:00:34.883
+[Pause and think — 7 seconds]
+
+10
+00:00:35.283 --> 00:00:40.212
+A 70B dense model at about 400 teraflops per H100
+
+11
+00:00:40.212 --> 00:00:44.840
+processes about 950 tokens per second per GPU.
+
+12
+00:00:45.120 --> 00:00:50.283
+Each token ID is 4 bytes, so a GPU needs about 4 kilobytes per second.
+
+13
+00:00:50.563 --> 00:00:56.920
+16,384 GPUs need about 60 megabytes per second in total.
+
+14
+00:00:57.200 --> 00:00:59.568
+A single object-store prefix can do that.
+
+15
+00:00:59.848 --> 00:01:01.747
+That job isn't bandwidth-bound.
+
+16
+00:01:02.027 --> 00:01:04.224
+It's startup, metadata and tail-bound.
+
+17
+00:01:04.504 --> 00:01:05.741
+Vision is different.
+
+18
+00:01:06.021 --> 00:01:11.557
+2,000 images per second per GPU at about 110 kilobytes each
+
+19
+00:01:11.557 --> 00:01:17.186
+is 220 megabytes per second per GPU, 1.8 gigabytes per node,
+
+20
+00:01:17.186 --> 00:01:22.064
+and about 0.9 terabytes per second across 512 nodes.
+
+21
+00:01:22.344 --> 00:01:26.397
+Now storage, network and decode CPU are all real limits.
+
+22
+00:01:27.777 --> 00:01:28.737
+Here's the path.
+
+23
+00:01:29.017 --> 00:01:34.110
+An immutable dataset snapshot lives in the object store, then moves through
+
+24
+00:01:34.110 --> 00:01:38.660
+a tier ladder: parallel filesystem, node NVMe cache and page cache.
+
+25
+00:01:38.940 --> 00:01:43.493
+On each node, loader workers fetch shards, decode, fill a shuffle buffer,
+
+26
+00:01:43.493 --> 00:01:47.111
+collate, pin memory, and copy host to device non-blocking.
+
+27
+00:01:47.391 --> 00:01:52.169
+Each stage hides a different kind of stall, and the SLI is data wait per rank.
+
+28
+00:01:53.549 --> 00:01:54.680
+Second question.
+
+29
+00:01:54.960 --> 00:01:59.259
+Your thousand-node job's first epoch is three times slower than the
+
+30
+00:01:59.259 --> 00:02:03.365
+rest, and the first ten minutes are full of 503 SlowDown errors.
+
+31
+00:02:03.645 --> 00:02:05.587
+Name both causes and the fixes.
+
+32
+00:02:06.567 --> 00:02:13.567
+[Pause and think — 7 seconds]
+
+33
+00:02:13.967 --> 00:02:17.616
+The slow first epoch is a lazy-loading filesystem, or
+
+34
+00:02:17.616 --> 00:02:20.921
+a cold NVMe cache filling from the object store.
+
+35
+00:02:21.201 --> 00:02:24.892
+Prewarm before admission, and gate admission on warm status.
+
+36
+00:02:25.172 --> 00:02:30.356
+The 503 storm is thousands of nodes listing and getting one prefix at once.
+
+37
+00:02:30.636 --> 00:02:34.850
+Use a precomputed index, never LIST a bucket at job start, spread
+
+38
+00:02:34.850 --> 00:02:38.935
+prefixes with hashes, jitter the start, and retry with backoff.
+
+39
+00:02:39.215 --> 00:02:43.247
+And pack small files into shards of a hundred megabytes to a gigabyte.
+
+40
+00:02:43.527 --> 00:02:45.788
+Small files are a metadata problem.
+
+41
+00:02:47.168 --> 00:02:48.277
+Third question.
+
+42
+00:02:48.557 --> 00:02:53.586
+Every rank reports 1.3 seconds per step, SM active sawtooths
+
+43
+00:02:53.586 --> 00:02:57.944
+every 40 steps, and average CPU is 55% of the limit.
+
+44
+00:02:58.224 --> 00:02:59.568
+How do you find the stall?
+
+45
+00:03:00.548 --> 00:03:06.548
+[Pause and think — 6 seconds]
+
+46
+00:03:06.948 --> 00:03:10.663
+In synchronous training, the slowest rank's dataloader sets the
+
+47
+00:03:10.663 --> 00:03:14.201
+pace for everyone, so every rank reports the same step time.
+
+48
+00:03:14.481 --> 00:03:19.900
+Measure data wait per rank and alert on the max, not on average GPU utilization.
+
+49
+00:03:20.180 --> 00:03:24.979
+Likely culprits: a cold cache or slow shard on one node; CPU quota
+
+50
+00:03:24.979 --> 00:03:29.924
+throttling in bursts even at 55% average, so use Guaranteed QoS with
+
+51
+00:03:29.924 --> 00:03:34.869
+integer CPUs and check throttled counts; and checkpoint write bursts
+
+52
+00:03:34.869 --> 00:03:38.505
+hitting the same filesystem the data is read from.
+
+53
+00:03:38.785 --> 00:03:41.025
+Prefetch hides latency, not throughput.
+
+54
+00:03:41.305 --> 00:03:45.145
+If decode can't keep up on average, a deeper queue just drains slower.
+
+55
+00:03:46.525 --> 00:03:47.613
+Last question.
+
+56
+00:03:47.893 --> 00:03:49.899
+The dataset is part of the model.
+
+57
+00:03:50.179 --> 00:03:54.265
+How do you stop a compromised trainer changing data, catch a poisoned
+
+58
+00:03:54.265 --> 00:03:57.581
+shard, and trace every model that trained on a snapshot?
+
+59
+00:03:58.561 --> 00:04:04.561
+[Pause and think — 6 seconds]
+
+60
+00:04:04.961 --> 00:04:08.992
+Train only from write-once versioned snapshots, with Object Lock
+
+61
+00:04:08.992 --> 00:04:12.897
+or retention, and "latest" as a pointer you flip deliberately.
+
+62
+00:04:13.177 --> 00:04:18.429
+Sign a hash manifest per snapshot, and give the trainer a read-only identity, so
+
+63
+00:04:18.429 --> 00:04:23.417
+a compromised trainer can't change data and a poisoned shard fails its hash.
+
+64
+00:04:23.697 --> 00:04:28.497
+Data loaders deserialize untrusted bytes, so no pickle in data formats.
+
+65
+00:04:28.777 --> 00:04:33.279
+And WebDataset pipe URLs run through a shell, so a shard list is code.
+
+66
+00:04:33.559 --> 00:04:35.308
+Build it from the signed manifest.
+
+67
+00:04:35.588 --> 00:04:39.141
+Record the snapshot ID in every checkpoint and released model,
+
+68
+00:04:39.141 --> 00:04:42.521
+so you can answer which models trained on a given snapshot.
+
+69
+00:04:43.901 --> 00:04:44.861
+Soundbites.
+
+70
+00:04:45.141 --> 00:04:47.083
+Do the bytes per second math first.
+
+71
+00:04:47.363 --> 00:04:49.901
+Most LLM jobs aren't bandwidth-bound.
+
+72
+00:04:50.181 --> 00:04:52.443
+Small files are a metadata problem.
+
+73
+00:04:52.723 --> 00:04:57.523
+The slowest rank's dataloader paces everyone, so alert on max-rank data wait.
+
+74
+00:04:57.803 --> 00:05:00.043
+Prefetch hides latency, not throughput.
+
+75
+00:05:00.323 --> 00:05:04.611
+And the dataloader position is checkpoint state, as a global sample offset.
+
+76
+00:05:04.891 --> 00:05:06.960
+Now try the walkthrough and quiz below.

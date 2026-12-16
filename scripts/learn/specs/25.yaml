@@ -1,0 +1,189 @@
+lesson: 25
+title: "Multi-tenant GPU isolation & quota economics across cells"
+derived:
+  - value: "50"
+    why: "illustrative: tenant uses its reservation half the time"
+  - value: "300"
+    why: "illustrative reclaim events per month"
+  - value: "3"
+    why: "300 × (1 − 99%)"
+  - value: "64"
+    why: "illustrative tenant reserved GPUs"
+  - value: "720"
+    why: "30 days × 24 h"
+  - value: "46,080"
+    why: "64 × 720 reserved GPU-hours"
+  - value: "23,040"
+    why: "46,080 × 50% idle"
+video:
+  - slide: title
+    heading: "Multi-tenant GPU isolation & quota"
+    sub: "A Socratic walkthrough of Lesson 25"
+    say: >
+      Welcome to Lesson 25. You know SKU pools, topology, gangs, serving and cell routing. Now put many tenants on the same fleet: how they're isolated, how quota is reserved and borrowed, and how you bill for it.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Soft vs hard multi-tenancy on GPUs: when do MIG, exclusive, time-slice, and MPS each fit?"
+    say: >
+      First question. Soft versus hard multi-tenancy on GPUs. When do MIG, exclusive GPUs, time-slicing and MPS each fit, and what don't they guarantee?
+    pause: 7
+  - slide: answer
+    heading: "Soft sharing is utilization; hard is tenancy"
+    bullets:
+      - "Exclusive: train gangs, MoE EP, strict-SLO decode"
+      - "MIG: hard HW partitions, multi-tenant inference"
+      - "Time-slice / MPS: one trust domain only"
+      - "Tenancy = MIG / exclusive + NetPol + RBAC"
+    say: >
+      Exclusive GPUs are hard isolation on the device. They fit training gangs, MoE expert parallel and strict-SLO decode, but over-fragmentation leaves full GPUs idle.
+      MIG gives hard hardware partitions of HBM and SMs, so it fits multi-tenant inference and notebooks.
+      Time-slicing and MPS are soft. They improve utilization within one trust domain, but guarantee no isolation. The failure is two tenants on one time-sliced GPU and SLO chaos.
+      So soft sharing is utilization. MIG, exclusive, NetworkPolicy and RBAC are tenancy.
+  - slide: diagram
+    heading: "Tenants → quota control plane → cells → chargeback"
+    caption: "Tenant = namespace + ResourceQuota + PriorityClass + Kueue CQ/LQ in a cohort · MIG and exclusive pools per cell · isolation floor · meters"
+    say: >
+      Here's the picture. Tenants, an org or a product, enter through a quota and fair-share control plane.
+      A tenant is a namespace, a ResourceQuota, a PriorityClass and a Kueue ClusterQueue and LocalQueue in a cohort. Not a spreadsheet.
+      Each cell has MIG and exclusive pools, with per-cell hard ceilings. Everything sits on an isolation floor, and meters feed chargeback.
+  - slide: question
+    q: "Why does a ResourceQuota that only lists nvidia.com/gpu fail on a MIG pool?"
+    say: >
+      Second question. Why does a ResourceQuota that only lists nvidia dot com slash gpu fail on a MIG pool?
+    pause: 6
+  - slide: answer
+    heading: "Quota that ignores MIG profiles is a fake ceiling"
+    bullets:
+      - "MIG pods request nvidia.com/mig-* resources"
+      - "Quota on gpu only → MIG pods schedule unbounded"
+      - "Add hard limits per mig-* profile"
+      - "Meter MIG profile-hours for chargeback"
+    say: >
+      MIG pods request MIG profile resources, not the whole-GPU resource. A quota on whole GPUs only doesn't count them, so MIG pods schedule unbounded.
+      Add hard limits for every MIG profile, and align ResourceQuota and ClusterQueue flavors with the resources actually advertised.
+      The inverse failure: a tenant whose quota is full while nodes show free GPUs, because the quota is on the wrong resource name or the wrong cell.
+      And chargeback should meter MIG profile-hours, not just whole GPU-hours.
+  - slide: question
+    q: "Walk reserved vs burst reclaim when a starved owner returns."
+    say: >
+      Third question. A team lends its reserved quota, and another team bursts into it. The owner comes back. Walk the reclaim.
+    pause: 6
+  - slide: answer
+    heading: "Nominal is reserved; borrow is burst with reclaim"
+    bullets:
+      - "Nominal = reserved; borrowing = burst"
+      - "Owner returns → reclaimWithinCohort preempts burst"
+      - "Burst must be preemptible"
+      - "Fair-share weights stop burst monopolies"
+    say: >
+      Nominal quota is reserved. Borrowing is burst, and burst must be reclaimable.
+      When the owner returns, reclaim within cohort preempts the borrowers. That only works if burst workloads are preemptible. A non-preemptible priority class means the owner can't get its own GPUs back.
+      Under contention, fair-share weights decide who gets the shared burst, so one tenant can't own all of it for days.
+      And don't shatter NVLink or NCCL domains to look fair. Topology fit is part of admission.
+  - slide: question
+    q: "How should chargeback work, and which security controls stop cross-tenant exfil?"
+    say: >
+      Last question. How should chargeback be metered? And which controls stop one tenant reading another tenant's weights?
+    pause: 6
+  - slide: answer
+    heading: "Bill allocation; isolate weights per tenant"
+    bullets:
+      - "Bill GPU-hours / HBM-GB-hours / KV-seat-hours"
+      - "Show idle and fragmentation separately"
+      - "Per-tenant prefix, GetObject-only WI, RO mounts"
+      - "tenant_id in auth, rate limits, and KV keys"
+    say: >
+      Bill allocation, not SM percent: GPU-hours, HBM gigabyte-hours and KV seat-hours. Show reserved idle and fragmentation separately, or finance gets angry at an idle bill they can't see.
+      For security, give each tenant its own weight prefix, with GetObject-only Workload Identity scoped to that prefix and no shared wildcard. Use read-only mounts and no shared writable model cache.
+      Deny cross-tenant PVC and Secret mounts at admission.
+      And on a shared model, put the tenant ID in auth, rate limits and KV cache keys, or KV can leak across tenants.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Soft sharing is utilization; MIG/exclusive is tenancy"
+      - "A tenant is ns + quota + priority + CQ/LQ"
+      - "Quota that ignores MIG profiles is a fake ceiling"
+      - "Don't shatter NVLink domains to look fair"
+      - "tenant_id in auth, rate limits, and KV keys"
+    say: >
+      Soundbites.
+      Soft sharing is utilization. MIG, exclusive, NetworkPolicy and RBAC are tenancy.
+      A tenant is a namespace, quota, priority class and queues in a cohort, not a spreadsheet.
+      Quota that ignores MIG profiles is a fake ceiling.
+      Don't shatter NVLink domains to look fair.
+      And shared-model inference needs the tenant ID in auth, rate limits and KV keys.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Name the tenant control objects and what each one does."
+    hint: "Six objects."
+    answer: |
+      - **ResourceQuota:** a hard ceiling per namespace, including each `mig-*` profile.
+      - **LimitRange:** defaults and limits per pod.
+      - **PriorityClass:** preemption order.
+      - **ClusterQueue:** the nominal (reserved) contract.
+      - **LocalQueue:** the tenant's submission point.
+      - **Cohort:** the lend/borrow group with fair-share.
+  - q: "Train BusBw collapses after a \"fair\" placement. Why?"
+    hint: "Lesson 19."
+    answer: |
+      The gang was packed across rails for balance. Use topology flavors and refuse cross-rail gangs (L19).
+  - q: "Fragmentation is high and the free capacity is unusable. What's the fix?"
+    hint: "MIG profile mix."
+    answer: |
+      The MIG profile mix is wrong. Run a defrag window, keep separate profile pools, and track a fragmentation metric.
+  - q: "A tenant is starved while a green cell sits empty. Why?"
+    hint: "SPOG vs cells."
+    answer: |
+      The single-pane-of-glass quota isn't mapped to cell admission. Use per-cell ceilings plus L24 capacity routing for inference. SPOG alone oversubscribes reality.
+  - q: "A shared writable `/models` cache got poisoned. What's the fix?"
+    hint: "Per-tenant RO."
+    answer: |
+      Use read-only per-tenant caches or a content-addressed RO blob store, with no shared writable cache across trust domains (L14).
+  - q: "How do you measure per-tenant SLOs without exploding cardinality?"
+    hint: "LocalQueue + router."
+    answer: |
+      Map LocalQueue → tenant namespace for admission wait, and use router metrics by `fairness_id` for TTFT and outcomes (engines carry no tenant label). Add a noisy-neighbor detector (shared vs exclusive TTFT/ITL delta) and reclaim timing.
+
+      Example SLOs: reserved quota reclaimable within 10 min for 99% of reclaim events, 99.9% per-tenant availability on hard-isolated tiers, and soft tiers get availability only.
+quiz:
+  - kind: mc
+    q: "What does time-slicing or MPS guarantee between tenants?"
+    options: ["Hard memory isolation", "Nothing: it's utilization within one trust domain", "Fault isolation", "SLO isolation"]
+    answer: 1
+    explain: "Move untrusted tenants to MIG or exclusive (L18)."
+  - kind: mc
+    q: "One tenant has owned all the burst for days. What's missing?"
+    options: ["More GPUs", "Cohort fairSharing weights + reclaimWithinCohort", "Time-slicing", "Bigger quota"]
+    answer: 1
+    explain: "Fair-share weights stop burst monopolies (L20)."
+  - kind: mc
+    q: "Chargeback shows high utilization, yet finance is angry about an idle bill. Why?"
+    options: ["Wrong currency", "Billing SM% instead of allocation; reserved idle is invisible", "MIG", "Too many tenants"]
+    answer: 1
+    explain: "Bill allocation + reserved, and show idle waste separately."
+  - kind: scenario
+    q: "The owner can't reclaim its reserved quota. What do you check?"
+    answer: |
+      Whether preemption is disabled, or the burst workloads use a non-preemptible PriorityClass. Fix the preemption policy and make burst preemptible.
+  - kind: scenario
+    q: "KV leaks across tenants on a shared model. Cause and fix?"
+    answer: |
+      The cache key is missing `tenant_id`. Partition KV by tenant, and enforce authZ on the request path (L21).
+  - kind: capacity
+    q: "A tenant reserves 64 GPUs and uses them half the time for a 30-day month. How many GPU-hours are reserved, and how many sit idle?"
+    answer: |
+      Reserved: 64 × 720 = **46,080** GPU-hours. Idle at 50%: **23,040** GPU-hours. Bill the reservation, but show that idle waste separately so the tenant can lend it to the cohort.
+  - kind: capacity
+    q: "Example SLO: reserved quota reclaimable within 10 min for 99% of reclaim events. With 300 reclaim events a month, how many may take longer?"
+    answer: |
+      300 × 1% = **3** reclaim events a month may exceed 10 minutes. Track them via `InCohortReclamation` preemption timing.
+  - kind: security
+    q: "A training SA mounted another tenant's PVC. What's the fix?"
+    answer: |
+      Admission (VAP) that denies cross-tenant PVC/Secret mounts, plus namespace-scoped RBAC. Also use per-tenant weight prefixes with GetObject-only WI and no shared wildcard.
+explain_back:
+  prompt: "Explain how you run many tenants on one GPU fleet safely and fairly."
+  answer: |
+    "A tenant is a namespace with ResourceQuota (including every MIG profile), a PriorityClass, and a Kueue ClusterQueue in a cohort. Nominal quota is reserved. Burst borrows from the cohort, is preemptible, and gets reclaimed when the owner returns, with fair-share weights keeping one tenant from hogging burst. Per-cell ceilings keep the global quota honest, and topology fit beats looking fair.
+
+    Hard tenancy means MIG or exclusive GPUs plus NetPol and RBAC, while time-slicing stays within one trust domain. Weights use per-tenant prefixes with GetObject-only identity, read-only mounts, and tenant_id in KV keys. Billing is on allocation, with idle and fragmentation shown separately."

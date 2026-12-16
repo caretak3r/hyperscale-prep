@@ -1,0 +1,216 @@
+---
+title: "34 — Agent/tool sandboxing, side-effect controls & egress policy (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 34 — Agent/tool sandboxing, side-effect controls & egress policy
+
+*Socratic companion to [Lesson 34 — Agent/tool sandboxing, side-effect controls & egress policy](/lessons/34-agent-tool-sandboxing-egress-policy). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:00)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/34-agent-tool-sandboxing-egress-policy-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-34-agent-tool-sandboxing-egress-policy.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/34-agent-tool-sandboxing-egress-policy.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-34-agent-tool-sandboxing-egress-policy.mp4) (3.9 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Design egress so a sandbox can `pip install` from PyPI and call one internal API, and nothing else.
+
+<details>
+<summary>Hint</summary>
+
+Resolve only the proxy.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The sandbox can resolve exactly one name, the proxy (Cilium DNS allowlist). The proxy allowlists PyPI and the one internal API and injects that API's credential. Deny `169.254.169.254` + IPv6 metadata and the kube API. Prove it with deny-path CI tests.
+
+</details>
+
+### Q2. Exfil happened with egress "locked down". How?
+
+<details>
+<summary>Hint</summary>
+
+DNS.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Open DNS: data was encoded in subdomain labels. Use a DNS allowlist via the Cilium DNS proxy, resolve only the proxy, and alert on label entropy.
+
+</details>
+
+### Q3. A sandbox read cloud credentials. What failed?
+
+<details>
+<summary>Hint</summary>
+
+Metadata.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The metadata server was reachable and the node IAM role was inherited. Deny metadata (IPv4 + IPv6), set IMDSv2 hop limit 1, put no node role on sandbox pools, and use WI with zero bindings.
+
+</details>
+
+### Q4. A sandbox listed pods and secrets. Why?
+
+<details>
+<summary>Hint</summary>
+
+Token automount.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The SA token was automounted on a hand-written `Sandbox`. Kyverno requires `automountServiceAccountToken: false`, and the sandbox SA has no RBAC bindings.
+
+</details>
+
+### Q5. All sandboxes lost egress at once. Why?
+
+<details>
+<summary>Hint</summary>
+
+Shared template.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Someone edited the shared template's NetworkPolicy. Version templates, roll pools gradually, and send policy changes through canary.
+
+</details>
+
+### Q6. Which SLIs keep the security path fast enough to stay on?
+
+<details>
+<summary>Hint</summary>
+
+Claim, pool, proxy, denials.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Claim/creation latency.
+- Warm-pool ready depth.
+- Egress proxy latency/errors.
+- **Legitimate-call denials** (the control's false-positive rate).
+- Escape attempts (zero expected).
+
+Example SLOs: p95 claim ≤ 2 s warm, pool never empty &gt; 1 min, proxy ≤ 20 ms p99, and &lt; 0.1% of allowlisted calls denied.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"An agent posted internal docs to a pastebin. What's the most likely cause?"} options={["Kernel escape", "The template used the \"Managed\" default, which allows the public internet", "Bad prompt", "gVisor bug"]} answer={1}>
+
+The agent-sandbox secure default blocks RFC1918/metadata but allows the internet. Ship explicit DNS + proxy-only rules per template.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"A $2,000 refund was approved as $20. What's the fix?"} options={["Lower limits", "Approval token carries args_hash + expiry; gateway re-checks", "More reviewers", "Shadow mode"]} answer={1}>
+
+Approval binds to the exact arguments.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"What do microVMs (Kata/Firecracker) buy over gVisor?"} options={["Faster syscalls", "A hardware virtualization boundary, at a memory and cold-start cost", "No cost", "GPU access"]} answer={1}>
+
+gVisor buys density and a smaller kernel surface instead.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Shadow traffic sent real emails. What's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+The shadow path wasn't stubbing class ≥ `write`. The gateway denies non-read when `context.shadow`, and the shadow namespace gets its own NetPol (L31).
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** A refund was issued twice. Why, and what's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+The agent retried after a timeout and there was no idempotency. The gateway requires an idempotency key, with downstream dedupe and plan → apply.
+
+</details>
+
+**6. Capacity math.** Launch traffic brings 20 sandbox claims per second, and a cold sandbox takes 30 s to create. How deep must the warm pool be?
+
+<details>
+<summary>Show answer</summary>
+
+By Little's law, 20 × 30 = **600** sandboxes in flight during refill, so keep at least ~600 warm, or claims fall back to cold starts and refill churn loads the API server.
+
+</details>
+
+**7. Capacity math.** Example SLO: under 0.1% of allowlisted calls denied. At 2,000,000 allowlisted calls a day, what's the ceiling?
+
+<details>
+<summary>Show answer</summary>
+
+2,000,000 × 0.1% = **2,000** false denials a day. Above that, teams start routing around the control.
+
+</details>
+
+**8. Security.** Which ML assets must sandbox identities never touch?
+
+<details>
+<summary>Show answer</summary>
+
+Weights and checkpoints (explicit Deny on `models/*` and `checkpoints/*`), training data and golden sets (`datasets/*`, `golden/*`), and the catalog write path. Never schedule sandboxes on GPU inference or training nodes.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you'd let agents run untrusted code and tools safely at fleet scale.
+
+<details>
+<summary>Model answer</summary>
+
+"Model output is untrusted input, so enforcement lives in the gateway, the sandbox, and the egress plane, not the prompt. The gateway validates schemas, classes side effects, binds approvals to an args hash with expiry, requires idempotency keys and plan → apply, and stubs writes in shadow. Sandboxes run on gVisor or microVMs by threat tier, on tainted pools away from GPUs, with no SA token, no metadata access, and no credentials. Egress is default deny: DNS resolves only the proxy, the proxy allowlists destinations, and it injects credentials.
+
+I size warm pools from arrival × refill and give the controller its own APF level."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 34 — Agent/tool sandboxing, side-effect controls & egress policy](/lessons/34-agent-tool-sandboxing-egress-policy)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/34-agent-tool-sandboxing-egress-policy.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

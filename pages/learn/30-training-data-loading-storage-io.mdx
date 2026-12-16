@@ -1,0 +1,220 @@
+---
+title: "30 — Training storage & data loading at scale: streaming, caching tiers, I/O stalls (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 30 — Training storage & data loading at scale: streaming, caching tiers, I/O stalls
+
+*Socratic companion to [Lesson 30 — Training storage & data loading at scale: streaming, caching tiers, I/O stalls](/lessons/30-training-data-loading-storage-io). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:08)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/30-training-data-loading-storage-io-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-30-training-data-loading-storage-io.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/30-training-data-loading-storage-io.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-30-training-data-loading-storage-io.mp4) (4.0 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. An elastic restart goes from 256 to 240 nodes. What must hold so data isn't repeated or skipped?
+
+<details>
+<summary>Hint</summary>
+
+Global offset.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Data order must be defined by a **global sample offset** fixed over canonical nodes, not physical ranks. `StatefulDataLoader` alone saves per-rank cursors, and those don't map onto a different rank count.
+
+</details>
+
+### Q2. `DataLoader worker killed by signal: Bus error`. What's the fix?
+
+<details>
+<summary>Hint</summary>
+
+shm.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+`/dev/shm` is too small (64 MB default). Mount `emptyDir: {medium: Memory, sizeLimit: ...}` at `/dev/shm` and include it in the memory limit.
+
+</details>
+
+### Q3. Worker RSS grows every epoch until OOMKilled. Why?
+
+<details>
+<summary>Hint</summary>
+
+Copy-on-access.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Copy-on-access of Python objects in the Dataset, or prefetch that's too deep for large samples. Use numpy/Arrow/mmap indexes, lower `prefetch_factor`, and set `persistent_workers=True`.
+
+</details>
+
+### Q4. Loss looks suspiciously good, then evals don't improve. Why?
+
+<details>
+<summary>Hint</summary>
+
+Splitting.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The `IterableDataset` isn't split by rank/worker, so each sample is seen many times. Use `split_by_node` + `split_by_worker`, and assert unique sample IDs across ranks in a smoke test.
+
+</details>
+
+### Q5. Why can an LRU cache get a near-zero hit rate?
+
+<details>
+<summary>Hint</summary>
+
+Random order.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+LRU over a dataset bigger than the cache, read in random order, keeps evicting what comes next. Size the cache for the working set, use shard affinity, or stream and accept object-store throughput.
+
+</details>
+
+### Q6. Which SLIs show storage stealing goodput?
+
+<details>
+<summary>Hint</summary>
+
+Input stall.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Input-stall fraction (data-wait ÷ step time).
+- Node I/O PSI.
+- NVMe cache hit/fill.
+- Shared-tier throughput vs plan.
+- Data-position correctness on resume.
+
+Example SLOs: input stall ≤ 2% of step time for 99% of steps, NVMe cache hit ≥ 95% after the first epoch, and shared-tier p99 first-byte ≤ 50 ms.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"Step time spikes every time a checkpoint saves. Why?"} options={["GPU throttling", "DCP write bursts saturate the same Lustre OSTs the data reads from", "Shuffle buffer", "DNS"]} answer={1}>
+
+Use a separate FS/bucket for checkpoints and an NVMe first tier.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"Every epoch has the identical order. What's missing?"} options={["More workers", "DistributedSampler.set_epoch per epoch", "Bigger cache", "Prefetch"]} answer={1}>
+
+Call it every epoch and log the first sample ID per epoch.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"What does prefetch hide?"} options={["Throughput shortfalls", "Latency, not throughput", "Metadata storms", "CPU throttling"]} answer={1}>
+
+If decode can't keep up on average, a deeper queue just drains slower.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Which workload needs a parallel filesystem: an 8B LLM on pre-tokenized data, or a ViT at thousands of images/s per GPU?
+
+<details>
+<summary>Show answer</summary>
+
+The vision model, which is genuinely bandwidth-bound (hundreds of MB/s per GPU). The LLM needs kilobytes/s per GPU, so it breaks on startup storms, metadata, tail latency, and checkpoint contention, not bandwidth.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** Average CPU is 60% of the limit, but the loader stalls periodically. Why?
+
+<details>
+<summary>Show answer</summary>
+
+CFS quota throttling in bursts. Use Guaranteed QoS + the static CPU manager with integer CPUs, and check `nr_throttled`.
+
+</details>
+
+**6. Capacity math.** Use the lesson's math: 70B at ~950 tokens/s/GPU with 4-byte token IDs on 16,384 GPUs, vs vision at 2,000 images/s × ~110 KB on 512 nodes.
+
+<details>
+<summary>Show answer</summary>
+
+- **LLM:** about **4 KB/s** per GPU, about **60 MB/s** total. One object-store prefix suffices.
+- **Vision:** about **220 MB/s** per GPU, 1.8 GB/s per node, about **0.9 TB/s** total. That's storage-, network-, and decode-bound.
+
+</details>
+
+**7. Capacity math.** Example SLO: input stall ≤ 2% of step time. What's the per-step stall budget on a 1.3 s step?
+
+<details>
+<summary>Show answer</summary>
+
+1.3 s × 2% = **26** ms of data-wait per step, measured on the **slowest rank**, since it paces everyone.
+
+</details>
+
+**8. Security.** Name two ways a data loader can execute attacker-controlled code, and the control for each.
+
+<details>
+<summary>Show answer</summary>
+
+- **Pickle in data formats:** use safe formats (Arrow/MDS/numpy), with no pickle.
+- **WebDataset `pipe:` URLs run through a shell:** build shard lists only from a signed manifest.
+
+Also give the trainer a read-only identity on write-once snapshots.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you keep GPUs fed during large-scale training.
+
+<details>
+<summary>Model answer</summary>
+
+"I start with bytes per second. Pre-tokenized LLM data is only kilobytes per second per GPU, so the real problems are startup storms, metadata, and tail latency. Vision is genuinely bandwidth-bound. I pack data into large shards with a precomputed index, prewarm the NVMe tier before admission, keep checkpoints off the data filesystem, and alert on max-rank data-wait, because the slowest loader paces everyone. Loader position is a global sample offset in the checkpoint.
+
+The dataset is part of the supply chain: write-once snapshots, signed manifests, a read-only trainer identity, no pickle, and the snapshot ID in every checkpoint."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 30 — Training storage & data loading at scale: streaming, caching tiers, I/O stalls](/lessons/30-training-data-loading-storage-io)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/30-training-data-loading-storage-io.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

@@ -1,0 +1,176 @@
+lesson: 30
+title: "Training storage & data loading at scale: streaming, caching tiers, I/O stalls"
+derived:
+  - value: "26"
+    why: "1.3 s step × 2% = 26 ms input-stall budget per step"
+video:
+  - slide: title
+    heading: "Training data loading & storage I/O"
+    sub: "A Socratic walkthrough of Lesson 30"
+    say: >
+      Welcome to Lesson 30. Lesson 29 kept a big training job alive through hardware failure. This lesson covers the other way the same job wastes money while every pod reports Running: the GPUs are waiting for data.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Do the bytes/s math: pre-tokenized LLM vs vision. Which is bandwidth-bound?"
+    say: >
+      First question. Do the bytes per second math for pre-tokenized LLM training versus a vision model. Which one is actually bandwidth-bound?
+    pause: 7
+  - slide: answer
+    heading: "Do the bytes/s math first"
+    bullets:
+      - "70B LLM: ~950 tokens/s/GPU × 4 B ≈ 4 KB/s per GPU"
+      - "16,384 GPUs ≈ 60 MB/s total: one prefix can do it"
+      - "Vision: 2,000 img/s × ~110 KB ≈ 220 MB/s per GPU"
+      - "512 nodes ≈ 0.9 TB/s: storage, network, decode all bind"
+    say: >
+      A 70B dense model at about 400 teraflops per H100 processes about 950 tokens per second per GPU. Each token ID is 4 bytes, so a GPU needs about 4 kilobytes per second. 16,384 GPUs need about 60 megabytes per second in total. A single object-store prefix can do that. That job isn't bandwidth-bound. It's startup, metadata and tail-bound.
+      Vision is different. 2,000 images per second per GPU at about 110 kilobytes each is 220 megabytes per second per GPU, 1.8 gigabytes per node, and about 0.9 terabytes per second across 512 nodes. Now storage, network and decode CPU are all real limits.
+  - slide: diagram
+    heading: "Snapshot → tiers → workers → GPU"
+    caption: "Object store → parallel FS → node NVMe → page cache · fetch → decode → shuffle buffer → collate → pin → H2D copy"
+    say: >
+      Here's the path. An immutable dataset snapshot lives in the object store, then moves through a tier ladder: parallel filesystem, node NVMe cache and page cache.
+      On each node, loader workers fetch shards, decode, fill a shuffle buffer, collate, pin memory, and copy host to device non-blocking.
+      Each stage hides a different kind of stall, and the SLI is data wait per rank.
+  - slide: question
+    q: "First epoch 3× slower and 503 SlowDown storms at start. Why?"
+    say: >
+      Second question. Your thousand-node job's first epoch is three times slower than the rest, and the first ten minutes are full of 503 SlowDown errors. Name both causes and the fixes.
+    pause: 7
+  - slide: answer
+    heading: "Small files are a metadata problem"
+    bullets:
+      - "Cold lazy-load FS / NVMe cache → prewarm before admission"
+      - "Gate admission on warm status"
+      - "2,000 nodes LIST + GET one prefix → 503 storm"
+      - "Precomputed index, hash-spread prefixes, jittered start"
+    say: >
+      The slow first epoch is a lazy-loading filesystem, or a cold NVMe cache filling from the object store. Prewarm before admission, and gate admission on warm status.
+      The 503 storm is thousands of nodes listing and getting one prefix at once. Use a precomputed index, never LIST a bucket at job start, spread prefixes with hashes, jitter the start, and retry with backoff.
+      And pack small files into shards of a hundred megabytes to a gigabyte. Small files are a metadata problem.
+  - slide: question
+    q: "Every rank reports the same step time and SM-active sawtooths. Find the stall."
+    say: >
+      Third question. Every rank reports 1.3 seconds per step, SM active sawtooths every 40 steps, and average CPU is 55% of the limit. How do you find the stall?
+    pause: 6
+  - slide: answer
+    heading: "Alert on max-rank data-wait"
+    bullets:
+      - "Slowest rank's loader paces everyone"
+      - "Per-rank data-wait metric, not average GPU util"
+      - "CFS throttling in bursts: Guaranteed QoS, integer CPUs"
+      - "Checkpoint bursts on the same FS → separate them"
+    say: >
+      In synchronous training, the slowest rank's dataloader sets the pace for everyone, so every rank reports the same step time. Measure data wait per rank and alert on the max, not on average GPU utilization.
+      Likely culprits: a cold cache or slow shard on one node; CPU quota throttling in bursts even at 55% average, so use Guaranteed QoS with integer CPUs and check throttled counts; and checkpoint write bursts hitting the same filesystem the data is read from.
+      Prefetch hides latency, not throughput. If decode can't keep up on average, a deeper queue just drains slower.
+  - slide: question
+    q: "How do you make the dataset part of the supply chain?"
+    say: >
+      Last question. The dataset is part of the model. How do you stop a compromised trainer changing data, catch a poisoned shard, and trace every model that trained on a snapshot?
+    pause: 6
+  - slide: answer
+    heading: "The dataset is part of the model"
+    bullets:
+      - "Immutable, write-once snapshots (Object Lock / retention)"
+      - "Signed hash manifests; read-only trainer identity"
+      - "No pickle in data formats; WebDataset pipe: is code"
+      - "Snapshot ID in every checkpoint and released model"
+    say: >
+      Train only from write-once versioned snapshots, with Object Lock or retention, and "latest" as a pointer you flip deliberately.
+      Sign a hash manifest per snapshot, and give the trainer a read-only identity, so a compromised trainer can't change data and a poisoned shard fails its hash.
+      Data loaders deserialize untrusted bytes, so no pickle in data formats. And WebDataset pipe URLs run through a shell, so a shard list is code. Build it from the signed manifest.
+      Record the snapshot ID in every checkpoint and released model, so you can answer which models trained on a given snapshot.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Do the bytes-per-second math first"
+      - "Small files are a metadata problem"
+      - "Slowest rank's loader paces everyone"
+      - "Prefetch hides latency, not throughput"
+      - "Loader position is checkpoint state"
+    say: >
+      Soundbites.
+      Do the bytes per second math first. Most LLM jobs aren't bandwidth-bound.
+      Small files are a metadata problem.
+      The slowest rank's dataloader paces everyone, so alert on max-rank data wait.
+      Prefetch hides latency, not throughput.
+      And the dataloader position is checkpoint state, as a global sample offset.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "An elastic restart goes from 256 to 240 nodes. What must hold so data isn't repeated or skipped?"
+    hint: "Global offset."
+    answer: |
+      Data order must be defined by a **global sample offset** fixed over canonical nodes, not physical ranks. `StatefulDataLoader` alone saves per-rank cursors, and those don't map onto a different rank count.
+  - q: "`DataLoader worker killed by signal: Bus error`. What's the fix?"
+    hint: "shm."
+    answer: |
+      `/dev/shm` is too small (64 MB default). Mount `emptyDir: {medium: Memory, sizeLimit: ...}` at `/dev/shm` and include it in the memory limit.
+  - q: "Worker RSS grows every epoch until OOMKilled. Why?"
+    hint: "Copy-on-access."
+    answer: |
+      Copy-on-access of Python objects in the Dataset, or prefetch that's too deep for large samples. Use numpy/Arrow/mmap indexes, lower `prefetch_factor`, and set `persistent_workers=True`.
+  - q: "Loss looks suspiciously good, then evals don't improve. Why?"
+    hint: "Splitting."
+    answer: |
+      The `IterableDataset` isn't split by rank/worker, so each sample is seen many times. Use `split_by_node` + `split_by_worker`, and assert unique sample IDs across ranks in a smoke test.
+  - q: "Why can an LRU cache get a near-zero hit rate?"
+    hint: "Random order."
+    answer: |
+      LRU over a dataset bigger than the cache, read in random order, keeps evicting what comes next. Size the cache for the working set, use shard affinity, or stream and accept object-store throughput.
+  - q: "Which SLIs show storage stealing goodput?"
+    hint: "Input stall."
+    answer: |
+      - Input-stall fraction (data-wait ÷ step time).
+      - Node I/O PSI.
+      - NVMe cache hit/fill.
+      - Shared-tier throughput vs plan.
+      - Data-position correctness on resume.
+
+      Example SLOs: input stall ≤ 2% of step time for 99% of steps, NVMe cache hit ≥ 95% after the first epoch, and shared-tier p99 first-byte ≤ 50 ms.
+quiz:
+  - kind: mc
+    q: "Step time spikes every time a checkpoint saves. Why?"
+    options: ["GPU throttling", "DCP write bursts saturate the same Lustre OSTs the data reads from", "Shuffle buffer", "DNS"]
+    answer: 1
+    explain: "Use a separate FS/bucket for checkpoints and an NVMe first tier."
+  - kind: mc
+    q: "Every epoch has the identical order. What's missing?"
+    options: ["More workers", "DistributedSampler.set_epoch per epoch", "Bigger cache", "Prefetch"]
+    answer: 1
+    explain: "Call it every epoch and log the first sample ID per epoch."
+  - kind: mc
+    q: "What does prefetch hide?"
+    options: ["Throughput shortfalls", "Latency, not throughput", "Metadata storms", "CPU throttling"]
+    answer: 1
+    explain: "If decode can't keep up on average, a deeper queue just drains slower."
+  - kind: scenario
+    q: "Which workload needs a parallel filesystem: an 8B LLM on pre-tokenized data, or a ViT at thousands of images/s per GPU?"
+    answer: |
+      The vision model, which is genuinely bandwidth-bound (hundreds of MB/s per GPU). The LLM needs kilobytes/s per GPU, so it breaks on startup storms, metadata, tail latency, and checkpoint contention, not bandwidth.
+  - kind: scenario
+    q: "Average CPU is 60% of the limit, but the loader stalls periodically. Why?"
+    answer: |
+      CFS quota throttling in bursts. Use Guaranteed QoS + the static CPU manager with integer CPUs, and check `nr_throttled`.
+  - kind: capacity
+    q: "Use the lesson's math: 70B at ~950 tokens/s/GPU with 4-byte token IDs on 16,384 GPUs, vs vision at 2,000 images/s × ~110 KB on 512 nodes."
+    answer: |
+      - **LLM:** about **4 KB/s** per GPU, about **60 MB/s** total. One object-store prefix suffices.
+      - **Vision:** about **220 MB/s** per GPU, 1.8 GB/s per node, about **0.9 TB/s** total. That's storage-, network-, and decode-bound.
+  - kind: capacity
+    q: "Example SLO: input stall ≤ 2% of step time. What's the per-step stall budget on a 1.3 s step?"
+    answer: |
+      1.3 s × 2% = **26** ms of data-wait per step, measured on the **slowest rank**, since it paces everyone.
+  - kind: security
+    q: "Name two ways a data loader can execute attacker-controlled code, and the control for each."
+    answer: |
+      - **Pickle in data formats:** use safe formats (Arrow/MDS/numpy), with no pickle.
+      - **WebDataset `pipe:` URLs run through a shell:** build shard lists only from a signed manifest.
+
+      Also give the trainer a read-only identity on write-once snapshots.
+explain_back:
+  prompt: "Explain how you keep GPUs fed during large-scale training."
+  answer: |
+    "I start with bytes per second. Pre-tokenized LLM data is only kilobytes per second per GPU, so the real problems are startup storms, metadata, and tail latency. Vision is genuinely bandwidth-bound. I pack data into large shards with a precomputed index, prewarm the NVMe tier before admission, keep checkpoints off the data filesystem, and alert on max-rank data-wait, because the slowest loader paces everyone. Loader position is a global sample offset in the checkpoint.
+
+    The dataset is part of the supply chain: write-once snapshots, signed manifests, a read-only trainer identity, no pickle, and the snapshot ID in every checkpoint."

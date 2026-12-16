@@ -1,0 +1,215 @@
+---
+title: "24 — Multi-cluster inference routing & capacity planning across cells (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 24 — Multi-cluster inference routing & capacity planning across cells
+
+*Socratic companion to [Lesson 24 — Multi-cluster inference routing & capacity planning across cells](/lessons/24-multi-cluster-inference-routing-capacity). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:37)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/24-multi-cluster-inference-routing-capacity-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-24-multi-cluster-inference-routing-capacity.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/24-multi-cluster-inference-routing-capacity.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-24-multi-cluster-inference-routing-capacity.mp4) (3.4 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Walk a digest-pinned canary across cells.
+
+<details>
+<summary>Hint</summary>
+
+Hydrate → shift → pause → rollback.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Hydrate the new digest offline, with readiness gated on the digest and Gateway weight 0 until ready. Shift weight gradually with `x-model-digest` pinned, auto-pause on SLO burn, and roll back by weight. Canary a **cell or pool**, and never mix digests inside one sticky pool. Never `:latest` across cells.
+
+</details>
+
+### Q2. One cell dies and **all** regions return 5xx. Why?
+
+<details>
+<summary>Hint</summary>
+
+Retries.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Edge retries with no budget, or not enough healthy weights left. Use outlier ejection + a retry budget, and keep ≥ 2 green cells in the weights.
+
+</details>
+
+### Q3. TTFT is fine at the edge, but TPOT burns after failover. Why?
+
+<details>
+<summary>Hint</summary>
+
+Sticky decode.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The sticky decode session was lost, causing a re-prefill storm. Accept reconnect, use brownout, and **don't** invent cross-cell KV under fire.
+
+</details>
+
+### Q4. The GLB health check (TCP:443) is green while serving is in brownout. What's the fix?
+
+<details>
+<summary>Hint</summary>
+
+Deep health.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The health check is too shallow. Base health on SLO and capacity signals, not TCP. GPUs green ≠ cell green.
+
+</details>
+
+### Q5. Weight hydration races traffic. What's the fix?
+
+<details>
+<summary>Hint</summary>
+
+Readiness.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Hydrate offline, gate readiness on the digest, and keep Gateway weight at 0 until ready.
+
+</details>
+
+### Q6. Which SLIs turn per-cell SLOs into a global SLO?
+
+<details>
+<summary>Hint</summary>
+
+Edge outcome.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Global availability at the edge/router (`llm_d_epp_request_outcome_total`). The SLA uses this.
+- Per-cell TTFT and goodput.
+- Cell admit headroom: ready endpoints, KV utilization, and queue.
+- Failover correctness (traffic shifted ÷ intended).
+
+Example SLOs: 99.9% global over 28 days, each cell meets TTFT ≤ 1 s for 99% at its share plus N+1, and drains below 1% within 5 min.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"\"Balanced\" RPS, but one cell is SLO-red. Why?"} options={["Too many cells", "Round-robin ignores KV seats / roofline", "mTLS", "Canary"]} answer={1}>
+
+Route on `cell_admit = min(...)` and expose the binding term.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"NCCL is red, yet MoE is still being admitted. What's missing?"} options={["A DCGM exporter", "A `fabric_ok` term in min(); block EP admits", "More replicas", "A sticky key"]} answer={1}>
+
+A fabric gate belongs in the admit formula.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"The capacity dashboard shows only SM util. What should it show?"} options={["CPU", "KV seats + HBM + FLOPs + fabric + burn", "Pod count", "RPS only"]} answer={1}>
+
+SM util alone is a vanity metric (L23).
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** A cross-AZ "cell" flaps whenever one switch has trouble. What's wrong?
+
+<details>
+<summary>Show answer</summary>
+
+The cell isn't a fault domain. Revisit the topology and run sibling cells per AZ (L1, L5).
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** Drain a yellow cell without retry-amplifying it.
+
+<details>
+<summary>Show answer</summary>
+
+Outlier-eject first, enforce a retry budget with hedged cancel, brown out, and shift weight off the cell. Verify traffic drops below 1% within the drain SLO.
+
+</details>
+
+**6. Capacity math.** Four equal cells serve a region. To meet TTFT under N+1, what share of global traffic must each cell handle?
+
+<details>
+<summary>Show answer</summary>
+
+Normally **25%** each. After losing one, the three survivors carry **33.3%** each, so size every cell's admit terms (KV seats first) for 33.3%.
+
+</details>
+
+**7. Security.** The router SA can `PutObject` on weight buckets. What's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+Training WI was reused. Routers get GetObject-only or no weight creds at all (L13). No training SA on routers.
+
+</details>
+
+**8. Security.** Name controls on the routing path across cells.
+
+<details>
+<summary>Show answer</summary>
+
+Signed weights + digest pins (no `:latest`), private registries, RO mounts, GetObject-only WI, no training SA on routers, default-deny NetPol between cells allowing only gateway ferry CIDRs (L9), per-cell mTLS trust domains, and no casual cross-cell KV.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how traffic picks a cell and how the fleet survives one red cell.
+
+<details>
+<summary>Model answer</summary>
+
+"Cells are blast-radius units with independent control planes. The edge GLB picks a region, and Gateway or Envoy weights pick a cell from cell_admit, the minimum of KV seats, prefill FLOPs, decode HBM, fabric health, and SLO budget, so XID storms and NCCL failures move weight. Inside a cell, decode is sticky for KV, and I don't move KV across cells.
+
+When a cell goes red, outlier ejection and retry budgets keep it from amplifying, and survivors are sized for N+1: with four cells, each handles 33.3%. Canaries are digest-pinned, and routers are GetObject-only with NetPol and mTLS between cells."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 24 — Multi-cluster inference routing & capacity planning across cells](/lessons/24-multi-cluster-inference-routing-capacity)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/24-multi-cluster-inference-routing-capacity.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)
