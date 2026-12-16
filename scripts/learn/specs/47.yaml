@@ -1,0 +1,175 @@
+lesson: 47
+title: "DNS, service discovery & east-west load balancing"
+derived:
+  - value: "40"
+    why: "4,000 pods / 100 endpoints per EndpointSlice = 40 slices; also 4,000 × 10,000 = 40 million events"
+  - value: "0.01"
+    why: "100% − 99.99%"
+  - value: "1,000,000"
+    why: "illustrative query count"
+video:
+  - slide: title
+    heading: "DNS, discovery & east-west LB"
+    sub: "A Socratic walkthrough of Lesson 47"
+    say: >
+      Welcome to Lesson 47: DNS, service discovery and east-west load balancing at fleet scale. CoreDNS and NodeLocal DNSCache at 10K plus nodes, EndpointSlice fan-out, conntrack limits and inference gateway traffic.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Random 5-second stalls on outbound calls, worse at peak. Explain it down to conntrack."
+    say: >
+      First question. After a big training job starts, random pods see 5-second stalls on outbound calls. Explain it down to the conntrack step, and why NodeLocal DNSCache fixes it.
+    pause: 8
+  - slide: answer
+    heading: "The conntrack insert race"
+    bullets:
+      - "glibc sends A and AAAA in parallel on one UDP socket"
+      - "Both hit the kube-dns ClusterIP DNAT at once"
+      - "One loses the conntrack insert race → dropped → 5 s timeout"
+      - "NodeLocal DNSCache: NOTRACK, TCP upstream, no DNAT"
+    say: >
+      glibc sends A and AAAA queries in parallel from the same UDP socket. Both packets hit the kube-dns ClusterIP DNAT at once. Conntrack creates the entry at confirm, after DNAT, so the second packet fails with an insert collision and is dropped. glibc waits its 5-second timeout.
+      You'll see insert_failed climbing.
+      NodeLocal DNSCache fixes it. Pods talk to a link-local address on the node, 169.254.20.10, with NOTRACK rules, so there's no DNAT and no conntrack. The cache talks TCP upstream to CoreDNS.
+  - slide: diagram
+    heading: "Lookup → discovery → connection"
+    caption: "ndots + search domains → NodeLocal DNSCache (169.254.20.10, NOTRACK) → TCP to CoreDNS (cache, serve_stale) · EndpointSlices of 100 endpoints fanned out to every node · L4 vs L7 per-request balancing"
+    say: >
+      Here's the path. A lookup walks ndots and search domains, hits NodeLocal DNSCache, then goes over TCP to CoreDNS with caching and serve stale.
+      Discovery fans EndpointSlices of 100 endpoints out to every node. And connections are balanced at L4 by ClusterIP, or per request at L7 by a gateway.
+  - slide: question
+    q: "How many CoreDNS replicas does the default autoscaler give 10K nodes?"
+    say: >
+      Second question. How many CoreDNS replicas does the default cluster-proportional autoscaler give a 10,000 node cluster? Why is that a problem, and what do you run instead?
+    pause: 6
+  - slide: answer
+    heading: "Replicas are watchers"
+    bullets:
+      - "Default: max(cores/256, nodes/16)"
+      - "10,000 nodes / 16 = 625 replicas"
+      - "Each holds every Service + EndpointSlice and is a watcher"
+      - "Node caches in front; a few big replicas, min 6 max 40"
+    say: >
+      The default linear params give max of cores over 256 and nodes over 16. With 10,000 nodes that's 625 replicas.
+      Each one holds a full copy of every Service and EndpointSlice, and each one is a watcher on the API server.
+      With node caches in front, run a few big replicas instead. The lesson's tuned params are 2048 cores and 512 nodes per replica, with a min of 6 and a max of 40.
+  - slide: question
+    q: "Why does ClusterIP balance LLM traffic badly?"
+    say: >
+      Third question. One model server is at 100% KV cache while others sit idle. Why does ClusterIP balance LLM traffic badly, and what does an endpoint picker look at?
+    pause: 6
+  - slide: answer
+    heading: "Connections, not requests"
+    bullets:
+      - "L4 ClusterIP pins HTTP/2 / gRPC connections"
+      - "Route per request on queue depth + KV cache"
+      - "InferencePool endpoint picker (EPP)"
+      - "EPP down → fail-open to a plain fallback route"
+    say: >
+      ClusterIP balances connections, not requests. An HTTP/2 or gRPC connection is pinned to one backend, so one model server takes all the long requests.
+      For LLMs, route per request on queue depth and KV cache, with an InferencePool endpoint picker at an L7 gateway.
+      If the picker is slow, TTFT p99 jumps for every request. So scale and spread it, tune its scrape interval, and set fail-open with a plain fallback route.
+      And for long streams, LB idle timeouts must exceed the longest generation. AWS NLB defaults to 350 seconds.
+  - slide: question
+    q: "Who can redirect traffic or swap model weights through DNS?"
+    say: >
+      Last question. Name the permissions or paths that let someone redirect traffic or swap model weights through DNS or service discovery.
+    pause: 6
+  - slide: answer
+    heading: "DNS decides where every byte goes"
+    bullets:
+      - "Edit the coredns ConfigMap → cluster-wide hijack"
+      - "Create EndpointSlices → redirect a Service"
+      - "Pods reach port 53 only on node cache + CoreDNS"
+      - "Private DNS + digest/signature checks on weights"
+    say: >
+      Write access to the coredns ConfigMap in kube-system is a cluster-wide traffic hijack. One rewrite or hosts line can point a registry or bucket name anywhere. Manage the Corefile through GitOps with review, and give almost nobody update there.
+      Creating EndpointSlices can redirect a Service. That's tier zero too.
+      Pods should reach port 53 only on the node cache and CoreDNS, or a compromised pod can tunnel prompts or weights out in DNS queries. Use FQDN-aware egress and alarm on high-entropy subdomains.
+      And weights resolve through private DNS, with digests and signatures verified, so a hijacked name can't swap a model.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "ndots:5 turns one lookup into about ten queries"
+      - "5 s timeout = conntrack race; NodeLocal + NOTRACK fixes it"
+      - "A few big CoreDNS replicas, not hundreds"
+      - "ClusterIP balances connections, not requests"
+      - "Corefile and EndpointSlice writes are tier zero"
+    say: >
+      Soundbites.
+      ndots 5 turns one external lookup into about ten queries.
+      The 5-second timeout is a conntrack race, and NodeLocal DNSCache with NOTRACK fixes it.
+      Run a few big CoreDNS replicas, not hundreds of small ones.
+      ClusterIP balances connections, not requests.
+      And Corefile and EndpointSlice writes are tier-zero permissions.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Write a pod's resolv.conf and count the queries for `api.vendor.com`. How do you cut it?"
+    hint: "ndots:5."
+    answer: |
+      Any name with fewer than five dots walks each search suffix first (`serving.svc.cluster.local`, `svc.cluster.local`, `cluster.local`...), in A and AAAA, so it's about ten queries. To cut it, lower `ndots` per workload, use trailing dots for external names, and put node caches in front. The cost is that short names need care.
+  - q: "CoreDNS is at 100% CPU, with SERVFAIL spikes after a big job starts. Why?"
+    hint: "NXDOMAIN storm."
+    answer: |
+      An NXDOMAIN storm from ndots search walks, or a headless Service with thousands of records. Lower ndots, use trailing dots and node caches, give each job its own Service, and use bigger CoreDNS replicas.
+  - q: "External names fail randomly, but cluster names are fine. Why?"
+    hint: "Upstream pps."
+    answer: |
+      The upstream resolver's per-interface packet limit (AWS VPC: 1,024 pps per interface). Cache more (prefetch, longer TTLs), cut NXDOMAINs, spread CoreDNS, and add a regional resolver tier.
+  - q: "One node can't resolve anything, while the others are fine. Why?"
+    hint: "NodeLocal died."
+    answer: |
+      The NodeLocal pod died hard and left its NOTRACK rules and interface behind. Make it `system-node-critical` with guaranteed QoS, run a per-node DNS probe, and auto-restart and cordon on failure.
+  - q: "New connections fail at random on gateway nodes. Why?"
+    hint: "conntrack."
+    answer: |
+      The `nf_conntrack` table or the Cilium CT map is full. Raise limits per node type, shorten UDP and TIME_WAIT timeouts, and alarm at 70%.
+  - q: "Which SLIs belong to DNS?"
+    hint: "rcode, latency, conntrack."
+    answer: |
+      - SERVFAIL rate by rcode.
+      - Latency.
+      - Upstream health.
+      - Cache hit ratio.
+      - Conntrack headroom.
+
+      Example SLOs: 99.99% of queries answered without SERVFAIL, p99 ≤ 10 ms from NodeLocal, and conntrack ≤ 75% of the limit 99.9% of the time. Keep resolution in the cell.
+quiz:
+  - kind: mc
+    q: "A Service with >1,000 pods is missing endpoints in an old tool. Why?"
+    options: ["DNS", "It reads legacy Endpoints, which is truncated at 1,000", "RBAC", "CNI"]
+    answer: 1
+    explain: "Move clients to EndpointSlices."
+  - kind: mc
+    q: "Long generations get cut off at exactly 350 seconds. Where do you look?"
+    options: ["Model", "AWS NLB default idle timeout; proxy stream_idle_timeout and route timeouts", "GPU", "DNS"]
+    answer: 1
+    explain: "All of them must exceed the longest stream."
+  - kind: mc
+    q: "The API server's CPU jumps during job launch, and Cilium agents lag. What's the fix?"
+    options: ["More apiservers", "Batch EndpointSlice updates, one Service per job", "Restart Cilium", "Disable DNS"]
+    answer: 1
+    explain: "EndpointSlice churn fans out to 10K watchers."
+  - kind: scenario
+    q: "How does NodeLocal DNSCache hook in under iptables kube-proxy vs Cilium kube-proxy replacement?"
+    answer: |
+      In iptables mode, the upstream manifest binds a link-local IP on each node with NOTRACK rules. With Cilium kube-proxy replacement, a local redirect policy sends kube-dns traffic to the node-local pod.
+  - kind: scenario
+    q: "TTFT p99 jumps for every request through the gateway. What's the likely cause?"
+    answer: |
+      The endpoint picker is slow or overloaded, or its metrics scrape lags. Scale and spread the EPP, tune its scrape interval, and fail open with a plain fallback route.
+  - kind: capacity
+    q: "A 4,000-pod job launches behind one Service in a 10,000-node cluster. What's the fan-out math, unbatched?"
+    answer: |
+      4,000 / 100 per slice = **40** EndpointSlices. If each pod becoming ready updates a slice, that's up to 4,000 updates × 10,000 watchers ≈ **40** million watch events. Batch updates, and use one headless Service per job.
+  - kind: capacity
+    q: "Example SLO: 99.99% of DNS queries without SERVFAIL. How many SERVFAILs per **1,000,000** queries?"
+    answer: |
+      Budget = **0.01**% → 100 SERVFAILs per million. And a 1% SERVFAIL rate becomes a 1% error rate somewhere else.
+  - kind: security
+    q: "How do you stop DNS from being used as an exfiltration channel?"
+    answer: |
+      Allow port 53 only to the node cache and CoreDNS, and block direct DNS to the internet in NetworkPolicy and at the VPC firewall. Add FQDN-aware egress (`toFQDNs`), forward upstream to a logging resolver with threat feeds, and alarm on high-entropy subdomains and query bursts to one domain.
+explain_back:
+  prompt: "Explain how you run DNS and east-west traffic for a 10K-node GPU cluster."
+  answer: |
+    "NodeLocal DNSCache on every node with NOTRACK and TCP upstream removes the 5-second conntrack race and absorbs load. I lower ndots for workloads that call external names. CoreDNS runs a few big replicas, not 625. EndpointSlice updates are batched, and each job gets its own Service. For LLM traffic, an L7 gateway with an InferencePool endpoint picker routes per request on KV cache and queue depth, and timeouts exceed the longest stream. The Corefile and EndpointSlices are tier zero, and port 53 egress goes only to the node cache."

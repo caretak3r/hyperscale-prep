@@ -1,0 +1,180 @@
+lesson: 58
+title: "Agent identity & delegated authorization"
+derived:
+  - value: "5.5"
+    why: "5-minute token TTL + 30 s cache TTL, in minutes"
+  - value: "20"
+    why: "illustrative tool calls per task"
+  - value: "1,000"
+    why: "20 × 50 ms worst-case exchange overhead, in ms"
+  - value: "15.5"
+    why: "15-min max TTL + 30 s cache, in minutes"
+video:
+  - slide: title
+    heading: "Agent identity & delegated authorization"
+    sub: "A Socratic walkthrough of Lesson 58"
+    say: >
+      Welcome to Lesson 58: agent identity and delegated authorization. Per-agent workload identity, OAuth on-behalf-of and token exchange, short-lived scoped tool credentials, step-up approvals for risky actions, and fleet-wide agent kill switches.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Audit shows \"svc-agents\" for every refund. What's wrong with shared keys?"
+    say: >
+      First question. Your audit log shows svc-agents for every refund. Walk the shared API key per tool design to its three failures, and redesign it.
+    pause: 8
+  - slide: answer
+    heading: "Three identities, not one"
+    bullets:
+      - "Audit: can't tell which user or agent did it"
+      - "Isolation: the agent has platform scope, not the user's"
+      - "Revocation: rotating a shared key breaks everyone"
+      - "Token exchange: sub = user, act = agent, per hop"
+    say: >
+      Every agent call involves three identities: a user, an agent, and the platform it runs on. Shared keys collapse them.
+      Audit fails, because you can't tell which user or agent acted. Isolation fails, because the agent has the platform's scope, so a prompt-injected agent reads another customer's tickets. Revocation fails, because rotating a shared key breaks everyone, and a kill switch takes 40 minutes.
+      Redesign: agents get platform-attested workload identity, and every hop does an RFC 8693 token exchange with sub as the user and act as the agent, one audience per token. If a token doesn't have both, the audit log is lying to you.
+  - slide: diagram
+    heading: "Attest → exchange → scope → bind → kill"
+    caption: "Agent workload identity (SPIFFE, K8s SAs, Entra Agent ID, AgentCore) · RFC 8693 exchange with sub + act · scoped, sender-constrained tool credentials · step-up approvals · layered kill switches"
+    say: >
+      Here's the model. Agents get workload identity from SPIFFE, Kubernetes service accounts, Entra Agent ID or AgentCore, bound to the image digest.
+      Delegation is RFC 8693 token exchange with sub and act claims. Tool credentials are scoped and sender-constrained. Risky actions need step-up approval. And there are layered kill switches.
+  - slide: question
+    q: "Why intersection of scopes, not union?"
+    say: >
+      Second question. Why must an agent's effective scope be the intersection of scopes, not the union? Give the admin-user example.
+    pause: 6
+  - slide: answer
+    heading: "Scopes = user ∩ agent ∩ task"
+    bullets:
+      - "Union: an admin's ticket agent inherits delete-users"
+      - "Intersection: capped by the agent registry's scopes"
+      - "Deny by default per action"
+      - "Require actor_token: delegation, not impersonation"
+    say: >
+      Scopes are the intersection of the user, the agent and the task. With a union, an admin asks a ticket-summary agent for help, the agent inherits the admin's delete-users permission, and a prompt injection uses it.
+      Cap by the agent registry's declared scopes, and deny by default per action.
+      And require the actor token on agent exchanges. Without it, you get impersonation: logs say the user did something the agent did. Alert on actorless exchanges.
+  - slide: question
+    q: "A token leaks into a trace. Bearer vs DPoP?"
+    say: >
+      Third question. A token leaks into a trace. With bearer tokens versus DPoP, what can an attacker do with it?
+    pause: 6
+  - slide: answer
+    heading: "DPoP makes a leaked token useless"
+    bullets:
+      - "Bearer: works from a laptop until it expires"
+      - "DPoP/mTLS: bound to a key the attacker doesn't have"
+      - "Scrub tokens from traces and checkpoints"
+      - "Refresh tokens stay in the vault; agent gets minutes"
+    say: >
+      Bearer tokens leak through prompts and traces, and a stolen bearer token works from an attacker's laptop until it expires.
+      With DPoP or mTLS binding, each request must be signed by a key the attacker doesn't have, so a leaked token is useless.
+      Scrub tokens from traces and checkpoints anyway. And refresh tokens never enter agent memory, prompts, checkpoints or traces. The broker holds them, and the agent gets a five-minute access token and nothing else.
+  - slide: question
+    q: "Agent v42 is misbehaving across 300 tenants. Design the kill switch."
+    say: >
+      Last question. Agent v42 is misbehaving across 300 tenants. Design the kill switch. Which layer acts in seconds, which in minutes, and how do you stop in-flight runs?
+    pause: 6
+  - slide: answer
+    heading: "You can't recall a JWT"
+    bullets:
+      - "Seconds: gateway deny rule on agent identity + version"
+      - "Minutes: tokens expire (TTL minutes), registry disables v42"
+      - "Cancel in-flight runs; workers check a kill flag per step"
+      - "Drill it; SLO: effective fleet-wide ≤ 60 s"
+    say: >
+      You can't recall a JWT, you can only wait for it to expire. So agent tokens live minutes, and the fast kill switch lives in the gateway.
+      In seconds, a gateway deny rule on the agent identity and version blocks every call. In minutes, outstanding tokens expire, and the registry disables v42 so no new tokens are minted.
+      A kill switch that only stops new runs isn't a kill switch. Cancel in-flight runs, and have workers check a kill flag between steps.
+      Drill it, and measure time-to-stop. The example SLO is effective fleet-wide within 60 seconds.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Agents are workloads: attested identity, no API keys"
+      - "User is sub, agent is act"
+      - "Exchange per hop, one audience per token"
+      - "Scopes: intersection, never union"
+      - "Kill switch: gateway first; cancel in-flight"
+    say: >
+      Soundbites.
+      Agents are workloads. They get attested identity, not API keys in env vars.
+      User is sub, and agent is act.
+      Do a token exchange at every hop, with one audience per token.
+      Scopes are an intersection, never a union.
+      And the kill switch acts at the gateway first and cancels in-flight runs.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "What changes when agent A calls agent B?"
+    hint: "Delegation chain."
+    answer: |
+      B gets a new exchanged token with the same `sub` (user), and `act` nests the chain (B acting for A acting for the user). Use an audience for B's resource only, and cap delegation depth.
+  - q: "Design a tier-3 refund flow."
+    hint: "Binding, step-up, RAR."
+    answer: |
+      Approval bound to the call ID plus an args hash. Step-up auth (fresh WebAuthn) for the approver. A RAR (rich authorization request) token whose `authorization_details` name the order and amount. The resource server checks `sub`, `act`, amount and order against the details, plus expiry.
+  - q: "An eval agent needs to read one fine-tuned checkpoint. What credential does it get?"
+    hint: "Narrow, short."
+    answer: |
+      A minutes-long, sender-bound token with one audience (the weights store), scoped read-only to that checkpoint prefix, with `act` = eval agent. It can never write, delete, list other models, or promote. Promotion is a tier-3 action: the agent proposes, it doesn't merge.
+  - q: "Explain enterprise MCP with ID-JAG."
+    hint: "Four steps."
+    answer: |
+      1. The user signs in with SSO.
+      2. The client exchanges the SSO token at the IdP for an ID-JAG.
+      3. It redeems the ID-JAG at the MCP server's authorization server for an access token.
+      4. It calls the server.
+
+      The AS must validate `iss`, `aud`, `resource`, `exp` and `client_id`. Revoke at the IdP and every client stops.
+  - q: "Step-up loops forever. Why?"
+    hint: "Generic 403."
+    answer: |
+      The resource server returns a generic 403. Return an RFC 9470 `insufficient_user_authentication` challenge with the required ACR, so the client knows what to step up to.
+  - q: "Which SLIs does an SRE own for agent identity?"
+    hint: "Exchange, kill switch."
+    answer: |
+      - Token exchange success and latency.
+      - Step-up approval latency (HITL).
+      - Kill-switch propagation.
+      - Scope violations.
+
+      Example SLOs: 99.99% of exchanges succeed, exchange adds ≤ 50 ms p99, kill switch ≤ 60 s fleet-wide, and 100% of agent creds with TTL ≤ 15 min.
+quiz:
+  - kind: mc
+    q: "Logs say the user did something the agent did. What's the cause?"
+    options: ["Clock skew", "Exchange without actor_token (impersonation)", "Wrong IdP", "Cache"]
+    answer: 1
+    explain: "Require an actor for agent exchanges."
+  - kind: mc
+    q: "The kill switch \"worked,\" but runs kept sending emails. Why?"
+    options: ["Bug", "Only new runs were blocked", "DNS", "Cache"]
+    answer: 1
+    explain: "Cancel in-flight runs, and check a kill flag between steps."
+  - kind: mc
+    q: "An attacker's agent got the victim's Drive token. How?"
+    options: ["Phishing", "Consent callback not bound to the run's user", "Weak TLS", "Leak"]
+    answer: 1
+    explain: "Check that the consenting user matches the run's user."
+  - kind: scenario
+    q: "There are thousands of orphaned agent principals. Fix?"
+    answer: |
+      Use identity per agent type, not per instance, and keep a registry with owner and expiry, with quarterly reaping.
+  - kind: scenario
+    q: "How do you keep a modified agent image from getting credentials?"
+    answer: |
+      Bind identity to the image digest (SPIRE selectors), and sign and digest-pin agent images. Admission rejects API-key-looking env vars and secrets, and `automountServiceAccountToken: false` is the default.
+  - kind: capacity
+    q: "If you relied only on token expiry, how long would a kill take with 15-min max TTLs and a 30 s cache? With 5-min tokens?"
+    answer: |
+      Up to **15.5** min with 15-min tokens, or **5.5** min with 5-min tokens. Both miss a 60 s SLO, which is why the gateway deny rule acts first.
+  - kind: capacity
+    q: "Each exchange adds ≤ 50 ms p99, and a task makes **20** tool calls with a fresh exchange each. What's the worst-case added latency?"
+    answer: |
+      20 × 50 = **1,000** ms. Cache exchanged tokens per audience within their TTL.
+  - kind: security
+    q: "Where must refresh tokens never appear?"
+    answer: |
+      In agent memory, prompts, checkpoints or traces. A broker holds them encrypted, keyed by user, agent and provider with per-tenant keys, and hands the agent short-lived access tokens only.
+explain_back:
+  prompt: "Explain how you give agents identity and delegated authority safely."
+  answer: |
+    "Agents are workloads with attested identity bound to the image digest, never API keys. Every hop is a token exchange with sub as the user and act as the agent, one audience, minutes of TTL, and DPoP or mTLS binding. Scopes are the intersection of user, agent and task. Refresh tokens stay in a broker. Risky actions need approvals bound to an args hash plus step-up. The kill switch is a gateway deny rule in seconds, then registry disable and token expiry, and in-flight runs are cancelled. It's drilled against a 60-second SLO."

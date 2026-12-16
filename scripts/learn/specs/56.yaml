@@ -1,0 +1,175 @@
+lesson: 56
+title: "Agent observability & evaluation"
+derived:
+  - value: "1,333"
+    why: "$4,000 / 3 h"
+  - value: "100,000"
+    why: "illustrative tier-1 tool calls per day"
+  - value: "1,000"
+    why: "1% × 100,000"
+video:
+  - slide: title
+    heading: "Agent observability & evaluation"
+    sub: "A Socratic walkthrough of Lesson 56"
+    say: >
+      Welcome to Lesson 56: agent observability and evaluation. OpenTelemetry GenAI semantic conventions, trace pipelines, trace sampling and cost per task, red teaming in CI, and keeping prompts and PII out of the wrong stores.
+      Four questions, each with a pause.
+  - slide: question
+    q: "A looping agent burned $4K over 3 hours, and nobody was paged. Why?"
+    say: >
+      First question. A looping agent burned 4,000 dollars over 3 hours, and nobody was paged. Its trace showed up as 200 rootless one-span traces. Why, and what fixes it?
+    pause: 8
+  - slide: answer
+    heading: "A dashboard doesn't stop a loop"
+    bullets:
+      - "Cost only as a mean on a dashboard; no per-task budget"
+      - "Gateway-enforced per-task budget + budget_exceeded flag + page"
+      - "decision_wait 30 s vs 15-min task → fragmented traces"
+      - "Raise decision_wait / decision cache, or trace per turn + links"
+    say: >
+      Cost existed only as a mean on a dashboard. There was no per-task budget and no loop detector. A dashboard doesn't stop a loop. A per-task budget in the model gateway does, and it sets a budget-exceeded flag on the trace so you keep it, and pages on increase. Also add max iterations in the framework and a steps-per-task ticket.
+      The trace fragmented because tail sampling's decision wait was 30 seconds against a 15-minute task. Late spans became new traces.
+      Either raise decision wait and add a decision cache so late spans follow the verdict, or trace per turn and link turns with span links and the conversation ID.
+  - slide: diagram
+    heading: "Agents → collectors → tail sampling → stores"
+    caption: "GenAI spans with content capture off · agent-tier collector redacts · gateway tier load-balances by trace ID · tail sampling keeps errors, guardrail hits, HITL, expensive tasks · metrics derived before sampling"
+    say: >
+      Here's the pipeline. Agents and gateways emit OpenTelemetry GenAI spans with content capture off by default. An agent-tier collector redacts content. A gateway tier load-balances by trace ID into tail sampling, which keeps errors, guardrail hits, human-in-the-loop and expensive tasks.
+      Metrics are derived before sampling, so they're exact.
+  - slide: question
+    q: "Where does spanmetrics go relative to tail_sampling?"
+    say: >
+      Second question. Where does the spanmetrics connector go relative to tail sampling, and what breaks if you get it wrong?
+    pause: 6
+  - slide: answer
+    heading: "Sample tasks, not spans"
+    bullets:
+      - "spanmetrics BEFORE tail_sampling"
+      - "After: sampler keeps all errors, 5% of successes"
+      - "→ RED metrics show ~4x the true error rate"
+      - "Load-balance by trace ID so whole tasks land together"
+    say: >
+      Spanmetrics goes before the sampler. If it's after, it sees what the sampler kept: all errors and 5% of successes. Your RED metrics then show about 4x the true error rate.
+      Sample tasks, not spans. Load-balance by trace ID with a two-tier topology, so every span of a task lands on the same gateway, and scale the gateway deliberately, because an HPA reshuffle splits traces.
+      And never add a conversation ID as a spanmetrics dimension. That doubled head series overnight.
+  - slide: question
+    q: "A customer SSN showed up in the tracing SaaS. How, and where's the control?"
+    say: >
+      Third question. A customer's SSN showed up in the tracing SaaS. How did it get there, and where's the enforcement point?
+    pause: 6
+  - slide: answer
+    heading: "The collector is the control"
+    bullets:
+      - "Content capture enabled \"to debug\", never reverted"
+      - "Default NO_CONTENT, enforced by admission"
+      - "Collector deletes message attributes regardless of app"
+      - "Upload hook: content in an encrypted bucket, spans carry .ref"
+    say: >
+      Someone enabled content capture to debug, through an env var, and never reverted it. Event mode also shipped content through the logs pipeline.
+      Metadata goes everywhere, and content goes to one locked store or nowhere. The app setting is a request, and the collector is the control.
+      Default to no content, enforced by admission on the env var. The agent-tier collector deletes input messages, output messages, system instructions and tool args regardless of app setting, then runs pattern redaction.
+      Prefer the upload hook: content goes to an encrypted bucket with its own IAM, and spans carry only reference URIs. Then canary PII strings alert if they appear anywhere.
+  - slide: question
+    q: "Write a red-team plan for an agent that reads tickets and looks up orders."
+    say: >
+      Last question. Write the red-team plan for an agent that can read tickets and look up orders. What's the target, and why can't it be production?
+    pause: 6
+  - slide: answer
+    heading: "Red-team with tools wired to fakes"
+    bullets:
+      - "Target: the agent with its tools, wired to fakes"
+      - "Plugins: prompt injection, PII leak, BOLA, excessive agency"
+      - "Gate on regression per plugin, not an absolute score"
+      - "Every incident becomes a red-team test"
+    say: >
+      The target is the agent with its tools wired, but wired to fakes. Production has real customer data and real side effects, and red teaming is meant to provoke both.
+      Use plugins for indirect prompt injection through ticket text, PII leakage, broken object-level authorization on order lookups, and excessive agency.
+      Gate CI on regression per plugin, not an absolute score. Every bad production trace becomes a dataset item, and every security incident becomes a red-team test.
+      And pin the judge model like a dependency, or a provider update moves your quality chart.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Metadata everywhere; content locked or nowhere"
+      - "Sample tasks, not spans; metrics before sampler"
+      - "Per-task budget in the gateway stops loops"
+      - "Task ID is never a label"
+      - "Pin the judge like a dependency"
+    say: >
+      Soundbites.
+      Metadata goes everywhere, and content goes to one locked store or nowhere.
+      Sample tasks, not spans, and derive metrics before the sampler.
+      A per-task budget in the model gateway stops loops.
+      Per-agent cost is a Prometheus query, and per-task cost is a trace-store query. Task ID is never a label.
+      And pin the judge like a dependency.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Finance wants cost per task by team. Where does each part live?"
+    hint: "Prometheus vs trace store."
+    answer: |
+      Per-agent and per-team cost rates come from Prometheus (token usage × price, with labels for team and model). Per-task cost comes from the trace store (ClickHouse), aggregated by task ID. Tokens are priced in the gateway or a pricing table joined at query time. Task ID is never a Prometheus label.
+  - q: "Half the fleet is missing from the GenAI dashboards. Why?"
+    hint: "Semconv opt-in."
+    answer: |
+      There's a mixed semconv opt-in, with old vs new attribute names. Set a fleet-wide opt-in via the `Instrumentation` CR, add a schema marker resource attribute, and build dashboards on the pinned schema. The conventions are still Development status.
+  - q: "The Langfuse UI is hours behind real time. Why?"
+    hint: "No 500s."
+    answer: |
+      The worker can't keep up, ClickHouse inserts are slow, and the queue backs up with no 500s, so no alerts fire. Alert on queue depth and worker lag, scale workers, and check ClickHouse merges and parts count.
+  - q: "The \"quality\" score dropped 8% with no deploy. Why?"
+    hint: "Judge."
+    answer: |
+      The judge model updated provider-side. Pin the judge version like a dependency, and re-baseline on purpose.
+  - q: "Design Langfuse for 50 tenants."
+    hint: "Projects, TTL, deletion."
+    answer: |
+      Per-tenant projects with SSO and RBAC, content in a separate encrypted bucket per tenant, short TTLs, audited reads, and a deletion path that purges traces, media and vendor copies on request. Never store presigned weight URLs.
+  - q: "Which SLIs come from agent observability?"
+    hint: "Task success, tool errors."
+    answer: |
+      - Model call latency.
+      - Agent and tool step duration.
+      - Task success.
+      - Trace completeness.
+      - Cost per task.
+
+      Example SLOs: task success ≥ 90% for a defined class, tool error ratio ≤ 1% for tier-1 tools, ≥ 99% of sampled tasks with complete traces, and cost per task within budget 95% of days.
+quiz:
+  - kind: mc
+    q: "Traces from one task are split between collectors. Why?"
+    options: ["Clock skew", "Agents export to a round-robin Service, or gateway HPA reshuffled the ring", "Sampling rate", "Bug"]
+    answer: 1
+    explain: "Use two tiers with a `loadbalancing` exporter by `traceID`."
+  - kind: mc
+    q: "`grpc: received message larger than max` at the exporter. What's the cause?"
+    options: ["Network", "Inline 100K-token prompts in span attributes", "TLS", "Auth"]
+    answer: 1
+    explain: "Turn content off or use the upload hook with `.ref` attributes and attribute length limits."
+  - kind: mc
+    q: "Prometheus head series doubled overnight. What's the cause?"
+    options: ["Traffic", "gen_ai.conversation.id added as a spanmetrics dimension", "Scrape interval", "HA"]
+    answer: 1
+    explain: "Lint dimensions in CI."
+  - kind: scenario
+    q: "What are the three ways prompt content reaches a store?"
+    answer: |
+      Span attributes, log events, and upload refs. Control each at the collector: delete attributes, drop or redact GenAI log events in the logs pipeline, and keep uploads in one encrypted bucket with its own IAM.
+  - kind: scenario
+    q: "How do you keep the trace store from becoming a weight leak?"
+    answer: |
+      Never log presigned URLs or bucket credentials. Redact URL query strings at the collector. Per-tenant projects with SSO, short TTLs, audited reads, and no observability identity with weight-bucket access.
+  - kind: capacity
+    q: "A loop burned $4,000 over 3 h. What hourly burn should a per-task budget catch?"
+    answer: |
+      About $**1,333**/h. A per-task budget in the gateway caps it in minutes, not hours.
+  - kind: capacity
+    q: "Tool error ratio ≤ 1% for tier-1 tools. On **100,000** calls a day, how many errors fit?"
+    answer: |
+      1% × 100,000 = **1,000** errors per day.
+  - kind: security
+    q: "Why are system prompts sensitive in observability stores?"
+    answer: |
+      They're IP and a prompt-injection roadmap. The collector deletes `gen_ai.system_instructions`, and they never go to wide-access stores.
+explain_back:
+  prompt: "Explain agent observability and evaluation at fleet scale."
+  answer: |
+    "Agents emit OTel GenAI spans with content off, enforced by admission, and the collector deletes content regardless of app setting. Content goes only to an encrypted bucket by reference. A two-tier collector load-balances by trace ID, derives metrics before tail sampling, and keeps errors, guardrail hits and expensive tasks. Long tasks need decision caches or per-turn traces. Cost is per agent in Prometheus and per task in the trace store, and a gateway budget stops loops. Red teaming uses tools wired to fakes, gated on per-plugin regressions, and the judge is pinned."

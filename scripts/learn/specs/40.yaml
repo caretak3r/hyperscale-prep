@@ -1,0 +1,172 @@
+lesson: 40
+title: "InfiniBand / RoCE fabric operations at scale"
+derived:
+  - value: "32"
+    why: "illustrative nodes per scalable unit"
+  - value: "256"
+    why: "32 nodes × 8 rails = node-facing ports"
+  - value: "2.56"
+    why: "256 × 1%"
+video:
+  - slide: title
+    heading: "InfiniBand & RoCE fabric operations"
+    sub: "A Socratic walkthrough of Lesson 40"
+    say: >
+      Welcome to Lesson 40. Lesson 19 explained why GPUs need RDMA, and Lesson 39 made every node a state machine. This lesson is the thing in between: the backend fabric, InfiniBand or RoCE, and how you operate it at 10K plus GPUs.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Step time rose 15% overnight with no alerts. Which fabric causes do you check?"
+    say: >
+      First question. Step time on a 4,000 GPU job rose 15% overnight, with no alerts. Which fabric causes do you check, in order?
+    pause: 7
+  - slide: answer
+    heading: "The slowest link sets the step time"
+    bullets:
+      - "Link at reduced width/speed: iblinkinfo (non-4X / NDR)"
+      - "Swapped rail cable: diff topology vs cable plan"
+      - "One hot uplink: ECMP polarization"
+      - "Per-rail ib_write_bw probes vs baseline"
+    say: >
+      On a synchronous job, the slowest link sets the step time, so degraded links matter more than dead ones.
+      Check for links trained at reduced width or speed with iblinkinfo. Check for a swapped rail cable. Rail-optimized means NIC k goes to leaf k, and a swapped cable doesn't alarm anything, so diff the discovered topology against the cable plan.
+      Check for one hot uplink from ECMP polarization. And run per-rail write bandwidth probes against baseline.
+  - slide: diagram
+    heading: "Rails → rail-optimized leaf → spine; IB vs RoCE control planes"
+    caption: "NIC k → leaf k · IB Subnet Manager: LIDs, routing engines, PKeys · RoCEv2: PFC, ECN, DCQCN, PFC watchdog · flap pipeline · fabric health ledger"
+    say: >
+      Here's the fabric. Each GPU node has eight rails, and NIC k connects to leaf k in a rail-optimized scalable unit, under a non-blocking spine.
+      Then there are two alternative control planes. InfiniBand has a Subnet Manager handling LIDs, routing engines and partition keys. RoCE v2 runs on Ethernet with PFC, ECN, DCQCN and a PFC watchdog.
+      Underneath sit a link flap pipeline and a fabric health ledger.
+  - slide: question
+    q: "What happens when a single IB port flaps, and why can it crash unrelated jobs?"
+    say: >
+      Second question. What does the Subnet Manager do when a single port flaps? And why can that crash jobs that never touched that port?
+    pause: 6
+  - slide: answer
+    heading: "A flapping port is worse than a dead one"
+    bullets:
+      - "Each bounce → SM heavy sweep / reconvergence"
+      - "NCCL retry timer turns it into IBV_WC_RETRY_EXC_ERR"
+      - "Dampen and isolate the port, not the node"
+      - "Node keeps seven rails and finishes its work"
+    say: >
+      Every bounce triggers another Subnet Manager heavy sweep, or BGP reconvergence on RoCE. Routes recompute across the fabric, and NCCL's retry timer turns that pause into transport retry exceeded errors in jobs that never used the port. The symptom is different jobs dying every few hours.
+      So dampen flaps and isolate the port, not the node. The node keeps seven rails and finishes what it's running. Find link-downed counter deltas, and open a ticket covering both cable ends.
+  - slide: question
+    q: "On RoCE, why must ECN kick in before PFC? What stops a pause storm?"
+    say: >
+      Third question. On RoCE, why must ECN marking kick in before PFC? Describe a pause storm and what stops it.
+    pause: 6
+  - slide: answer
+    heading: "ECN brakes; PFC is the backstop"
+    bullets:
+      - "ECN marks before PFC xoff; DCQCN slows senders"
+      - "Lots of pauses, few ECN marks → thresholds wrong"
+      - "Stuck NIC → PFC storm freezes a whole tier"
+      - "PFC watchdog on every switch; drain the source"
+    say: >
+      ECN does the braking and PFC is the backstop. ECN marks packets so DCQCN slows senders before queues fill. PFC pauses the link when they do. If you see lots of pauses and almost no ECN marks, the ECN threshold is above PFC xoff, or DSCP isn't trusted somewhere.
+      A pause storm starts with a stuck NIC or host that keeps pausing. Pauses propagate upstream and can freeze a whole tier.
+      Every RoCE switch runs a PFC watchdog. Find the source port and drain that node.
+  - slide: question
+    q: "A tenant can reach another tenant over InfiniBand. What's misconfigured?"
+    say: >
+      Last question. A tenant can reach another tenant's nodes over InfiniBand. What's misconfigured, and which controls close it?
+    pause: 6
+  - slide: answer
+    heading: "RDMA bypasses NetworkPolicy"
+    bullets:
+      - "Isolation lives in the fabric, not iptables / eBPF"
+      - "One PKey per tenant; hosts limited in the default partition"
+      - "M_Key + SM_Key; no opensm on compute images"
+      - "Pods get verbs, never umad"
+    say: >
+      RDMA goes around the kernel network stack, so NetworkPolicy never sees it. Isolation lives in the fabric.
+      Give each tenant its own partition key, with hosts only limited members of the default partition, and drive PKey assignment from the scheduler. The misconfiguration is usually full default membership.
+      Protect the control plane with M Key on every port and an SM Key, and remove opensm from compute images. Two SMs fighting is often a host image with opensm enabled.
+      And pods get verbs devices, never umad, which allows management packets.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "The slowest link sets the step time"
+      - "A flapping port is worse than a dead one"
+      - "Isolate the port, not the node"
+      - "ECN brakes; PFC is the backstop"
+      - "RDMA bypasses NetworkPolicy"
+    say: >
+      Soundbites.
+      The slowest link sets the step time.
+      A flapping port is worse than a dead one.
+      Isolate the port, not the node.
+      On RoCE, ECN does the braking and PFC is the backstop.
+      And RDMA bypasses NetworkPolicy, so isolation lives in the fabric.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why does ECMP struggle with training traffic, and what helps?"
+    hint: "Elephants."
+    answer: |
+      A handful of elephant flows hash onto the same uplink (polarization). The fixes: more QPs per connection, adaptive routing/spraying, and keeping jobs inside a leaf.
+  - q: "The whole fabric hiccups when one node reboots. Why?"
+    hint: "SM placement."
+    answer: |
+      An SM heavy sweep on a large fabric, or the SM running on a compute node. Use dedicated HA SMs, tune the sweep, and check that SM priority and placement are as designed.
+  - q: "`out_of_sequence` is climbing on RoCE. Why?"
+    hint: "Loss on lossless."
+    answer: |
+      Packet loss on the "lossless" class: the wrong priority on one switch, or an MTU mismatch. Audit DSCP, priority, and MTU along the path, and fix the outlier rather than the timeout.
+  - q: "NCCL picks the wrong NIC or falls back to TCP. Fix?"
+    hint: "Lesson 19."
+    answer: |
+      `NCCL_IB_HCA` or the GID index is wrong, or the pod lacks the RDMA device or IPC_LOCK. Run `NCCL_DEBUG=INFO` to see the chosen devices, then fix the device plugin and env.
+  - q: "A new SU passes `ibstat`, but jobs are slow. What was missing?"
+    hint: "Lesson 39."
+    answer: |
+      Cabling errors, links at lower speed, or a bad optics batch. Burn-in must include a topology diff, `ibdiagnet`, and multi-node NCCL vs baseline (L39).
+  - q: "How should fabric health be measured?"
+    hint: "As an SLO."
+    answer: |
+      As jobs feel it: canary busBW ÷ baseline per SU and rail. Port error rates are the causes, along with the isolated-port budget and RoCE congestion counters.
+
+      Example SLOs: 99% of canaries ≥ 90% of baseline busBW per SU, ≤ 1% of ports isolated per SU before human review, and zero untriaged flapping ports older than 24 h.
+quiz:
+  - kind: mc
+    q: "Two SMs are fighting and routes flap. Most likely cause?"
+    options: ["Bad cable", "A rogue/misconfigured SM, often a host image with opensm enabled", "ECN", "NCCL"]
+    answer: 1
+    explain: "Remove opensm from compute images, set SM_Key, and alert on SM state changes."
+  - kind: mc
+    q: "RoCE throughput collapses fabric-wide, with pause counters pinned on one queue. What is it?"
+    options: ["ECMP", "A PFC storm from a stuck NIC/host", "MTU", "SM sweep"]
+    answer: 1
+    explain: "The PFC watchdog on every switch catches it. Find the source port and drain that node."
+  - kind: mc
+    q: "What do you isolate when a port flaps?"
+    options: ["The whole node", "The port: the node keeps seven rails", "The leaf", "The SU"]
+    answer: 1
+    explain: "Dampen and isolate the port, then ticket both cable ends."
+  - kind: scenario
+    q: "Automation isolated 200 ports in an hour. What should have happened?"
+    answer: |
+      A switch firmware bug or power event was treated as port faults. Like L39, isolation automation needs a breaker: stop above the isolated-port budget and page a human.
+  - kind: scenario
+    q: "How do you protect checkpoint and weight transfers over the backend fabric?"
+    answer: |
+      NetworkPolicy doesn't apply, so use fabric isolation (per-tenant PKeys / RoCE VRFs and ACLs), keep the backend unreachable from frontend or internet, and protect the payloads themselves (signed, encrypted artifacts, per-workload identity to the stores).
+  - kind: capacity
+    q: "Example SLO: no more than 1% of ports isolated per scalable unit before human review. For a 32-node SU with 8 rails each, what's the threshold?"
+    answer: |
+      32 × 8 = **256** node-facing ports, × 1% ≈ **2.56**, so a third isolated port triggers review. That's small on purpose, because isolated ports reduce bandwidth for every job in the SU.
+  - kind: security
+    q: "Which IB control-plane protections are required?"
+    answer: |
+      **M_Key** per port (protection level 2) from the vault, **SM_Key** on all SMs with alerts on any new SM GUID, **no opensm** in compute images (CI check on the SBOM), and per-tenant **PKeys** with limited default membership.
+  - kind: security
+    q: "Which RDMA devices may pods get?"
+    answer: |
+      **Verbs only, never umad**, which allows management (SMP/MAD) traffic. Expose them through the RDMA device plugin.
+explain_back:
+  prompt: "Explain how you operate an InfiniBand or RoCE fabric for large training clusters."
+  answer: |
+    "The slowest link sets the step time, so I measure fabric health as busBW vs baseline per scalable unit and rail, not 'all links up'. Rail-optimized topology is a contract, so I diff discovered topology against the cable plan. Flapping ports are worse than dead ones because every bounce triggers sweeps that crash unrelated jobs, so I dampen and isolate the port, not the node. On RoCE, ECN brakes before PFC, every switch has a PFC watchdog, and I fight ECMP polarization with more QPs and adaptive routing.
+
+    RDMA bypasses NetworkPolicy, so isolation is PKeys, M_Key, and SM_Key, or VRFs and ACLs on RoCE, and pods get verbs, never umad."

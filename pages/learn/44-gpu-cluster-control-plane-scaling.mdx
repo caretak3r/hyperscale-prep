@@ -1,0 +1,217 @@
+---
+title: "44 — GPU cluster control-plane scaling (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 44 — GPU cluster control-plane scaling
+
+*Socratic companion to [Lesson 44 — GPU cluster control-plane scaling](/lessons/44-gpu-cluster-control-plane-scaling). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:59)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/44-gpu-cluster-control-plane-scaling-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-44-gpu-cluster-control-plane-scaling.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/44-gpu-cluster-control-plane-scaling.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-44-gpu-cluster-control-plane-scaling.mp4) (3.9 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. etcd raised NOSPACE. What breaks, and how do you recover?
+
+<details>
+<summary>Hint</summary>
+
+database space exceeded.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+All writes fail with `etcdserver: mvcc: database space exceeded`. To recover, compact, defrag member by member, and `alarm disarm`. Then find the growing prefix (often Events or a runaway CRD), move events out, and raise the quota toward 8 GiB with alerting.
+
+</details>
+
+### Q2. etcd leader changes every few minutes. Why?
+
+<details>
+<summary>Hint</summary>
+
+Disk.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A slow disk (noisy neighbor, network volume) or CPU starvation. Use dedicated NVMe, check WAL fsync and backend commit p99 (WAL fsync p99 under 10 ms), and isolate etcd from the apiserver.
+
+</details>
+
+### Q3. No pods can be created anywhere, and events show `failed calling webhook`. Fix?
+
+<details>
+<summary>Hint</summary>
+
+failurePolicy: Fail + broad match.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Fix or scale the webhook. Narrow its scope with `matchConditions` or selectors, set short timeouts, and replace it with ValidatingAdmissionPolicy where possible. Fail closed only for security-critical checks, with narrow scope.
+
+</details>
+
+### Q4. There's a steady high write rate on Nodes, even though nothing is changing. Why?
+
+<details>
+<summary>Hint</summary>
+
+Churn.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Label or annotation churn (timestamps from discovery agents), or a DRA driver republishing ResourceSlices. Diff successive objects, remove changing values from labels, and republish slices only on real change.
+
+</details>
+
+### Q5. One 20K-node cluster or ten 2K-node cells?
+
+<details>
+<summary>Hint</summary>
+
+Blast radius.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Ten cells, unless a single training job needs the whole thing. Cells bound the blast radius of a relist storm, an etcd NOSPACE alarm or a bad webhook, and each stays within well-tested scale limits.
+
+</details>
+
+### Q6. Which SLIs predict control-plane trouble?
+
+<details>
+<summary>Hint</summary>
+
+APF, watches, etcd.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- API latency SLI by verb.
+- APF rejections and wait time by priority level.
+- Long-running requests and watch events.
+- Object counts.
+- Controller workqueue duration.
+- etcd WAL fsync and backend commit.
+
+Example SLOs: upstream latency SLOs hold at 10k nodes, zero APF rejections in system/node-high, and p99 controller queue duration ≤ 5 s.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"One DaemonSet rollout makes the whole cluster slow. What's the likely cause?"} options={["etcd version", "Each agent LISTs/watches all Pods cluster-wide", "DNS", "CNI"]} answer={1}>
+
+Field-select by `spec.nodeName`, use RV=0 or WatchList, give each agent its own FlowSchema, and pace `maxUnavailable`.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"Hundreds of nodes flap NotReady with no node problem. What do you check first?"} options={["GPUs", "APF rejections starving Lease renewals, or etcd fsync", "Kernel", "Power"]} answer={1}>
+
+Protect the node-high/system levels.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"What should a raw Secret read from etcd start with under KMS v2?"} options={["k8s:enc:aescbc", "k8s:enc:kms:v2:", "plaintext", "base64"]} answer={1}>
+
+That's how you verify encryption at rest.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** A 4,000-pod gang job takes 10+ minutes to start. Where do you look?
+
+<details>
+<summary>Show answer</summary>
+
+Scheduler and controller client QPS, per-pod webhook latency, and APF `workload-low` saturation. Raise QPS/burst with matching APF shares, and cut webhook latency.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** How do you defrag etcd safely?
+
+<details>
+<summary>Show answer</summary>
+
+One member at a time (it blocks that member), followers before the leader, watching health between members. Compact first.
+
+</details>
+
+**6. Capacity math.** 10,000 GPU nodes, each renewing a Lease every ~10 s, with 12 per-node DaemonSet agents each holding a watch. What's the write rate, and how many watchers?
+
+<details>
+<summary>Show answer</summary>
+
+10,000 / 10 = 1,000 Lease writes/s, and 12 × 10,000 = **120,000** watchers. That's why agents use node-scoped field selectors and the watch cache.
+
+</details>
+
+**7. Capacity math.** etcd quota is 8 GiB, and you alert at 70%. At what db size does it fire?
+
+<details>
+<summary>Show answer</summary>
+
+70% × 8 = **5.6** GiB.
+
+</details>
+
+**8. Security.** Who should be able to reach etcd, and why?
+
+<details>
+<summary>Show answer</summary>
+
+Only the apiserver: a separate network, a firewall to apiserver IPs, client certs from a dedicated etcd CA, and peer TLS. etcd access reads every Secret and writes any object, bypassing RBAC and admission. Encrypt with KMS v2, and protect backups equally.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you scale and protect the control plane of a 10K-node GPU cluster.
+
+<details>
+<summary>Model answer</summary>
+
+"I start with arithmetic: 10K nodes is 1,000 Lease writes a second, and per-node agents multiply watches. APF gives kubelets and system controllers protected lanes, so noisy agents get 429s alone. I prevent relist storms with one-at-a-time apiserver rollouts, WatchList, bookmarks and memory headroom. etcd needs dedicated NVMe, low fsync, a size quota with alerts, and defrag one member at a time.
+
+Control-plane RBAC is model-weight security: private endpoint, etcd behind a dedicated CA, and KMS v2. I'd rather run cells than one giant cluster."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 44 — GPU cluster control-plane scaling](/lessons/44-gpu-cluster-control-plane-scaling)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/44-gpu-cluster-control-plane-scaling.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

@@ -1,0 +1,186 @@
+lesson: 45
+title: "Fleet-wide Kubernetes upgrades for GPU clusters"
+derived:
+  - value: "12,288"
+    why: "2,048 GPUs × 6 hours lost"
+  - value: "99.9"
+    why: "illustrative availability SLO for the budget math"
+  - value: "0.1"
+    why: "100% − 99.9%"
+  - value: "43,200"
+    why: "minutes in a 30-day month"
+  - value: "43.2"
+    why: "0.1% of 43,200 minutes"
+  - value: "8.64"
+    why: "20% of 43.2 minutes"
+  - value: "1.32"
+    why: "intermediate control-plane minor between 1.31 and 1.34"
+  - value: "1.33"
+    why: "intermediate control-plane minor between 1.31 and 1.34"
+video:
+  - slide: title
+    heading: "Fleet-wide Kubernetes upgrades"
+    sub: "A Socratic walkthrough of Lesson 45"
+    say: >
+      Welcome to Lesson 45: fleet-wide Kubernetes upgrades for GPU clusters. Version skew, control-plane and node-pool upgrade waves, API deprecations, and training-safe drains.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Control plane at 1.31, target 1.34. Write the sequence."
+    say: >
+      First question. The control plane is at 1.31, and you need 1.34. Write the sequence, including where you take etcd snapshots and what you check before each hop.
+    pause: 8
+  - slide: answer
+    heading: "One minor at a time"
+    bullets:
+      - "1.31 → 1.32 → 1.33 → 1.34: three hops"
+      - "Before each: deprecated-API gate, addon compat, etcd snapshot"
+      - "apiservers one at a time with soak; then controller-manager, scheduler"
+      - "No downgrade: rollback is an etcd restore with data loss"
+    say: >
+      The control plane moves one minor at a time: 1.31 to 1.32, to 1.33, to 1.34. That's three hops.
+      Before each hop: the deprecated-API gate must be zero for anything removed in the next minor, operators and addons must be compatible, and you take an etcd snapshot.
+      Then upgrade apiservers one at a time with a soak, and controller-manager and scheduler after them.
+      There's no control-plane downgrade. Rollback is an etcd restore with data loss, so the safety comes from pre-flight checks and canaries.
+  - slide: diagram
+    heading: "Pre-flight → control plane → addons → node pools → rings"
+    caption: "Deprecated API scan, addon/operator compat, etcd snapshot · apiservers with soak · CNI, CoreDNS, GPU Operator, DRA · node pools in waves using kubelet skew · fleet rings"
+    say: >
+      Here's the pipeline. Pre-flight: the deprecated API scan, addon and operator compatibility, and an etcd snapshot. Then the control plane, one apiserver at a time. Then addons: CNI, CoreDNS, the GPU Operator and DRA drivers. Then node pools in waves, using kubelet skew. And the whole thing runs across fleet rings.
+      Upgrades aren't a project, they're a pipeline, and ring 0 is canaries with synthetic GPU jobs.
+  - slide: question
+    q: "How do you use the kubelet skew rule on training cells?"
+    say: >
+      Second question. The kubelet is allowed to lag the apiserver. How do you use that rule to cut node disruptions on training cells, and what's the risk?
+    pause: 6
+  - slide: answer
+    heading: "Skew is a scheduling tool"
+    bullets:
+      - "Kubelet may be three minors behind the apiserver"
+      - "Three control-plane upgrades, one node upgrade"
+      - "Upgrade training cells at job boundaries"
+      - "Risk: no room left; next hop forces nodes"
+    say: >
+      The kubelet can be three minors behind. On training cells, that means three control-plane upgrades for one node upgrade, so you roll nodes at job boundaries instead of every minor.
+      The risk is that you've used all the skew. The next control-plane hop forces a node upgrade, possibly at a bad time, and features and fixes on nodes lag.
+  - slide: question
+    q: "A 2,048-GPU job lost six hours during a node upgrade. Why?"
+    say: >
+      Third question. A 2,048 GPU job lost six hours during a node upgrade. Explain why, and design a drain flow that loses minutes instead.
+    pause: 7
+  - slide: answer
+    heading: "Drain the gang, not the node"
+    bullets:
+      - "Per-node drain evicted one rank → whole gang restarted"
+      - "Restarted from an old checkpoint"
+      - "Cordon, checkpoint-and-yield, stop the gang as a unit"
+      - "Kueue requeues it on upgraded nodes"
+    say: >
+      A per-node drain evicted one rank of the gang. That killed the whole gang, and it restarted from an old checkpoint.
+      Instead: cordon the nodes, trigger checkpoint-and-yield, stop the gang as a unit, and let Kueue requeue it on upgraded nodes. Mark training pods do-not-disrupt, and upgrade training cells at job boundaries.
+      And gate every wave on allocatable GPUs and an NCCL smoke test. A node that says Ready with seven GPUs is worse than one that fails.
+  - slide: question
+    q: "Which security controls can silently disappear during an upgrade?"
+    say: >
+      Last question. Which security controls can silently disappear during an upgrade, and how do you prove they still hold after each wave?
+    pause: 6
+  - slide: answer
+    heading: "Upgrades are a security control"
+    bullets:
+      - "PSP removal left clusters with no pod security"
+      - "PSA pinned to latest tightens or shifts silently"
+      - "Post-wave probes: signed-image admission, PSA, netpol, bucket IAM"
+      - "Verify Sigstore signatures; pin by digest; private mirror"
+    say: >
+      PSP's removal left some clusters with no pod security at all. A PSA level pinned to latest can change under you. Webhook or policy-engine incompatibility can disable signed-image admission.
+      After each wave, run negative probes: an unsigned image must be rejected, a privileged pod must be denied, network policy must block, and bucket IAM must hold.
+      And the pipeline itself is highly privileged. Verify Kubernetes release signatures with Sigstore, pin images by digest, and mirror everything into a private registry.
+      Unsupported versions get no CVE fixes, so out of support is out of compliance. Make it an alert.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Upgrades are a pipeline with rings"
+      - "Kubelet skew: three CP upgrades, one node upgrade"
+      - "Removed APIs break the next deploy, not running pods"
+      - "No CP downgrade: safety is pre-flight + canaries"
+      - "Drain the gang as a unit after a checkpoint"
+    say: >
+      Soundbites.
+      Upgrades are a pipeline, with rings.
+      Kubelet skew means three control-plane upgrades for one node upgrade.
+      Removed APIs don't break running pods. They break the next deploy.
+      There's no control-plane downgrade, so the safety is pre-flight checks and canaries.
+      And drain the gang as a unit after a checkpoint.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "The deprecated-API metric is non-zero for a resource removed next minor, but nothing in Git uses it. How do you find the caller?"
+    hint: "Audit log."
+    answer: |
+      Filter audit events with the annotation `k8s.io/deprecated="true"`, and group by `user.username` and `userAgent`. It's usually an operator nobody remembers.
+  - q: "A drain has been stuck for three hours. What are the likely causes?"
+    hint: "PDBs."
+    answer: |
+      A PDB allowing zero disruptions, a not-Ready pod counted against the budget, or a training pod marked do-not-disrupt. Use `unhealthyPodEvictionPolicy: AlwaysAllow` and percentage PDBs, and list PDBs with 0 allowed before each wave.
+  - q: "CRD objects are unreadable after an operator upgrade. Why?"
+    hint: "storedVersions."
+    answer: |
+      An old version was removed from `spec.versions` while still in `storedVersions`, or the conversion webhook is down. Run storage migration first, then patch `storedVersions`.
+  - q: "NUMA-aligned GPU pods are rejected with TopologyAffinityError after the upgrade. Why?"
+    hint: "Kubelet defaults."
+    answer: |
+      Kubelet config defaults changed (Topology, CPU or Memory Manager). Diff `/configz` old vs new, and set policies explicitly in the image.
+  - q: "An inference cell loses 30% capacity during the upgrade. Fix?"
+    hint: "Pace by hydrate."
+    answer: |
+      The wave was too large, new nodes were slow to hydrate weights, and there was no surge capacity. Pace by hydrate bandwidth, warm caches before shifting traffic, and cap GPU capacity in flight.
+  - q: "What SLIs gate upgrade rings?"
+    hint: "Deprecated APIs, skew, ring health."
+    answer: |
+      - Deprecated-API callers.
+      - Version skew.
+      - Ring health vs not-upgraded clusters.
+      - Drain safety.
+      - Supported-version calendar SLI.
+
+      Example SLOs: 100% of clusters on a supported minor before EOL, each ring spends ≤ 20% of the monthly budget and bakes ≥ 24 h, and zero training checkpoints lost to upgrade drains.
+quiz:
+  - kind: mc
+    q: "After the control-plane upgrade, Helm upgrades fail with \"no matches for kind\". What's the cause?"
+    options: ["Network", "Manifests or release metadata use a removed API", "RBAC", "etcd"]
+    answer: 1
+    explain: "Gate on `apiserver_requested_deprecated_apis`, run pluto/kubent in CI, and use `helm mapkubeapis`."
+  - kind: mc
+    q: "An operator crash-loops right after the upgrade. What's the prevention?"
+    options: ["Restart it", "Upgrade the operator before the control plane", "Downgrade", "Ignore"]
+    answer: 1
+    explain: "It was built against an API that's no longer served."
+  - kind: mc
+    q: "Pods are rejected in a namespace that worked yesterday. What's the likely cause?"
+    options: ["Quota", "PSA enforce-version pinned to latest", "DNS", "GPU"]
+    answer: 1
+    explain: "Pin `enforce-version` and test the bump in warn mode."
+  - kind: scenario
+    q: "A wave goes bad, and someone wants to roll back the control plane. What do you say?"
+    answer: |
+      There's no control-plane downgrade. Rollback means an etcd restore with data loss, so it's a last resort. Roll forward with fixes, pause the ring, and rely on pre-flight checks and canaries.
+  - kind: scenario
+    q: "Nodes are Ready, but one pool shows 7 GPUs per node after the wave. What gates should have caught it?"
+    answer: |
+      A post-upgrade allocatable gate plus an NCCL smoke test. The likely change is a driver or device-plugin mismatch with the new image, or a DRA driver API version that's no longer served. Upgrade the GPU Operator/DRA driver first, and change one variable per wave.
+  - kind: capacity
+    q: "A 2,048-GPU job lost six hours. How many GPU-hours is that?"
+    answer: |
+      2,048 × 6 = **12,288** GPU-hours. That's why drains stop the gang as a unit after a checkpoint.
+  - kind: capacity
+    q: "Example SLO: each ring spends ≤ 20% of the monthly error budget. Assuming a **99.9**% 30-day SLO, how many minutes is that?"
+    answer: |
+      Budget = 0.1% × **43,200** = **43.2** min, so 20% ≈ **8.64** minutes per ring.
+  - kind: security
+    q: "Why is the upgrade pipeline itself a high-value target?"
+    answer: |
+      It can replace every node image and control-plane binary in the fleet, including on nodes that cache model weights. Verify Sigstore signatures, pin by digest, mirror into a private registry with signature checks on import and admission, and treat pipeline credentials as tier-0.
+explain_back:
+  prompt: "Explain how you upgrade Kubernetes across a GPU fleet safely."
+  answer: |
+    "It's a pipeline with rings. Pre-flight gates on deprecated-API callers, addon compat and an etcd snapshot. The control plane moves one minor at a time with apiservers soaked individually, because there's no downgrade. Node pools follow in waves, and on training cells I use the three-minor kubelet skew so nodes upgrade once per three. Drains stop gangs as a unit after a checkpoint, and every wave gates on allocatable GPUs and NCCL.
+
+    After each wave I prove signed-image admission, PSA, netpol and IAM still hold."

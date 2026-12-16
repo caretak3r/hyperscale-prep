@@ -1,0 +1,289 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:03.996
+Welcome to Lesson 47: DNS, service discovery and
+
+2
+00:00:03.996 --> 00:00:06.992
+east-west load balancing at fleet scale.
+
+3
+00:00:07.272 --> 00:00:11.925
+CoreDNS and NodeLocal DNSCache at 10K plus nodes, EndpointSlice
+
+4
+00:00:11.925 --> 00:00:16.061
+fan-out, conntrack limits and inference gateway traffic.
+
+5
+00:00:16.341 --> 00:00:18.347
+Four questions, each with a pause.
+
+6
+00:00:19.727 --> 00:00:20.815
+First question.
+
+7
+00:00:21.095 --> 00:00:26.492
+After a big training job starts, random pods see 5-second stalls on outbound calls.
+
+8
+00:00:26.772 --> 00:00:31.423
+Explain it down to the conntrack step, and why NodeLocal DNSCache fixes it.
+
+9
+00:00:32.403 --> 00:00:40.403
+[Pause and think — 8 seconds]
+
+10
+00:00:40.803 --> 00:00:45.453
+glibc sends A and AAAA queries in parallel from the same UDP socket.
+
+11
+00:00:45.733 --> 00:00:49.445
+Both packets hit the kube-dns ClusterIP DNAT at once.
+
+12
+00:00:49.725 --> 00:00:54.706
+Conntrack creates the entry at confirm, after DNAT, so the second packet fails
+
+13
+00:00:54.706 --> 00:00:59.432
+with an insert collision and is dropped. glibc waits its 5-second timeout.
+
+14
+00:00:59.712 --> 00:01:01.461
+You'll see insert_failed climbing.
+
+15
+00:01:01.741 --> 00:01:03.853
+NodeLocal DNSCache fixes it.
+
+16
+00:01:04.133 --> 00:01:09.950
+Pods talk to a link-local address on the node, 169.254.20.10,
+
+17
+00:01:09.950 --> 00:01:15.291
+with NOTRACK rules, so there's no DNAT and no conntrack.
+
+18
+00:01:15.571 --> 00:01:18.557
+The cache talks TCP upstream to CoreDNS.
+
+19
+00:01:19.937 --> 00:01:20.897
+Here's the path.
+
+20
+00:01:21.177 --> 00:01:26.053
+A lookup walks ndots and search domains, hits NodeLocal DNSCache,
+
+21
+00:01:26.053 --> 00:01:30.479
+then goes over TCP to CoreDNS with caching and serve stale.
+
+22
+00:01:30.759 --> 00:01:35.367
+Discovery fans EndpointSlices of 100 endpoints out to every node.
+
+23
+00:01:35.647 --> 00:01:41.897
+And connections are balanced at L4 by ClusterIP, or per request at L7 by a gateway.
+
+24
+00:01:43.277 --> 00:01:44.408
+Second question.
+
+25
+00:01:44.688 --> 00:01:49.053
+How many CoreDNS replicas does the default cluster-proportional
+
+26
+00:01:49.053 --> 00:01:51.685
+autoscaler give a 10,000 node cluster?
+
+27
+00:01:51.965 --> 00:01:54.696
+Why is that a problem, and what do you run instead?
+
+28
+00:01:55.676 --> 00:02:01.676
+[Pause and think — 6 seconds]
+
+29
+00:02:02.076 --> 00:02:07.900
+The default linear params give max of cores over 256 and nodes over 16.
+
+30
+00:02:08.180 --> 00:02:11.871
+With 10,000 nodes that's 625 replicas.
+
+31
+00:02:12.151 --> 00:02:16.256
+Each one holds a full copy of every Service and EndpointSlice,
+
+32
+00:02:16.256 --> 00:02:19.169
+and each one is a watcher on the API server.
+
+33
+00:02:19.449 --> 00:02:22.991
+With node caches in front, run a few big replicas instead.
+
+34
+00:02:23.271 --> 00:02:27.704
+The lesson's tuned params are 2048 cores and 512 nodes
+
+35
+00:02:27.704 --> 00:02:31.399
+per replica, with a min of 6 and a max of 40.
+
+36
+00:02:32.779 --> 00:02:33.888
+Third question.
+
+37
+00:02:34.168 --> 00:02:38.712
+One model server is at 100% KV cache while others sit idle.
+
+38
+00:02:38.992 --> 00:02:41.872
+Why does ClusterIP balance LLM traffic badly,
+
+39
+00:02:41.872 --> 00:02:44.496
+and what does an endpoint picker look at?
+
+40
+00:02:45.476 --> 00:02:51.476
+[Pause and think — 6 seconds]
+
+41
+00:02:51.876 --> 00:02:55.033
+ClusterIP balances connections, not requests.
+
+42
+00:02:55.313 --> 00:02:59.955
+An HTTP/2 or gRPC connection is pinned to one backend,
+
+43
+00:02:59.955 --> 00:03:04.081
+so one model server takes all the long requests.
+
+44
+00:03:04.361 --> 00:03:08.301
+For LLMs, route per request on queue depth and KV cache,
+
+45
+00:03:08.301 --> 00:03:12.169
+with an InferencePool endpoint picker at an L7 gateway.
+
+46
+00:03:12.449 --> 00:03:17.164
+If the picker is slow, TTFT p99 jumps for every request.
+
+47
+00:03:17.444 --> 00:03:20.305
+So scale and spread it, tune its scrape interval,
+
+48
+00:03:20.305 --> 00:03:22.991
+and set fail-open with a plain fallback route.
+
+49
+00:03:23.271 --> 00:03:28.220
+And for long streams, LB idle timeouts must exceed the longest generation.
+
+50
+00:03:28.500 --> 00:03:32.255
+AWS NLB defaults to 350 seconds.
+
+51
+00:03:33.635 --> 00:03:34.723
+Last question.
+
+52
+00:03:35.003 --> 00:03:39.012
+Name the permissions or paths that let someone redirect traffic
+
+53
+00:03:39.012 --> 00:03:42.512
+or swap model weights through DNS or service discovery.
+
+54
+00:03:43.492 --> 00:03:49.492
+[Pause and think — 6 seconds]
+
+55
+00:03:49.892 --> 00:03:53.207
+Write access to the coredns ConfigMap in kube-system
+
+56
+00:03:53.207 --> 00:03:55.311
+is a cluster-wide traffic hijack.
+
+57
+00:03:55.591 --> 00:04:00.007
+One rewrite or hosts line can point a registry or bucket name anywhere.
+
+58
+00:04:00.287 --> 00:04:05.300
+Manage the Corefile through GitOps with review, and give almost nobody update there.
+
+59
+00:04:05.580 --> 00:04:08.652
+Creating EndpointSlices can redirect a Service.
+
+60
+00:04:08.932 --> 00:04:10.297
+That's tier zero too.
+
+61
+00:04:10.577 --> 00:04:15.264
+Pods should reach port 53 only on the node cache and CoreDNS, or a
+
+62
+00:04:15.264 --> 00:04:19.879
+compromised pod can tunnel prompts or weights out in DNS queries.
+
+63
+00:04:20.159 --> 00:04:24.404
+Use FQDN-aware egress and alarm on high-entropy subdomains.
+
+64
+00:04:24.684 --> 00:04:29.086
+And weights resolve through private DNS, with digests and signatures
+
+65
+00:04:29.086 --> 00:04:32.193
+verified, so a hijacked name can't swap a model.
+
+66
+00:04:33.573 --> 00:04:38.224
+Soundbites. ndots 5 turns one external lookup into about ten queries.
+
+67
+00:04:38.504 --> 00:04:41.551
+The 5-second timeout is a conntrack race, and
+
+68
+00:04:41.551 --> 00:04:44.328
+NodeLocal DNSCache with NOTRACK fixes it.
+
+69
+00:04:44.608 --> 00:04:48.576
+Run a few big CoreDNS replicas, not hundreds of small ones.
+
+70
+00:04:48.856 --> 00:04:52.013
+ClusterIP balances connections, not requests.
+
+71
+00:04:52.293 --> 00:04:56.091
+And Corefile and EndpointSlice writes are tier-zero permissions.
+
+72
+00:04:56.371 --> 00:04:58.440
+Now try the walkthrough and quiz below.

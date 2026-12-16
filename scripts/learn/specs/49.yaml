@@ -1,0 +1,172 @@
+lesson: 49
+title: "Fleet observability pipelines at scale"
+derived:
+  - value: "4,000"
+    why: "2× 2,000 pods during a rollout with per-pod labels"
+video:
+  - slide: title
+    heading: "Fleet observability pipelines"
+    sub: "A Socratic walkthrough of Lesson 49"
+    say: >
+      Welcome to Lesson 49: fleet observability pipelines at scale. Metrics, logs and traces from 10K plus GPU nodes, Prometheus sharding versus Thanos and Mimir, cardinality budgets, and telemetry cost control.
+      Lesson 23 was what to measure on a GPU. This lesson is about moving and storing it.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Estimate active series and samples/s for 10,000 8-GPU nodes."
+    say: >
+      First question. Estimate active series and samples per second for 10,000 8-GPU nodes running dcgm-exporter, node_exporter and cAdvisor. Which cuts give you the most back?
+    pause: 8
+  - slide: answer
+    heading: "Every label is a multiplier"
+    bullets:
+      - "dcgm-exporter ~320/node → 3.2M fleet-wide"
+      - "node_exporter 2,000–5,000/node → 20–50M"
+      - "cAdvisor 1,000–3,000/node → 10–30M"
+      - "40M series ÷ 30 s ≈ 1.3M samples/s; × RF 3 ≈ 4M writes/s"
+    say: >
+      Do the series budget on a whiteboard. dcgm-exporter with 40 fields is about 320 series per node, 3.2 million fleet-wide. node_exporter with defaults is 2,000 to 5,000 per node, 20 to 50 million. cAdvisor is 1,000 to 3,000 per node, 10 to 30 million.
+      Samples per second is series over scrape interval. 40 million series at 30 seconds is about 1.3 million samples a second, and with Mimir's replication factor of 3, ingesters write about 4 million a second. That sets ingester count, WAL disk throughput and the bill.
+      The biggest cuts: drop per-CPU and per-device node_exporter series you never query, drop unused cAdvisor metrics, and strip pod labels from DCGM and inference histograms before they leave the cell.
+  - slide: diagram
+    heading: "Emit → collect → ship → store → query"
+    caption: "dcgm-exporter, node_exporter, engine histograms, kube-state-metrics · per-cell Prometheus agents / OTel with relabel drops + recording rules · WAL-backed remote_write + OTLP with tenant headers + mTLS · Mimir or Thanos · query frontends"
+    say: >
+      Here's the pipeline. Per-node emitters are collected per cell by Prometheus agents or OTel collectors, with relabel drops and recording rules. They're shipped by WAL-backed remote write and OTLP, with tenant headers and mTLS, into Mimir or Thanos, and queried through frontends.
+      Scrape and alert in the cell, and aggregate in the region. The global store is for cross-cell views and long retention, not for paging on an XID.
+  - slide: question
+    q: "A rollout causes 429s from the regional store 20 minutes later. Why?"
+    say: >
+      Second question. Twenty minutes after a model-server rollout, the regional store returns 429s and dashboards go blank. Explain the mechanism and the fixes.
+    pause: 7
+  - slide: answer
+    heading: "Churn is the real limit"
+    bullets:
+      - "Per-pod labels on inference histograms"
+      - "Old + new series both count toward max_global_series"
+      - "2,000-pod rollout doubles head series for hours"
+      - "Strip pod/instance before remote_write; 2x rollout headroom"
+    say: >
+      Churn is the real limit. Inference histograms carry per-pod labels. During a rollout, old and new series both count toward the global series limit, so a rollout of 2,000 pods doubles head series for hours.
+      The immediate fix is raising the tenant limit. The structural fixes are stripping pod and instance labels before remote write, aggregating to model and cell, sizing limits with 2x rollout headroom, and adding a churn alert.
+      Remember: metric relabel configs decide what the cell stores, and write relabel configs decide what leaves.
+  - slide: question
+    q: "Global graphs show exactly double the values for one cell. Why?"
+    say: >
+      Third question. Your global graphs show exactly double the values for one cell. What's misconfigured, and how do Thanos and Mimir each dedup?
+    pause: 6
+  - slide: answer
+    heading: "One distinct replica label"
+    bullets:
+      - "HA replicas both accepted"
+      - "Missing replica label, or HA tracker off"
+      - "Distinct replica label, identical everything else"
+      - "Mimir HA tracker; Thanos querier dedup"
+    say: >
+      Both HA replicas were accepted: the replica label is missing, or the HA tracker is off.
+      HA pairs need one distinct replica label and identical everything else, including the cluster label. Otherwise you double-count, or with duplicate external labels you get overlapping blocks that halt the Thanos compactor.
+      Mimir dedups at ingest with its HA tracker. Thanos dedups at query time in the querier.
+  - slide: question
+    q: "How could this pipeline leak a prompt, a secret or model weights?"
+    say: >
+      Last question. List the ways this pipeline could leak a prompt, a secret, a model name or model weights, and the control for each.
+    pause: 6
+  - slide: answer
+    heading: "Telemetry is a tier-0 data system"
+    bullets:
+      - "Collectors mounting / or /mnt can read weight caches"
+      - "Separate telemetry buckets, KMS keys, identities"
+      - "Prompts never enter the pipeline; tenant header from gateway"
+      - "Weight-bucket access logs → immutable SIEM"
+    say: >
+      The pipeline sees everything and runs privileged collectors on every GPU node. Treat it as a tier-0 data system.
+      A collector that mounts slash or slash mnt can read the local weight cache and in-progress checkpoints. Mount only the paths it needs.
+      Metrics, logs and traces live in their own buckets with their own KMS keys, and no observability identity has access to weight or checkpoint buckets.
+      Prompts never enter it, so scrub request bodies. The tenant header comes from the gateway, not the client.
+      And use telemetry to guard weights: bucket access logs go to an immutable SIEM, with alerts on bytes read per identity.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Every label is a multiplier: do series math first"
+      - "Scrape and alert in the cell; aggregate in the region"
+      - "Churn is the real limit"
+      - "One distinct replica label for HA"
+      - "Route tail sampling by trace ID"
+    say: >
+      Soundbites.
+      Every label is a multiplier, so do the series math first.
+      Scrape and alert in the cell, and aggregate in the region.
+      Churn is the real limit.
+      HA pairs need one distinct replica label.
+      And tail sampling only works if every span lands on the same gateway, so route by trace ID.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Thanos sidecar vs Receive vs Mimir. What's the trade-off?"
+    hint: "Coordination vs limits."
+    answer: |
+      Thanos is coordination-free and cheap to start, but you pay in query fan-out and compactor care. Receive adds push ingestion, with hashring operations to run. Mimir gives per-tenant limits and sharded ingestion, but you pay in ingester operations.
+  - q: "A cell's Prometheus OOMs, then stays down for 15+ minutes. Why?"
+    hint: "WAL replay."
+    answer: |
+      Head series grew past the shard's size, and the restart pays for WAL replay. Add more hashmod shards and a per-job `sample_limit`, drop at scrape, and size memory for peak churn.
+  - q: "`samples_pending` climbs, and global graphs have gaps. Why?"
+    hint: "Remote slow."
+    answer: |
+      The remote is slow or rate-limited, or cell egress is too small. Raise `max_shards` only if the remote is healthy, check for 429s, send aggregates only, and alert before WAL retention runs out.
+  - q: "Loki rejects with stream limit errors. Why?"
+    hint: "Labels."
+    answer: |
+      `pod` or `request_id` is used as a label. Move them to structured metadata, and enforce a label budget in CI.
+  - q: "Design trace sampling that keeps every error and every slow request."
+    hint: "Tail sampling."
+    answer: |
+      Tail sampling at a gateway tier, with a load-balancing exporter routing by trace ID so whole traces land together. Policies keep all errors and all requests slower than the TTFT SLO, plus a small probabilistic sample of the rest. Set `decision_wait` longer than p99 trace duration.
+  - q: "Which SLIs does the pipeline own?"
+    hint: "It is the SLI system."
+    answer: |
+      - Freshness (remote-write lag).
+      - Completeness.
+      - Cardinality budget.
+      - Trace/log exporter health.
+      - Rule evaluation health.
+
+      Example SLOs: remote-write lag ≤ 60 s for 99.9% of minutes, ≥ 99.99% of samples delivered, no SLI-critical target down > 5 min, and head series ≤ 80% of budget.
+quiz:
+  - kind: mc
+    q: "Why avoid `count by (__name__) ({__name__=~\".+\"})` on a large server?"
+    options: ["It's slow to type", "It touches every series; use the TSDB status API", "It's deprecated", "It's wrong"]
+    answer: 1
+    explain: "It's a cardinality disaster in itself."
+  - kind: mc
+    q: "The Thanos compactor halted and queries are slow. What's the likely cause?"
+    options: ["Disk", "Overlapping blocks from duplicate external_labels, or two compactors on one bucket", "Network", "RBAC"]
+    answer: 1
+    explain: "Run one compactor per stream and `thanos tools bucket verify`."
+  - kind: mc
+    q: "Fluent Bit pods are OOMKilled during a fabric incident. What's the fix?"
+    options: ["More memory", "Filesystem buffers, throttle, dedupe at source, a separate alert stream", "Disable logs", "Restart"]
+    answer: 1
+    explain: "An XID/NCCL log flood plus Loki backpressure."
+  - kind: scenario
+    q: "A global query over 30 days of raw per-GPU data times out. Fix?"
+    answer: |
+      Use query-frontend splitting and sharding, `max_fetched_series_per_query`, downsampled data for long ranges, and recording rules. Raw per-GPU data stays local for a week.
+  - kind: scenario
+    q: "What watches the watcher?"
+    answer: |
+      An out-of-cell meta-monitor (a deadman's-switch alert that must always fire) plus pipeline SLIs like remote-write lag and rule-evaluation failures. A failing SLO recording rule is a silent SLO.
+  - kind: capacity
+    q: "40M series at a 30 s scrape interval, with replication factor 3. Samples per second?"
+    answer: |
+      40M ÷ 30 ≈ 1.3M samples/s ingested, and × 3 ≈ 4M samples/s written by ingesters. That sets ingester count, WAL disk and the bill.
+  - kind: capacity
+    q: "A rollout replaces 2,000 pods that each carry per-pod series. How many pod series sets count against the limit during the churn window?"
+    answer: |
+      Old and new both count, so roughly **4,000** pods' worth: double the head series for hours. Size limits with 2x headroom, or strip the pod label.
+  - kind: security
+    q: "How do you protect weights from the observability pipeline itself?"
+    answer: |
+      Collectors never mount weight-cache or checkpoint paths. Observability identities have zero access to weight buckets, and telemetry buckets use separate KMS keys. The compactor can delete only in the telemetry bucket. Weight-bucket access logs go to an immutable SIEM with alerts on bytes read per identity.
+explain_back:
+  prompt: "Explain how you build a telemetry pipeline for 10K+ GPU nodes."
+  answer: |
+    "I start with series math: every label multiplies, and node_exporter and cAdvisor dwarf DCGM. I scrape and alert in the cell, drop at scrape, strip pod labels before remote write, and send aggregates to Mimir or Thanos in the region. Churn is the real limit, so limits get 2x rollout headroom and a churn alert. HA pairs use one distinct replica label, and traces are tail-sampled by trace ID. The pipeline is tier 0: it can't read weights, prompts never enter it, and the pipeline has its own SLOs."

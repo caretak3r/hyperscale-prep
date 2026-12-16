@@ -1,0 +1,214 @@
+---
+title: "49 — Fleet observability pipelines at scale (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 49 — Fleet observability pipelines at scale
+
+*Socratic companion to [Lesson 49 — Fleet observability pipelines at scale](/lessons/49-fleet-observability-pipelines-scale). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:09)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/49-fleet-observability-pipelines-scale-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-49-fleet-observability-pipelines-scale.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/49-fleet-observability-pipelines-scale.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-49-fleet-observability-pipelines-scale.mp4) (3.9 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Thanos sidecar vs Receive vs Mimir. What's the trade-off?
+
+<details>
+<summary>Hint</summary>
+
+Coordination vs limits.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Thanos is coordination-free and cheap to start, but you pay in query fan-out and compactor care. Receive adds push ingestion, with hashring operations to run. Mimir gives per-tenant limits and sharded ingestion, but you pay in ingester operations.
+
+</details>
+
+### Q2. A cell's Prometheus OOMs, then stays down for 15+ minutes. Why?
+
+<details>
+<summary>Hint</summary>
+
+WAL replay.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Head series grew past the shard's size, and the restart pays for WAL replay. Add more hashmod shards and a per-job `sample_limit`, drop at scrape, and size memory for peak churn.
+
+</details>
+
+### Q3. `samples_pending` climbs, and global graphs have gaps. Why?
+
+<details>
+<summary>Hint</summary>
+
+Remote slow.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The remote is slow or rate-limited, or cell egress is too small. Raise `max_shards` only if the remote is healthy, check for 429s, send aggregates only, and alert before WAL retention runs out.
+
+</details>
+
+### Q4. Loki rejects with stream limit errors. Why?
+
+<details>
+<summary>Hint</summary>
+
+Labels.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+`pod` or `request_id` is used as a label. Move them to structured metadata, and enforce a label budget in CI.
+
+</details>
+
+### Q5. Design trace sampling that keeps every error and every slow request.
+
+<details>
+<summary>Hint</summary>
+
+Tail sampling.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Tail sampling at a gateway tier, with a load-balancing exporter routing by trace ID so whole traces land together. Policies keep all errors and all requests slower than the TTFT SLO, plus a small probabilistic sample of the rest. Set `decision_wait` longer than p99 trace duration.
+
+</details>
+
+### Q6. Which SLIs does the pipeline own?
+
+<details>
+<summary>Hint</summary>
+
+It is the SLI system.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Freshness (remote-write lag).
+- Completeness.
+- Cardinality budget.
+- Trace/log exporter health.
+- Rule evaluation health.
+
+Example SLOs: remote-write lag ≤ 60 s for 99.9% of minutes, ≥ 99.99% of samples delivered, no SLI-critical target down &gt; 5 min, and head series ≤ 80% of budget.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"Why avoid `count by (__name__) ({__name__=~\".+\"})` on a large server?"} options={["It's slow to type", "It touches every series; use the TSDB status API", "It's deprecated", "It's wrong"]} answer={1}>
+
+It's a cardinality disaster in itself.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"The Thanos compactor halted and queries are slow. What's the likely cause?"} options={["Disk", "Overlapping blocks from duplicate external_labels, or two compactors on one bucket", "Network", "RBAC"]} answer={1}>
+
+Run one compactor per stream and `thanos tools bucket verify`.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"Fluent Bit pods are OOMKilled during a fabric incident. What's the fix?"} options={["More memory", "Filesystem buffers, throttle, dedupe at source, a separate alert stream", "Disable logs", "Restart"]} answer={1}>
+
+An XID/NCCL log flood plus Loki backpressure.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** A global query over 30 days of raw per-GPU data times out. Fix?
+
+<details>
+<summary>Show answer</summary>
+
+Use query-frontend splitting and sharding, `max_fetched_series_per_query`, downsampled data for long ranges, and recording rules. Raw per-GPU data stays local for a week.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** What watches the watcher?
+
+<details>
+<summary>Show answer</summary>
+
+An out-of-cell meta-monitor (a deadman's-switch alert that must always fire) plus pipeline SLIs like remote-write lag and rule-evaluation failures. A failing SLO recording rule is a silent SLO.
+
+</details>
+
+**6. Capacity math.** 40M series at a 30 s scrape interval, with replication factor 3. Samples per second?
+
+<details>
+<summary>Show answer</summary>
+
+40M ÷ 30 ≈ 1.3M samples/s ingested, and × 3 ≈ 4M samples/s written by ingesters. That sets ingester count, WAL disk and the bill.
+
+</details>
+
+**7. Capacity math.** A rollout replaces 2,000 pods that each carry per-pod series. How many pod series sets count against the limit during the churn window?
+
+<details>
+<summary>Show answer</summary>
+
+Old and new both count, so roughly **4,000** pods' worth: double the head series for hours. Size limits with 2x headroom, or strip the pod label.
+
+</details>
+
+**8. Security.** How do you protect weights from the observability pipeline itself?
+
+<details>
+<summary>Show answer</summary>
+
+Collectors never mount weight-cache or checkpoint paths. Observability identities have zero access to weight buckets, and telemetry buckets use separate KMS keys. The compactor can delete only in the telemetry bucket. Weight-bucket access logs go to an immutable SIEM with alerts on bytes read per identity.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you build a telemetry pipeline for 10K+ GPU nodes.
+
+<details>
+<summary>Model answer</summary>
+
+"I start with series math: every label multiplies, and node_exporter and cAdvisor dwarf DCGM. I scrape and alert in the cell, drop at scrape, strip pod labels before remote write, and send aggregates to Mimir or Thanos in the region. Churn is the real limit, so limits get 2x rollout headroom and a churn alert. HA pairs use one distinct replica label, and traces are tail-sampled by trace ID. The pipeline is tier 0: it can't read weights, prompts never enter it, and the pipeline has its own SLOs."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 49 — Fleet observability pipelines at scale](/lessons/49-fleet-observability-pipelines-scale)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/49-fleet-observability-pipelines-scale.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

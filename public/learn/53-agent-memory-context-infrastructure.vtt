@@ -1,0 +1,309 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:04.859
+Welcome to Lesson 53: agent memory and context infrastructure.
+
+2
+00:00:05.139 --> 00:00:09.545
+Vector and hybrid stores, memory layers, RAG ingestion, context
+
+3
+00:00:09.545 --> 00:00:13.181
+compression, tenant isolation, and memory poisoning.
+
+4
+00:00:13.461 --> 00:00:16.768
+Lesson 52 put a gateway between agents and tools.
+
+5
+00:00:17.048 --> 00:00:20.739
+This lesson is the state agents carry between turns and sessions.
+
+6
+00:00:21.019 --> 00:00:23.024
+Four questions, each with a pause.
+
+7
+00:00:24.404 --> 00:00:25.492
+First question.
+
+8
+00:00:25.772 --> 00:00:29.121
+You have 12 bank tenants and 40,000 small tenants.
+
+9
+00:00:29.401 --> 00:00:33.327
+Lay out the Milvus tenancy for both, and say what each choice gives up.
+
+10
+00:00:34.307 --> 00:00:42.307
+[Pause and think — 8 seconds]
+
+11
+00:00:42.707 --> 00:00:44.989
+The 12 banks get a database per tenant.
+
+12
+00:00:45.269 --> 00:00:50.604
+That's physical isolation with per-tenant RBAC and separate encryption keys, and
+
+13
+00:00:50.604 --> 00:00:55.872
+the default ceiling is 64 databases, so it's for few, large, regulated tenants.
+
+14
+00:00:56.152 --> 00:00:59.864
+The 40,000 small tenants go in partition-key tenancy.
+
+15
+00:01:00.144 --> 00:01:06.048
+It scales to millions, but it's logical isolation, hashed into 16 partitions by
+
+16
+00:01:06.048 --> 00:01:12.101
+default, so about 2,500 tenants share each physical partition, with no per-tenant
+
+17
+00:01:12.101 --> 00:01:12.475
+RBAC.
+
+18
+00:01:12.755 --> 00:01:14.397
+And watch the collection ceiling.
+
+19
+00:01:14.677 --> 00:01:20.515
+It counts collections times shards times partitions, so one collection
+
+20
+00:01:20.515 --> 00:01:24.768
+per agent hits the limit long before 65,536 agents.
+
+21
+00:01:26.148 --> 00:01:27.321
+Here's the design.
+
+22
+00:01:27.601 --> 00:01:31.341
+The write path authenticates the agent, stamps tenant scope, gates
+
+23
+00:01:31.341 --> 00:01:34.513
+what may be written, and extracts facts with provenance.
+
+24
+00:01:34.793 --> 00:01:38.886
+The stores sit per region: Milvus, seekdb for hybrid SQL,
+
+25
+00:01:38.886 --> 00:01:42.260
+a Cognee graph, Postgres facts, object storage.
+
+26
+00:01:42.540 --> 00:01:46.885
+The read path injects tenant filters, runs hybrid recall, fuses
+
+27
+00:01:46.885 --> 00:01:50.540
+and reranks, and returns a token budget, not a top-k.
+
+28
+00:01:51.920 --> 00:01:53.051
+Second question.
+
+29
+00:01:53.331 --> 00:01:56.957
+Why must the tenant filter come from the token and not the agent?
+
+30
+00:01:57.237 --> 00:02:00.181
+And what second check do you add in partition-key mode?
+
+31
+00:02:01.161 --> 00:02:07.161
+[Pause and think — 6 seconds]
+
+32
+00:02:07.561 --> 00:02:11.167
+In partition-key mode, many tenants share a physical partition.
+
+33
+00:02:11.447 --> 00:02:14.531
+A query that forgets the tenant filter returns other
+
+34
+00:02:14.531 --> 00:02:17.377
+tenants' rows, and there's no server-side guard.
+
+35
+00:02:17.657 --> 00:02:21.775
+If the agent supplies tenant ID, a prompt injection can change it.
+
+36
+00:02:22.055 --> 00:02:25.760
+So the memory service derives tenant, user and agent from
+
+37
+00:02:25.760 --> 00:02:28.945
+the verified token and injects the filter itself.
+
+38
+00:02:29.225 --> 00:02:34.047
+Then add an ownership post-filter on results, and page whenever it drops anything.
+
+39
+00:02:34.327 --> 00:02:38.060
+Test it in CI with two tenants, and run cross-tenant canaries.
+
+40
+00:02:38.340 --> 00:02:40.303
+Any hit is a security incident.
+
+41
+00:02:41.683 --> 00:02:42.792
+Third question.
+
+42
+00:02:43.072 --> 00:02:45.619
+Walk through an embedding model upgrade for
+
+43
+00:02:45.619 --> 00:02:48.107
+2 billion vectors without a recall outage.
+
+44
+00:02:49.087 --> 00:02:55.087
+[Pause and think — 6 seconds]
+
+45
+00:02:55.487 --> 00:02:57.812
+The embedding model is a schema version.
+
+46
+00:02:58.092 --> 00:03:01.825
+Changing it is a dual-write migration, not a config change.
+
+47
+00:03:02.105 --> 00:03:06.479
+Mixing new-model vectors with old ones in one index collapses recall.
+
+48
+00:03:06.759 --> 00:03:10.257
+Pin the model and dimension in each collection's metadata.
+
+49
+00:03:10.537 --> 00:03:12.607
+Create a new collection and dual-write.
+
+50
+00:03:12.887 --> 00:03:15.608
+Backfill re-embeddings with a rate-limited job,
+
+51
+00:03:15.608 --> 00:03:17.751
+so it doesn't hit interactive recall.
+
+52
+00:03:18.031 --> 00:03:21.401
+Shadow-read and compare recall at k on a golden set.
+
+53
+00:03:21.681 --> 00:03:24.092
+Then cut over, and drop the old collection.
+
+54
+00:03:25.472 --> 00:03:26.560
+Last question.
+
+55
+00:03:26.840 --> 00:03:30.488
+A support agent kept acting on one bad instruction for weeks.
+
+56
+00:03:30.768 --> 00:03:32.112
+It came from an email.
+
+57
+00:03:32.392 --> 00:03:36.147
+How do you find the poisoned write, contain it, and stop the next one?
+
+58
+00:03:37.127 --> 00:03:43.127
+[Pause and think — 6 seconds]
+
+59
+00:03:43.527 --> 00:03:47.559
+Prompt injection is one-shot, but memory poisoning is persistent.
+
+60
+00:03:47.839 --> 00:03:52.127
+A memory store is where the model writes data that a future run will trust.
+
+61
+00:03:52.407 --> 00:03:56.417
+Diff snapshots to find the write, using the provenance on every fact.
+
+62
+00:03:56.697 --> 00:03:59.727
+Roll the bank back, then block the source, in that order.
+
+63
+00:04:00.007 --> 00:04:03.592
+To stop the next one, untrusted sources like email
+
+64
+00:04:03.592 --> 00:04:06.748
+and web pages land in quarantine with a TTL.
+
+65
+00:04:07.028 --> 00:04:10.313
+They can inform an answer, but never authorise an action.
+
+66
+00:04:10.593 --> 00:04:12.917
+And the memory service can call the embedding
+
+67
+00:04:12.917 --> 00:04:15.137
+model, but it can't read the weight bucket.
+
+68
+00:04:16.517 --> 00:04:17.477
+Soundbites.
+
+69
+00:04:17.757 --> 00:04:20.406
+Memory is a database the model writes to, so
+
+70
+00:04:20.406 --> 00:04:22.813
+scope it from the token, not the prompt.
+
+71
+00:04:23.093 --> 00:04:26.421
+Regulated tenants get their own database or collection.
+
+72
+00:04:26.701 --> 00:04:29.027
+The embedding model is a schema version.
+
+73
+00:04:29.307 --> 00:04:30.800
+Hybrid or it's broken.
+
+74
+00:04:31.080 --> 00:04:34.585
+Dense vectors blur names and IDs, BM25 catches
+
+75
+00:04:34.585 --> 00:04:37.480
+them, and you fuse by rank, not score.
+
+76
+00:04:37.760 --> 00:04:42.944
+And agents budget in tokens, so recall returns a token budget, not a top-k.
+
+77
+00:04:43.224 --> 00:04:45.293
+Now try the walkthrough and quiz below.

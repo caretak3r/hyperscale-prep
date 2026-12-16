@@ -1,0 +1,176 @@
+lesson: 44
+title: "GPU cluster control-plane scaling"
+derived:
+  - value: "120,000"
+    why: "12 DaemonSets × 10,000 nodes, one watch each"
+  - value: "5.6"
+    why: "70% of 8 GiB etcd quota"
+video:
+  - slide: title
+    heading: "GPU cluster control-plane scaling"
+    sub: "A Socratic walkthrough of Lesson 44"
+    say: >
+      Welcome to Lesson 44: GPU cluster control-plane scaling. API server, etcd and controller load from 10K plus GPU nodes, DaemonSet fan-out, and watch storms.
+      Lesson 43 put 4,000 new nodes into the cluster. This is what happens to kube-apiserver and etcd once they're all there.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Estimate the steady-state write rate for a 10K-node GPU cluster."
+    say: >
+      First question. Estimate the steady-state write rate and watch count for a 10K node GPU cluster with 12 DaemonSets. Where do the numbers come from?
+    pause: 8
+  - slide: answer
+    heading: "Start with the arithmetic"
+    bullets:
+      - "Lease renewal every ~10 s per node"
+      - "10,000 nodes → 1,000 Lease writes/s before any job"
+      - "Plus NodeStatus, ResourceSlices, label churn"
+      - "12 DaemonSets × 10,000 nodes = 120,000 watchers"
+    say: >
+      Each node renews its Lease in kube-node-lease about every 10 seconds. The lease duration is 40 seconds, and it renews at 25%.
+      So 10,000 GPU nodes is 1,000 Lease writes a second before a single job runs. Add NodeStatus updates, ResourceSlices from DRA drivers, and any label churn.
+      Watches: if each of 12 DaemonSets runs an agent per node with its own watch, that's 120,000 watchers. Start every control-plane design with that arithmetic.
+  - slide: diagram
+    heading: "Node writers → APF → watch cache → etcd"
+    caption: "Lease, NodeStatus, ResourceSlices, labels, DaemonSet watchers → API Priority and Fairness → watch cache → etcd → controllers + scheduler"
+    say: >
+      Here's the flow. Node-side writers: Leases, NodeStatus, ResourceSlices, labels, and DaemonSet watchers. They pass through API Priority and Fairness, are served from the watch cache, and persist to etcd. Controllers and the scheduler sit on top.
+      Below it, the security floor: mTLS everywhere, etcd reachable only by the apiserver, and KMS encryption.
+  - slide: question
+    q: "After an apiserver rollout, the cluster is unusable for 40 minutes. Why?"
+    say: >
+      Second question. After an apiserver rollout, the cluster is unusable for 40 minutes. kubectl times out, and apiserver memory spikes and OOMs. Walk through what happened and what you change.
+    pause: 7
+  - slide: answer
+    heading: "The relist storm"
+    bullets:
+      - "100K+ watchers reconnect, get 410 Gone, full LISTs"
+      - "Restarted apiserver re-initializes its cache"
+      - "One apiserver at a time with soak; APF queues"
+      - "WatchList + bookmarks; --goaway-chance; memory headroom"
+    say: >
+      That's the relist storm. 100K plus watchers reconnect, get 410 Gone, and do full LISTs, while the restarted apiserver is still re-initializing its cache.
+      Prevent it with one-at-a-time apiserver rollouts with a soak, APF queues, WatchList and bookmarks so clients resume rather than relist, goaway-chance to spread connections, and memory sized for the relist peak.
+  - slide: question
+    q: "A tenant controller LISTs all pods every 10 seconds. What does APF do?"
+    say: >
+      Third question. A tenant controller LISTs all pods every 10 seconds. What does APF do, what does the tenant see, and what does a kubelet see?
+    pause: 6
+  - slide: answer
+    heading: "APF is the overload policy"
+    bullets:
+      - "Kubelets, leader election, system get protected lanes"
+      - "Tenant flow queues, then gets 429s in its own lane"
+      - "Kubelet Lease renewals keep flowing; no NotReady flaps"
+      - "Find the flow in rejected_requests_total"
+    say: >
+      APF is the overload policy. Kubelets, leader election and system controllers get protected priority levels.
+      The tenant's flow queues and then gets 429s in its own lane. The kubelet keeps renewing its Lease, so nodes don't flap NotReady.
+      Without that, hundreds of nodes flap NotReady with no real node problem, because Lease renewals are starved by a LIST storm. Find the noisy flow in the rejected requests metric by flow schema.
+      For your own agents: field-select on spec.nodeName, use informers from the watch cache, and give each its own service account so APF can tell them apart.
+  - slide: question
+    q: "Someone got update on webhook configs and create pods in inference. What can they reach?"
+    say: >
+      Last question. Someone got update on validating webhook configurations and create pods in the inference namespace. What can they reach, and what stops each step?
+    pause: 6
+  - slide: answer
+    heading: "Control-plane RBAC is model-weight security"
+    bullets:
+      - "Edit webhooks → turn off image signing"
+      - "Create pods with a reachable SA → weights, registries, cloud creds"
+      - "etcd access = every Secret, bypassing RBAC"
+      - "Private endpoint; dedicated etcd CA; KMS v2 encryption"
+    say: >
+      Whoever can edit admission webhooks can turn off image signing. Whoever can create pods with the right service account can read the weights, pull from private registries and mint cloud credentials.
+      So control-plane RBAC is model-weight security. Keep a private endpoint only, with anonymous auth off.
+      etcd is reachable only by the apiserver, with a dedicated etcd CA, because anyone with etcd access reads every Secret and bypasses RBAC and admission.
+      Encrypt Secrets at rest with KMS v2, and treat backups as just as sensitive as etcd.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "10K nodes = 1,000 Lease writes/s before any job"
+      - "APF: protected lanes; noisy agents get 429s alone"
+      - "Prevent relist storms: one apiserver at a time, WatchList"
+      - "etcd limits: fsync latency and db size"
+      - "Ten 2,000-node cells over one 20,000-node cluster"
+    say: >
+      Soundbites.
+      10,000 GPU nodes is 1,000 Lease writes a second before any job runs.
+      APF gives protected lanes, and a noisy agent gets 429s in its own lane.
+      Prevent relist storms with one apiserver at a time, WatchList and bookmarks.
+      etcd's limits are fsync latency and db size.
+      And ten 2,000 node cells beat one 20,000 node cluster, unless a single job needs the whole thing.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "etcd raised NOSPACE. What breaks, and how do you recover?"
+    hint: "database space exceeded."
+    answer: |
+      All writes fail with `etcdserver: mvcc: database space exceeded`. To recover, compact, defrag member by member, and `alarm disarm`. Then find the growing prefix (often Events or a runaway CRD), move events out, and raise the quota toward 8 GiB with alerting.
+  - q: "etcd leader changes every few minutes. Why?"
+    hint: "Disk."
+    answer: |
+      A slow disk (noisy neighbor, network volume) or CPU starvation. Use dedicated NVMe, check WAL fsync and backend commit p99 (WAL fsync p99 under 10 ms), and isolate etcd from the apiserver.
+  - q: "No pods can be created anywhere, and events show `failed calling webhook`. Fix?"
+    hint: "failurePolicy: Fail + broad match."
+    answer: |
+      Fix or scale the webhook. Narrow its scope with `matchConditions` or selectors, set short timeouts, and replace it with ValidatingAdmissionPolicy where possible. Fail closed only for security-critical checks, with narrow scope.
+  - q: "There's a steady high write rate on Nodes, even though nothing is changing. Why?"
+    hint: "Churn."
+    answer: |
+      Label or annotation churn (timestamps from discovery agents), or a DRA driver republishing ResourceSlices. Diff successive objects, remove changing values from labels, and republish slices only on real change.
+  - q: "One 20K-node cluster or ten 2K-node cells?"
+    hint: "Blast radius."
+    answer: |
+      Ten cells, unless a single training job needs the whole thing. Cells bound the blast radius of a relist storm, an etcd NOSPACE alarm or a bad webhook, and each stays within well-tested scale limits.
+  - q: "Which SLIs predict control-plane trouble?"
+    hint: "APF, watches, etcd."
+    answer: |
+      - API latency SLI by verb.
+      - APF rejections and wait time by priority level.
+      - Long-running requests and watch events.
+      - Object counts.
+      - Controller workqueue duration.
+      - etcd WAL fsync and backend commit.
+
+      Example SLOs: upstream latency SLOs hold at 10k nodes, zero APF rejections in system/node-high, and p99 controller queue duration ≤ 5 s.
+quiz:
+  - kind: mc
+    q: "One DaemonSet rollout makes the whole cluster slow. What's the likely cause?"
+    options: ["etcd version", "Each agent LISTs/watches all Pods cluster-wide", "DNS", "CNI"]
+    answer: 1
+    explain: "Field-select by `spec.nodeName`, use RV=0 or WatchList, give each agent its own FlowSchema, and pace `maxUnavailable`."
+  - kind: mc
+    q: "Hundreds of nodes flap NotReady with no node problem. What do you check first?"
+    options: ["GPUs", "APF rejections starving Lease renewals, or etcd fsync", "Kernel", "Power"]
+    answer: 1
+    explain: "Protect the node-high/system levels."
+  - kind: mc
+    q: "What should a raw Secret read from etcd start with under KMS v2?"
+    options: ["k8s:enc:aescbc", "k8s:enc:kms:v2:", "plaintext", "base64"]
+    answer: 1
+    explain: "That's how you verify encryption at rest."
+  - kind: scenario
+    q: "A 4,000-pod gang job takes 10+ minutes to start. Where do you look?"
+    answer: |
+      Scheduler and controller client QPS, per-pod webhook latency, and APF `workload-low` saturation. Raise QPS/burst with matching APF shares, and cut webhook latency.
+  - kind: scenario
+    q: "How do you defrag etcd safely?"
+    answer: |
+      One member at a time (it blocks that member), followers before the leader, watching health between members. Compact first.
+  - kind: capacity
+    q: "10,000 GPU nodes, each renewing a Lease every ~10 s, with 12 per-node DaemonSet agents each holding a watch. What's the write rate, and how many watchers?"
+    answer: |
+      10,000 / 10 = 1,000 Lease writes/s, and 12 × 10,000 = **120,000** watchers. That's why agents use node-scoped field selectors and the watch cache.
+  - kind: capacity
+    q: "etcd quota is 8 GiB, and you alert at 70%. At what db size does it fire?"
+    answer: |
+      70% × 8 = **5.6** GiB.
+  - kind: security
+    q: "Who should be able to reach etcd, and why?"
+    answer: |
+      Only the apiserver: a separate network, a firewall to apiserver IPs, client certs from a dedicated etcd CA, and peer TLS. etcd access reads every Secret and writes any object, bypassing RBAC and admission. Encrypt with KMS v2, and protect backups equally.
+explain_back:
+  prompt: "Explain how you scale and protect the control plane of a 10K-node GPU cluster."
+  answer: |
+    "I start with arithmetic: 10K nodes is 1,000 Lease writes a second, and per-node agents multiply watches. APF gives kubelets and system controllers protected lanes, so noisy agents get 429s alone. I prevent relist storms with one-at-a-time apiserver rollouts, WatchList, bookmarks and memory headroom. etcd needs dedicated NVMe, low fsync, a size quota with alerts, and defrag one member at a time.
+
+    Control-plane RBAC is model-weight security: private endpoint, etcd behind a dedicated CA, and KMS v2. I'd rather run cells than one giant cluster."

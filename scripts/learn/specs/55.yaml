@@ -1,0 +1,172 @@
+lesson: 55
+title: "Browser & computer-use agent infrastructure"
+derived:
+  - value: "4,800"
+    why: "40 tasks/s × 120 s concurrent sessions"
+  - value: "156"
+    why: "120 s × 1.3"
+  - value: "6,240"
+    why: "40 × 156 s"
+  - value: "1,440"
+    why: "6,240 − 4,800"
+video:
+  - slide: title
+    heading: "Browser & computer-use agent infra"
+    sub: "A Socratic walkthrough of Lesson 55"
+    say: >
+      Welcome to Lesson 55: browser and computer-use agent infrastructure. Headless browser fleets, computer-use desktops and VMs, session and credential vaulting, egress proxies, anti-SSRF, and indirect prompt injection from the web.
+      A code sandbox runs code the agent wrote. A browser runs code the whole internet wrote.
+      Four questions, each with a pause.
+  - slide: question
+    q: "The agent reached 169.254.169.254 despite --proxy-server. How?"
+    say: >
+      First question. A browser agent reached the cloud metadata endpoint, 169.254.169.254, even though Chromium was launched with a proxy server flag. How, and what layers should have stopped it?
+    pause: 8
+  - slide: answer
+    heading: "--proxy-server isn't egress control"
+    bullets:
+      - "Chromium implicitly bypasses the proxy for link-local + loopback"
+      - "--proxy-bypass-list=<-loopback>"
+      - "NetworkPolicy: browser talks only to the proxy and DNS"
+      - "IMDSv2 hop limit 1; browser pod has no cloud identity"
+    say: >
+      Chromium implicitly bypasses the proxy for link-local and loopback addresses, so it went direct.
+      The one flag that changes the outcome on its own is the proxy bypass list with minus loopback, which removes that implicit bypass.
+      Back it with layers. NetworkPolicy lets the browser talk only to the proxy and DNS. IMDSv2 with a hop limit of 1 keeps pods off the metadata service. And the browser pod has no service account token or cloud identity at all, so even a reached endpoint yields nothing.
+  - slide: diagram
+    heading: "Brain vs hands"
+    caption: "Orchestrator holds the plan, model credentials and the action critic · disposable browser/desktop workers from warm pools · Chromium or Xvfb/VNC in gVisor or microVM pods · no SA token or cloud identity · egress only via a resolving proxy"
+    say: >
+      Here's the split. Browsers are hands, not brains. The orchestrator holds the plan, the model credentials and the action critic. It sends actions to disposable browser or desktop workers claimed from warm pools.
+      Workers run Chromium or an Xvfb and VNC desktop in gVisor or microVM pods, with no service account token or cloud identity, and egress only through a resolving proxy.
+  - slide: question
+    q: "40 tasks/s, 120 s sessions, one session per pod. How many pods?"
+    say: >
+      Second question. 40 tasks a second arrive, the average session is 120 seconds, and each browser pod handles one session. How many pods, and what does a 30% session-length regression do?
+    pause: 6
+  - slide: answer
+    heading: "Size by session-seconds"
+    bullets:
+      - "Concurrent = arrival rate × session length"
+      - "40 × 120 s = 4,800 pods"
+      - "+30% length → 156 s → 6,240 pods (+1,440)"
+      - "Warm pool drains → cold starts → 429s"
+    say: >
+      Size browser fleets by session-seconds, not requests. Concurrent browsers equal arrival rate times session length. 40 times 120 seconds is 4,800 pods.
+      A 30% session-length regression makes sessions 156 seconds, so you need 6,240 pods, 1,440 more, with no change in traffic.
+      The warm pool drains, sessions cold-start, and the browser service starts returning 429s when concurrent plus queued exceeds its limits. Alert on session length, not just request rate.
+  - slide: question
+    q: "Why is a Playwright BrowserContext not a tenant boundary?"
+    say: >
+      Third question. Why is a Playwright BrowserContext not a tenant boundary, and what is?
+    pause: 6
+  - slide: answer
+    heading: "Contexts isolate cookies, not exploits"
+    bullets:
+      - "Contexts share one browser process"
+      - "A renderer exploit reaches every context"
+      - "One task, one browser process, one gVisor pod"
+      - "Never --no-sandbox; both boundaries on"
+    say: >
+      A Playwright context isolates cookies, not exploits. Contexts share one browser process, so a renderer or browser exploit from one page reaches every context in it.
+      The tenant boundary is one task, one browser process, one gVisor pod.
+      And keep both boundaries on: Chromium's own sandbox and the pod sandbox. When someone sees no usable sandbox and adds no-sandbox, ban it at admission. Fix it with a non-root user, Chromium's seccomp profile, and user namespaces.
+  - slide: question
+    q: "Sketch the action critic. What must it never see?"
+    say: >
+      Last question. Sketch the action critic. What inputs does it get, what must it never see, and which actions always go to a human?
+    pause: 6
+  - slide: answer
+    heading: "The attacker can't talk to the judge"
+    bullets:
+      - "Inputs: the user's task, the proposed action, policy"
+      - "Never reads the page content"
+      - "Humans: payments, sends, deletes, credential entry"
+      - "Session state is a password: vaulted, per origin, dies with pod"
+    say: >
+      The critic gets the user's original task, the proposed action and its arguments, and policy. It never reads the page. That's the whole trick. Indirect prompt injection lives in page text, so the attacker can't talk to the judge.
+      Payments, sends, deletes and credential entry always go to a human.
+      And session state is a password. Encrypt it with a key that isn't on the same disk, scope it per origin, inject it after launch through a vault flow, and let it die with the pod.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "A confused deputy with a cookie jar"
+      - "Browsers are hands, not brains"
+      - "--proxy-server isn't egress control"
+      - "Proxy resolves and connects to the IP it checked"
+      - "Concurrent browsers = arrival rate × session length"
+    say: >
+      Soundbites.
+      A browser agent is a confused deputy with a cookie jar. Give it the least network, identity and session.
+      Browsers are hands, not brains.
+      The proxy server flag isn't egress control.
+      The proxy has to resolve DNS and connect to the IP it checked, or DNS rebinding walks past.
+      And concurrent browsers equal arrival rate times session length.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Explain DNS rebinding against an app-level URL check."
+    hint: "Two answers."
+    answer: |
+      The app validates one DNS answer (a public IP), and the browser later resolves the name again and gets an internal IP. A resolving CONNECT proxy does the lookup itself and connects to the exact IP it checked. NetworkPolicy short-circuits anything else.
+  - q: "Data left via a page despite a domain allowlist. How?"
+    hint: "UDP."
+    answer: |
+      WebRTC/QUIC over UDP, or `eval` restoring patched constructors. Block UDP egress, set `disable_non_proxied_udp`, and deny `eval` in action policy.
+  - q: "Random `Target closed` crashes under load. Why?"
+    hint: "/dev/shm."
+    answer: |
+      `/dev/shm` is 64 MB. Mount `emptyDir: {medium: Memory}` at `/dev/shm`, sized within the memory limit, or use `--disable-dev-shm-usage`.
+  - q: "Browser Use's allowlist suddenly matches wrong subdomains. Why?"
+    hint: "100 entries."
+    answer: |
+      At 100 entries, `allowed_domains` auto-converts to a set, and wildcards stop matching. Keep lists under 100 or use exact hosts, and enforce at the proxy anyway.
+  - q: "Design the session vault."
+    hint: "Key elsewhere."
+    answer: |
+      The key lives in KMS/Vault, not on the worker disk. A task gets a short-lived, per-origin session injected after launch by the orchestrator. The model never sees cookies or passwords, only that it's logged in. Every fetch is audited (task, user, origin), and state dies with the pod.
+  - q: "Which SLIs matter for browser fleets?"
+    hint: "Separate site failures."
+    answer: |
+      Session start latency, platform-caused failures (separate from captcha/403 site failures), egress proxy health with blocked-SSRF counts, and vault access.
+
+      Example SLOs: 99% of warm sessions ready ≤ 3 s, platform-caused failure ≤ 0.5%, and zero successful requests to metadata IPs.
+quiz:
+  - kind: mc
+    q: "Pods slowly fill with defunct `chrome` processes. Fix?"
+    options: ["Restart", "Add an init (tini / --init / shareProcessNamespace)", "More memory", "Kill cron"]
+    answer: 1
+    explain: "Nothing is reaping children."
+  - kind: mc
+    q: "Sessions drop silently after a few minutes. Why?"
+    options: ["Chromium", "LB/ingress idle timeout below the session TIMEOUT", "DNS", "OOM"]
+    answer: 1
+    explain: "Raise the proxy read timeout, and use WebSocket keepalives."
+  - kind: mc
+    q: "`connect` fails with 403 on the DevTools WebSocket. Why?"
+    options: ["Auth", "Chrome 111+ Origin check; set --remote-allow-origins to the exact gateway", "TLS", "Proxy"]
+    answer: 1
+    explain: "Never use a wildcard."
+  - kind: scenario
+    q: "A hijacked browser agent tries to read a model checkpoint bucket. What stops it?"
+    answer: |
+      NetworkPolicy allows only proxy + DNS. The proxy allowlist has no bucket endpoints. There's no SA token or cloud identity in the pod, and IMDSv2 hop limit 1 blocks the metadata service. Bucket policy trusts only specific identities via private endpoints, and the critic blocks unexpected actions.
+  - kind: scenario
+    q: "How do Windows/macOS computer-use desktops differ from Linux browsers?"
+    answer: |
+      They need full VMs (no gVisor), so they boot slower (seconds to minutes), cost more, have licensing limits, and need larger warm pools and snapshot/restore. Isolation is at the hypervisor, with the same no-identity, proxy-only egress, and authenticated VNC rules.
+  - kind: capacity
+    q: "40 tasks/s × 120 s sessions, one per pod. Pods needed, and the effect of a 30% length regression?"
+    answer: |
+      40 × 120 = **4,800** pods. At **156** s, that's **6,240** pods, **1,440** more with flat traffic.
+  - kind: capacity
+    q: "Example SLO: platform-caused session failures ≤ 0.5%. Out of 4,800 concurrent sessions, how many may fail platform-side?"
+    answer: |
+      0.5% × 4,800 = 24. Captcha/403 site failures are counted separately.
+  - kind: security
+    q: "How do you secure browser images?"
+    answer: |
+      Build in-house from pinned Chromium/Playwright, reference by digest, sign with cosign plus SLSA provenance, and verify at admission. Rebuild on every Chromium security fix. Turn off `enable_default_extensions`, and never run VNC without auth.
+explain_back:
+  prompt: "Explain how you run browser agents safely at scale."
+  answer: |
+    "Browsers are hands, not brains. The orchestrator holds the plan, model creds and the critic, and the critic never reads the page. Each task gets one browser process in one gVisor pod with no cloud identity. Egress goes only through a resolving proxy, NetworkPolicy limits it to proxy and DNS, the bypass list removes the loopback exemption, and IMDSv2 uses hop limit 1. Sessions are vaulted per origin and die with the pod. I size by session-seconds: arrival rate times session length."

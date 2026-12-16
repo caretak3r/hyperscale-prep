@@ -1,0 +1,185 @@
+lesson: 42
+title: "Node OS & kernel management for GPU fleets"
+derived:
+  - value: "200"
+    why: "2% of 10,000 nodes may be off target under the 98% SLO"
+  - value: "9,800"
+    why: "98% of 10,000"
+  - value: "8,000"
+    why: "1,000 nodes × 8 GPUs"
+  - value: "2,000"
+    why: "8,000 GPUs × 0.25 h (15 min reboot) in GPU-hours"
+  - value: "15"
+    why: "midpoint of 10–20 minute reboot"
+  - value: "0.25"
+    why: "15 minutes in hours"
+  - value: "1,000"
+    why: "illustrative wave size"
+video:
+  - slide: title
+    heading: "Node OS & kernel management"
+    sub: "A Socratic walkthrough of Lesson 42"
+    say: >
+      Welcome to Lesson 42: fleet-scale node OS and kernel management. Immutable images, kernel and driver ABI coupling, and live patching across 10K plus GPU nodes.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why does a kernel update on a GPU node need a driver rebuild?"
+    say: >
+      First question. Why does a kernel update on a GPU node need a driver rebuild? And what goes wrong if you rebuild with DKMS at boot across 10,000 nodes?
+    pause: 8
+  - slide: answer
+    heading: "No stable in-kernel ABI"
+    bullets:
+      - "Linux keeps userspace ABI stable, not in-kernel ABI"
+      - "Every module records its kernel in vermagic"
+      - "GPU nodes live on out-of-tree modules"
+      - "Precompiled, signed modules in the image, not DKMS"
+    say: >
+      Linux keeps the userspace ABI stable and deliberately does not keep the in-kernel ABI stable. Every module records the kernel it was built for in vermagic.
+      GPU nodes live on out-of-tree modules: the NVIDIA driver, peermem, OFED. So every kernel bump means rebuilding all of them.
+      Do that in CI and ship signed, precompiled modules in the image. DKMS on production nodes is how you get 3% of a pool with zero GPUs after a reboot.
+      On a GPU node there's no such thing as a kernel-only change. Kernel, driver, fabric manager and OFED ship as one image ID.
+  - slide: diagram
+    heading: "BOM → CI image → canary → waves → steady state"
+    caption: "Pin the BOM · build a signed image with precompiled modules · canary with NCCL + DCGM · waves with drains and A/B slots · livepatch + drift alerts · rollback = boot previous slot"
+    say: >
+      Here's the pipeline. Pin the bill of materials. Build a signed image in CI with precompiled modules. Verify on canaries with NCCL and DCGM, not just nvidia-smi.
+      Roll out in waves with drains and A/B slots, so rollback is a reboot into the previous slot, not a reinstall.
+      In steady state, livepatch for urgent CVEs and alert on drift from the desired image.
+  - slide: question
+    q: "Half a pool rebooted with 0 allocatable GPUs. Causes?"
+    say: >
+      Second question. Half a pool came back from a reboot with zero allocatable GPUs, and the node says Ready. What are the possible causes, and how does your platform catch it?
+    pause: 7
+  - slide: answer
+    heading: "Ready with zero GPUs"
+    bullets:
+      - "vermagic mismatch: nvidia.ko built for the old kernel"
+      - "DKMS build failed at boot"
+      - "Secure Boot: module signed with an unenrolled key"
+      - "Health check fails a node that should have 8 GPUs and has 0"
+    say: >
+      The scariest failure is Ready with zero allocatable GPUs. The kernel updated, and nvidia dot ko was built for the old kernel, a vermagic mismatch. Or DKMS failed. Or Secure Boot is on and the module was signed with a key that isn't enrolled.
+      For that last one, sign modules in CI with an enrolled key. Never disable Secure Boot as the fix.
+      Your node health check fails a node that should have eight GPUs and has none, and you block package-level kernel updates.
+  - slide: question
+    q: "When is livepatch right, and when should a livepatch rollout halt?"
+    say: >
+      Third question. When is livepatch the right call, when is it not, and what tells you a livepatch rollout should halt?
+    pause: 6
+  - slide: answer
+    heading: "Livepatch buys time"
+    bullets:
+      - "Right for a critical CVE while you build the image"
+      - "Fleet still converges to a new image"
+      - "Halt: transition stuck at 1, latency regression"
+      - "Accumulated patches = nobody can reproduce what runs"
+    say: >
+      Livepatch buys time on a critical CVE, but the fleet still converges to a new image. Accumulated livepatches mean nobody can reproduce what's running.
+      Halt the wave if transition stays at 1 on GPU nodes, which means tasks are blocked in the patched function, often long driver or I O waits. Retry later, or reboot those nodes into the patched image.
+      Also halt on latency regressions, which can come from conflicts with ftrace or eBPF tooling. Canary with production observability agents loaded.
+  - slide: question
+    q: "How does the image decide whether a node may hold model weights?"
+    say: >
+      Last question. How do Secure Boot, module signing, dm-verity and TPM attestation decide whether a node may hold production model weights?
+    pause: 6
+  - slide: answer
+    heading: "The node image is the root of trust"
+    bullets:
+      - "Secure Boot + signed kernel; modules signed with an HSM key"
+      - "Lockdown; dm-verity read-only root"
+      - "TPM attestation before secrets and weight-cache keys"
+      - "Driver container pinned by digest, signature-verified"
+    say: >
+      Whoever controls the kernel can read GPU memory, NVMe weight caches and service-account tokens. So the node image is the root of trust for model weights.
+      Secure Boot with a signed kernel. Modules signed in CI with an HSM-held key, with signature enforcement so unsigned modules fail. Lockdown mode, and a dm-verity read-only root.
+      Then TPM measurements are checked by an attestation service before the node gets secrets or weight-cache keys.
+      And if the disk key is sealed to PCRs that include the kernel, a legitimate update locks the cache. Use signed PCR policies or re-seal during the update, with a fallback to rehydrate from the registry.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "No kernel-only change: one image ID for the tuple"
+      - "Precompiled signed modules, never DKMS in prod"
+      - "Fail nodes that are Ready with zero GPUs"
+      - "A/B slots make rollback a reboot"
+      - "North star: % of nodes on desired image"
+    say: >
+      Soundbites.
+      There's no kernel-only change. Kernel, driver, fabric manager and OFED ship as one image ID.
+      Precompiled, signed modules. Never DKMS in production.
+      Fail nodes that are Ready with zero GPUs.
+      A/B slots make rollback a reboot.
+      And the north-star metric is the percentage of nodes whose running image matches desired, per pool.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why are fabric manager and OFED in the BOM for an H100 training pool?"
+    hint: "Mismatches show up only on NVLink/RDMA."
+    answer: |
+      A driver and fabric-manager version mismatch makes `nvidia-fabricmanager` fail, so NCCL hangs or falls back to PCIe. OFED and `nvidia-peermem` mismatches collapse GPUDirect RDMA bandwidth. That's why canaries run multi-node NCCL and RDMA bandwidth tests.
+  - q: "Why batch kernel, driver and firmware into one roll?"
+    hint: "Reboot cost."
+    answer: |
+      Reboots cost 10–20 minutes on bare-metal GPU servers. Batch everything into one roll, and drain training gangs as a unit after a checkpoint.
+  - q: "A driver upgrade has been stuck for days on some nodes. Why?"
+    hint: "wait-for-jobs."
+    answer: |
+      The upgrade controller sits in `wait-for-jobs-required` behind a long job. Time-box waits per gang, schedule upgrades at checkpoint boundaries, and page on stuck states.
+  - q: "Half the pool is still on the old kernel a month later. Why?"
+    hint: "Manual uncordon, RMA returns."
+    answer: |
+      Failed upgrades were manually uncordoned, and RMA returns came back on the old image. Add a drift metric and alert, and reprovision non-conforming nodes automatically.
+  - q: "Walk a critical kernel CVE response for a fleet running a 6,000-GPU training job and a 99.9% inference SLO."
+    hint: "Hours 0–48, then days 2–14."
+    answer: |
+      In hours 0–48, livepatch (canary first, halt signals armed) and build plus canary a new signed image. Over days 2–14, roll in waves with a bake against control nodes, drain inference within its SLO budget, and roll the training gang at a checkpoint boundary.
+  - q: "What SLIs does an SRE own here?"
+    hint: "Drift, wave health."
+    answer: |
+      - Version-tuple drift from `kube_node_info` labels plus the driver label.
+      - Wave health: workload SLIs, upgraded vs not.
+      - Reboot cost in GPU-hours.
+      - Live-patch coverage.
+
+      Example SLOs: ≥ 98% of nodes on the target tuple within 30 days, each wave bakes 24 h with no worse burn than control nodes, and zero mixed driver/fabric-manager versions within an NVSwitch domain.
+quiz:
+  - kind: mc
+    q: "The node is Ready, but the device plugin advertises 0 GPUs after a reboot. What's the likely cause?"
+    options: ["NCCL", "Kernel updated; nvidia.ko built for the old kernel (vermagic) or DKMS failed", "Network", "Quota"]
+    answer: 1
+    explain: "Precompiled modules in the image, plus a health check on allocatable GPUs."
+  - kind: mc
+    q: "`Lockdown: unsigned module loading is restricted`. What's the right fix?"
+    options: ["Disable Secure Boot", "Sign modules in CI with an enrolled key", "Use DKMS", "Downgrade"]
+    answer: 1
+    explain: "Never disable Secure Boot as the fix."
+  - kind: mc
+    q: "What makes rollback a reboot rather than a reinstall?"
+    options: ["Livepatch", "A/B slots", "DKMS", "kexec"]
+    answer: 1
+    explain: "Boot the previous slot."
+  - kind: scenario
+    q: "After a kernel update, the local NVMe weight cache won't unlock. Why?"
+    answer: |
+      The disk key is sealed to TPM PCRs that include the kernel measurement. Use signed PCR policies or re-seal during the update, and fall back to rehydrating from the registry.
+  - kind: scenario
+    q: "Canaries pass `nvidia-smi`, but production training hangs after the roll. What did the canary miss?"
+    answer: |
+      Multi-node NCCL. A driver and fabric-manager mismatch, or a peermem/OFED mismatch, only shows up on NVLink and RDMA. Canaries must run NCCL across nodes and RDMA bandwidth tests.
+  - kind: capacity
+    q: "Example SLO: ≥ 98% of 10,000 nodes on the target tuple within 30 days. How many nodes may lag?"
+    answer: |
+      98% × 10,000 = **9,800**, so at most **200** nodes may be off target on day 30.
+  - kind: capacity
+    q: "A wave reboots 1,000 nodes of 8 GPUs each, with a 10–20 minute reboot. Roughly how many GPU-hours does it cost?"
+    answer: |
+      **1,000** × 8 = **8,000** GPUs × ~**15** min (**0.25** h) ≈ **2,000** GPU-hours, before drain time. That's why you batch kernel, driver and firmware into one roll.
+  - kind: security
+    q: "Why is the GPU driver container treated like the control plane?"
+    answer: |
+      It loads kernel modules on every node. Pin it by digest, verify its signature, and lock it down, because whoever controls the kernel can read GPU memory, weight caches and tokens.
+explain_back:
+  prompt: "Explain how you manage OS and kernels across a 10K-node GPU fleet."
+  answer: |
+    "There's no kernel-only change on a GPU node. Linux has no stable in-kernel ABI, so kernel, driver, fabric manager and OFED ship as one signed image with precompiled modules, never DKMS in prod. Canaries run multi-node NCCL and RDMA, waves bake against control nodes, and A/B slots make rollback a reboot. I fail nodes that are Ready with zero GPUs and track drift as the north star. Livepatch buys time on CVEs, but the fleet converges to a new image.
+
+    The image is the root of trust: Secure Boot, signed modules, dm-verity and TPM attestation gate weight-cache keys."

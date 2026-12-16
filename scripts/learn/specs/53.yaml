@@ -1,0 +1,175 @@
+lesson: 53
+title: "Agent memory & context infrastructure"
+derived:
+  - value: "2,500"
+    why: "40,000 tenants / 16 partitions"
+  - value: "8,000"
+    why: "1,000 collections × 2 shards × 4 partitions"
+  - value: "1,000"
+    why: "illustrative collection count"
+video:
+  - slide: title
+    heading: "Agent memory & context infrastructure"
+    sub: "A Socratic walkthrough of Lesson 53"
+    say: >
+      Welcome to Lesson 53: agent memory and context infrastructure. Vector and hybrid stores, memory layers, RAG ingestion, context compression, tenant isolation, and memory poisoning.
+      Lesson 52 put a gateway between agents and tools. This lesson is the state agents carry between turns and sessions.
+      Four questions, each with a pause.
+  - slide: question
+    q: "12 bank tenants and 40,000 small tenants. Lay out the Milvus tenancy."
+    say: >
+      First question. You have 12 bank tenants and 40,000 small tenants. Lay out the Milvus tenancy for both, and say what each choice gives up.
+    pause: 8
+  - slide: answer
+    heading: "Isolation tier by data class"
+    bullets:
+      - "Banks: database per tenant (64 max), RBAC, own keys"
+      - "Long tail: partition key, hashed into 16 partitions"
+      - "Partition key: millions of tenants, no per-tenant RBAC"
+      - "Collection ceiling counts collections × shards × partitions"
+    say: >
+      The 12 banks get a database per tenant. That's physical isolation with per-tenant RBAC and separate encryption keys, and the default ceiling is 64 databases, so it's for few, large, regulated tenants.
+      The 40,000 small tenants go in partition-key tenancy. It scales to millions, but it's logical isolation, hashed into 16 partitions by default, so about 2,500 tenants share each physical partition, with no per-tenant RBAC.
+      And watch the collection ceiling. It counts collections times shards times partitions, so one collection per agent hits the limit long before 65,536 agents.
+  - slide: diagram
+    heading: "Write path → stores → read path"
+    caption: "Authenticate, stamp tenant scope, gate + extract facts with provenance → Milvus / seekdb / Cognee graph / Postgres / object store / OpenViking → injected tenant filters, hybrid recall, RRF, rerank, token budget"
+    say: >
+      Here's the design. The write path authenticates the agent, stamps tenant scope, gates what may be written, and extracts facts with provenance.
+      The stores sit per region: Milvus, seekdb for hybrid SQL, a Cognee graph, Postgres facts, object storage.
+      The read path injects tenant filters, runs hybrid recall, fuses and reranks, and returns a token budget, not a top-k.
+  - slide: question
+    q: "Why must the tenant filter come from the token, not the agent?"
+    say: >
+      Second question. Why must the tenant filter come from the token and not the agent? And what second check do you add in partition-key mode?
+    pause: 6
+  - slide: answer
+    heading: "Memory is a database the model writes to"
+    bullets:
+      - "Partition key: many tenants share a physical partition"
+      - "Forgotten filter → other tenants' rows; no server guard"
+      - "Service injects the filter from the verified token"
+      - "Ownership post-filter; page on post-filter drops"
+    say: >
+      In partition-key mode, many tenants share a physical partition. A query that forgets the tenant filter returns other tenants' rows, and there's no server-side guard.
+      If the agent supplies tenant ID, a prompt injection can change it. So the memory service derives tenant, user and agent from the verified token and injects the filter itself.
+      Then add an ownership post-filter on results, and page whenever it drops anything. Test it in CI with two tenants, and run cross-tenant canaries. Any hit is a security incident.
+  - slide: question
+    q: "Walk an embedding model upgrade for 2 billion vectors without a recall outage."
+    say: >
+      Third question. Walk through an embedding model upgrade for 2 billion vectors without a recall outage.
+    pause: 6
+  - slide: answer
+    heading: "The embedding model is a schema version"
+    bullets:
+      - "Pin model + dimension in collection metadata"
+      - "New collection; dual-write"
+      - "Rate-limited backfill; shadow-read, compare recall"
+      - "Cut over, then drop the old"
+    say: >
+      The embedding model is a schema version. Changing it is a dual-write migration, not a config change.
+      Mixing new-model vectors with old ones in one index collapses recall.
+      Pin the model and dimension in each collection's metadata. Create a new collection and dual-write. Backfill re-embeddings with a rate-limited job, so it doesn't hit interactive recall. Shadow-read and compare recall at k on a golden set. Then cut over, and drop the old collection.
+  - slide: question
+    q: "An agent kept acting on one bad instruction for weeks. Find it and stop the next."
+    say: >
+      Last question. A support agent kept acting on one bad instruction for weeks. It came from an email. How do you find the poisoned write, contain it, and stop the next one?
+    pause: 6
+  - slide: answer
+    heading: "Poisoning is persistent injection"
+    bullets:
+      - "Diff snapshots to find the write; provenance on every fact"
+      - "Roll the bank back; block the source — in that order"
+      - "Untrusted sources → quarantine with a TTL"
+      - "Memory can inform an answer, never authorise an action"
+    say: >
+      Prompt injection is one-shot, but memory poisoning is persistent. A memory store is where the model writes data that a future run will trust.
+      Diff snapshots to find the write, using the provenance on every fact. Roll the bank back, then block the source, in that order.
+      To stop the next one, untrusted sources like email and web pages land in quarantine with a TTL. They can inform an answer, but never authorise an action.
+      And the memory service can call the embedding model, but it can't read the weight bucket.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Scope memory from the token, not the prompt"
+      - "Regulated tenants: own database or collection"
+      - "Embedding model = schema version"
+      - "Hybrid or it's broken; fuse by rank"
+      - "Recall returns a token budget, not a top-k"
+    say: >
+      Soundbites.
+      Memory is a database the model writes to, so scope it from the token, not the prompt.
+      Regulated tenants get their own database or collection.
+      The embedding model is a schema version.
+      Hybrid or it's broken. Dense vectors blur names and IDs, BM25 catches them, and you fuse by rank, not score.
+      And agents budget in tokens, so recall returns a token budget, not a top-k.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why does dense-only retrieval fail on \"ticket INC-48213\"? Where do RRF and the reranker sit?"
+    hint: "Hybrid."
+    answer: |
+      Dense vectors blur exact names and IDs. BM25 catches them. Run both arms, fuse by rank with RRF (not by score, since scales differ), then rerank the fused shortlist and trim to a token budget.
+  - q: "A team wants one shared mem0/Hindsight instance for all agents, \"with metadata tags.\" Response?"
+    hint: "Banks."
+    answer: |
+      No. Metadata tags are a filter someone will forget. Use one bank per tenant-user (Hindsight) or per-user containers and paths, and derive scope from the token.
+  - q: "Compression cut tokens by 40%, but the bill went up. Why?"
+    hint: "Prefix cache."
+    answer: |
+      The compressor rewrote earlier turns and busted the provider prefix cache. Use cache-stable mode (freeze earlier turns), compress only the live zone, and watch the cache hit rate.
+  - q: "Interactive recall p99 spikes every afternoon. Why?"
+    hint: "Ingestion."
+    answer: |
+      Bulk ingestion (OCR, embedding) runs on the same nodes and DB as recall. Use a separate ingestion pool and queue, per-tenant ingestion quotas, and write-rate limits.
+  - q: "A user asks to be forgotten. Where does their data live?"
+    hint: "Every store."
+    answer: |
+      Vector stores (all collections, including old ones mid-migration), hybrid/SQL facts, graph nodes, the object store (raw docs), caches, snapshots and backups, ingestion queues, and telemetry/logs. Delete by the user scope the service stamped, and verify.
+  - q: "What SLIs does an SRE own here?"
+    hint: "Latency, freshness, quality, isolation."
+    answer: |
+      - Retrieval latency and errors.
+      - Freshness (write-to-searchable).
+      - Recall@k on a golden set.
+      - Cross-tenant canaries.
+
+      Example SLOs: 99% of retrievals ≤ 100 ms, write-to-searchable ≤ 5 s p99, recall@10 ≥ 0.9 after every rebuild, and zero cross-tenant canary hits.
+quiz:
+  - kind: mc
+    q: "Search results got fewer after a mem0 upgrade. Why?"
+    options: ["Data loss", "v3 defaults changed (top_k 20, threshold 0.1)", "Index corrupt", "Network"]
+    answer: 1
+    explain: "Set them explicitly in config, and retune thresholds."
+  - kind: mc
+    q: "Hybrid search is quietly worse on names and IDs. Why?"
+    options: ["Model", "BM25 arm disabled by a missing optional dependency", "Shards", "Cache"]
+    answer: 1
+    explain: "Treat optional deps as required in the image, and alert on disabled arms."
+  - kind: mc
+    q: "Elasticsearch won't start on new nodes. What's missing?"
+    options: ["Memory", "vm.max_map_count ≥ 262144", "Disk", "CPU"]
+    answer: 1
+    explain: "Set the sysctl in node bootstrap."
+  - kind: scenario
+    q: "The agent repeats an outdated preference. Why, and what's the fix?"
+    answer: |
+      ADD-only extraction keeps both the old and new facts, and ranking picks the old one. Add timestamps and recency weighting, a consolidation job, and a TTL on preference facts.
+  - kind: scenario
+    q: "RAGFlow returns empty results after switching `DOC_ENGINE`. Why?"
+    answer: |
+      Indexes aren't migrated. Reprocess all documents, and plan it as a migration with a cutover.
+  - kind: capacity
+    q: "40,000 small tenants in partition-key mode with the default 16 partitions. How many tenants per physical partition?"
+    answer: |
+      40,000 / 16 = **2,500**. A forgotten filter returns other tenants' rows, so inject filters and post-filter.
+  - kind: capacity
+    q: "**1,000** collections with 2 shards and 4 partitions each. What do they count as against the 65,536 ceiling?"
+    answer: |
+      1,000 × 2 × 4 = **8,000**. The lesson's example: 60 × 2 × 4 = 480.
+  - kind: security
+    q: "How do you limit what untrusted content can do through memory?"
+    answer: |
+      Gate writes with provenance. Untrusted sources go to quarantine with a TTL and can inform but never authorise actions. Memory stores have no internet egress and no weight-bucket access. Snapshots enable diff and rollback.
+explain_back:
+  prompt: "Explain how you build multi-tenant agent memory safely."
+  answer: |
+    "Memory is a platform service behind the gateway that derives scope from the token, never the prompt. Regulated tenants get a database or collection with RBAC and their own keys. The long tail uses partition keys with injected filters and an ownership post-filter. Retrieval is hybrid, dense plus BM25 fused by rank, reranked, and trimmed to a token budget. The embedding model is a schema version migrated by dual-write. Untrusted writes are quarantined with a TTL. Poisoning is handled by diffing snapshots, rolling back and blocking the source. I measure latency, freshness, recall and cross-tenant canaries."

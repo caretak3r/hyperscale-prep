@@ -1,0 +1,174 @@
+lesson: 57
+title: "Agent UI protocols & durable execution"
+derived:
+  - value: "100,000"
+    why: "illustrative concurrent streams"
+  - value: "6,667"
+    why: "100,000 streams / 15 s heartbeat ≈ 6,667 pings/s"
+  - value: "0.1"
+    why: "100% − 99.9%"
+video:
+  - slide: title
+    heading: "Agent UI protocols & durable execution"
+    sub: "A Socratic walkthrough of Lesson 57"
+    say: >
+      Welcome to Lesson 57: agent UI protocols and durable agent execution. AG-UI event streams and A2UI declarative UI, SSE and WebSocket fan-out at scale, human-in-the-loop interrupts, and durable runs that resume after node loss.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Users complain: \"freeze then dump\" and \"refresh loses the run.\" Root causes?"
+    say: >
+      First question. Users complain about two things. The UI freezes, then dumps the whole answer at once. And refresh loses the run. Walk both to root causes and fixes.
+    pause: 8
+  - slide: answer
+    heading: "The run outlives the connection"
+    bullets:
+      - "Freeze-then-dump = buffering: gzip or proxy_buffering on SSE"
+      - "proxy_buffering off, X-Accel-Buffering: no, no compression"
+      - "Refresh loses run = agent bound to the HTTP handler"
+      - "Run in a worker; events to a log; replay from Last-Event-ID"
+    say: >
+      Freeze-then-dump is buffering, almost always gzip or proxy buffering on text event-stream. Turn proxy buffering off, send X-Accel-Buffering no, disable compression for SSE, and test through the real ingress.
+      Refresh loses the run because the agent is bound to the HTTP handler, so a disconnect cancels it. A disconnect is not a cancel.
+      The run outlives the connection and the pod. Run it in a worker, append events to a run log, and let clients replay from Last-Event-ID. Cancel is an explicit API call with its own authorization.
+  - slide: diagram
+    heading: "Agent → event log → edge → client"
+    caption: "AG-UI typed event stream + A2UI catalog UI · workers append to a run log · stateless SSE pods replay from Last-Event-ID, heartbeats, no buffering, HTTP/2 · LangGraph checkpointers or Temporal workflows for durability"
+    say: >
+      Here's the shape. Workers append AG-UI events to a run log. Stateless SSE edge pods replay from Last-Event-ID, send heartbeats, never buffer, and use HTTP/2, because HTTP/1.1 allows only 6 connections per origin.
+      Durability comes from LangGraph checkpointers or Temporal workflows. When the offset was already trimmed, the edge sends a state snapshot instead.
+  - slide: question
+    q: "A refund was sent twice after an approval. Why?"
+    say: >
+      Second question. A refund was sent twice after an approval. Explain using interrupt semantics, and fix it two ways.
+    pause: 6
+  - slide: answer
+    heading: "interrupt() reruns the node"
+    bullets:
+      - "On resume, the node re-executes from the top"
+      - "Side effect above interrupt() ran twice"
+      - "Fix 1: side effects in their own node after approval"
+      - "Fix 2: idempotency key per tool call"
+    say: >
+      interrupt reruns the node. On resume, LangGraph re-executes the node from the top, so a side effect placed above the interrupt call ran twice.
+      Fix it two ways. Put side effects in their own node, after the approval. And give every tool call an idempotency key so the payment service dedupes.
+      Also keep one interrupt per node. Two interrupt calls reordered in a deploy can make an approval answer the wrong question.
+  - slide: question
+    q: "Compare sync, async and exit durability. Which loses the thread?"
+    say: >
+      Third question. Compare sync, async and exit durability modes. Which loses the thread on a crash, and how does an admission row help?
+    pause: 6
+  - slide: answer
+    heading: "Write the admission row first"
+    bullets:
+      - "sync: checkpoint before the next step; safest"
+      - "async: checkpoint in background; small loss window"
+      - "exit: checkpoint only at the end; a crash erases the thread"
+      - "Admission/outbox row before invoke; reaper retries or fails"
+    say: >
+      Sync writes a checkpoint before the next step starts, so it's the safest. Async writes in the background, with a small loss window. Exit writes only when the run ends, so a crash erases the thread, and you see thread not found.
+      Write an admission or outbox row before invoke. Then a reaper with leases decides retry versus fail for anything that died, including the 300 runs a node drain would otherwise kill.
+      On Temporal, watch the history limit. Store big tool outputs out of band, and continue-as-new every N turns.
+  - slide: question
+    q: "Design approval binding for a model-promotion workflow."
+    say: >
+      Last question. Design approval binding for a model-promotion workflow. What's hashed, who can approve, where is it checked, and how do weights stay out of history?
+    pause: 6
+  - slide: answer
+    heading: "Approvals are security decisions"
+    bullets:
+      - "Server-side record: toolCallId + SHA-256 of canonical args"
+      - "Required approver role; expiresAt; step-up WebAuthn"
+      - "Agent can't approve itself: human session only"
+      - "History holds digests and pointers, never weights"
+    say: >
+      The interrupt record lives server-side: interrupt ID, tool call ID, a SHA-256 of the canonicalized arguments, the required approver role, and an expiry.
+      A resume is accepted only if the approver is authorized for that tenant and action, the args hash matches, and it hasn't expired. The client can't edit the model digest between approve and execute.
+      Risky actions require step-up WebAuthn. Expired interrupts never execute, and there's no auto-approve after timeout. The agent can't approve its own interrupt, so the approve endpoint requires a human session.
+      History and checkpoints hold digests and pointers, never weights or presigned URLs, and they're encrypted per tenant.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "The run outlives the connection and the pod"
+      - "A disconnect is not a cancel"
+      - "interrupt() reruns the node: side effects after it"
+      - "Heartbeat every 15 s; Envoy route timeout off for streams"
+      - "Bind approvals to call ID + args hash"
+    say: >
+      Soundbites.
+      The run outlives the connection and the pod.
+      A disconnect is not a cancel.
+      interrupt reruns the node, so side effects go after it, behind an idempotency key.
+      Every hop has an idle timeout, and Envoy's default route timeout is 15 seconds. Heartbeat every 15 and turn the route timeout off for streams only.
+      And bind approvals to the call ID and an args hash.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "In AG-UI 1.0, how does a run ask for approval?"
+    hint: "Interrupt ends the run."
+    answer: |
+      An interrupt ends the run, and the answer starts a new one with a `resume` entry in `RunAgentInput` that matches the interrupt. Waiting for a human costs a row, not a pod. A producer must never treat a missing resume entry as approval.
+  - q: "Every stream dies at exactly 15 s. Why?"
+    hint: "Envoy."
+    answer: |
+      Envoy's default route timeout. Set `timeouts.request: 0s` on the SSE route only.
+  - q: "The 7th agent tab never loads. Why?"
+    hint: "HTTP/1.1."
+    answer: |
+      HTTP/1.1 allows 6 connections per origin. Use HTTP/2 end to end, and multiplex runs over one stream per tab.
+  - q: "Temporal workflows are stuck with non-determinism errors after a deploy. Fix?"
+    hint: "Patching."
+    answer: |
+      Workflow code changed without patching. Use `workflow.patched()` or Worker Versioning, and run replay tests in CI against recorded histories.
+  - q: "List the timeouts on browser → CDN → ALB → Envoy → edge → Redis."
+    hint: "Every hop."
+    answer: |
+      CDN origin/idle timeout, ALB idle timeout, Envoy route and idle timeouts, the edge server write timeout, and Redis client/blocking-read timeouts. Heartbeat every 15 s (below the smallest), with no buffering.
+  - q: "What SLIs does an SRE own here?"
+    hint: "Streams, resume."
+    answer: |
+      - Stream health (terminal event vs drop).
+      - Event delivery latency.
+      - Durable resume rate.
+      - Temporal schedule-to-start.
+      - HITL latency (product SLO, excluded from platform).
+
+      Example SLOs: 99.9% of streams end with a terminal event, delivery ≤ 500 ms p99, and schedule-to-start ≤ 1 s p99.
+quiz:
+  - kind: mc
+    q: "Streams die at 60 s while the model is \"thinking.\" Fix?"
+    options: ["Faster model", "Heartbeat ': ping' every 15 s; raise idle timeouts", "HTTP/1.1", "Retry"]
+    answer: 1
+    explain: "There are no bytes on the wire during thinking."
+  - kind: mc
+    q: "A reconnect storm takes Redis down after an edge deploy. Fix?"
+    options: ["Bigger Redis", "Jittered retry:, rolling drain, replay from Last-Event-ID", "Disable SSE", "Polling"]
+    answer: 1
+    explain: "All clients reconnected at once and replayed from 0."
+  - kind: mc
+    q: "A dead tool call shows \"running\" for 10 minutes. Fix?"
+    options: ["Cancel", "Heartbeating activities with a short heartbeat_timeout", "Retry", "Bigger worker"]
+    answer: 1
+    explain: "The worker died without a heartbeat timeout."
+  - kind: scenario
+    q: "Why is A2UI safer than shipping UI code?"
+    answer: |
+      A2UI is UI as data from an allowlisted component catalog. The agent never ships code to the browser, so a prompt-injected agent can't run script in the user's session.
+  - kind: scenario
+    q: "Why must every SSE subscribe be authorized?"
+    answer: |
+      Unguessable run IDs aren't authorization. Every subscribe and replay checks that the caller can read that tenant's run, because streams carry prompts, tool outputs and approvals.
+  - kind: capacity
+    q: "**100,000** concurrent streams with a 15 s heartbeat. What's the ping rate at the edge?"
+    answer: |
+      100,000 / 15 ≈ **6,667** pings/s. That's cheap, and it keeps every idle timeout from firing.
+  - kind: capacity
+    q: "Example SLO: 99.9% of streams end with a terminal event. How many drops per 1M streams?"
+    answer: |
+      **0.1**% × 1M = 1,000 drops.
+  - kind: security
+    q: "What controls do checkpoints need?"
+    answer: |
+      They're a content store and a deserialization surface. Encrypt them, isolate per tenant, patch CVE-2025-64439, and keep weights and presigned URLs out of them.
+explain_back:
+  prompt: "Explain how agent runs stay alive and safe across disconnects and node loss."
+  answer: |
+    "The run outlives the connection and the pod. Workers append AG-UI events to a log, stateless SSE edges replay from Last-Event-ID with 15-second heartbeats and no buffering, and a disconnect is never a cancel. State lives in sync checkpoints or Temporal, with an admission row before invoke and a reaper. Interrupts end the run, and the answer starts a new one. interrupt reruns the node, so side effects come after it, behind idempotency keys. Approvals are bound server-side to call ID, args hash, role and expiry, with step-up for risky actions."

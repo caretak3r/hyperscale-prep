@@ -1,0 +1,321 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:04.645
+Welcome to Lesson 49: fleet observability pipelines at scale.
+
+2
+00:00:04.925 --> 00:00:10.589
+Metrics, logs and traces from 10K plus GPU nodes, Prometheus sharding versus
+
+3
+00:00:10.589 --> 00:00:15.507
+Thanos and Mimir, cardinality budgets, and telemetry cost control.
+
+4
+00:00:15.787 --> 00:00:18.965
+Lesson 23 was what to measure on a GPU.
+
+5
+00:00:19.245 --> 00:00:21.549
+This lesson is about moving and storing it.
+
+6
+00:00:21.829 --> 00:00:23.835
+Four questions, each with a pause.
+
+7
+00:00:25.215 --> 00:00:26.303
+First question.
+
+8
+00:00:26.583 --> 00:00:31.414
+Estimate active series and samples per second for 10,000 8-GPU
+
+9
+00:00:31.414 --> 00:00:35.777
+nodes running dcgm-exporter, node_exporter and cAdvisor.
+
+10
+00:00:36.057 --> 00:00:37.679
+Which cuts give you the most back?
+
+11
+00:00:38.659 --> 00:00:46.659
+[Pause and think — 8 seconds]
+
+12
+00:00:47.059 --> 00:00:53.499
+Do the series budget on a whiteboard. dcgm-exporter with 40 fields is about 320
+
+13
+00:00:53.499 --> 00:01:00.020
+series per node, 3.2 million fleet-wide. node_exporter with defaults is 2,000 to
+
+14
+00:01:00.020 --> 00:01:06.460
+5,000 per node, 20 to 50 million. cAdvisor is 1,000 to 3,000 per node, 10 to 30
+
+15
+00:01:06.460 --> 00:01:07.112
+million.
+
+16
+00:01:07.392 --> 00:01:10.315
+Samples per second is series over scrape interval.
+
+17
+00:01:10.595 --> 00:01:16.301
+40 million series at 30 seconds is about 1.3 million samples a second, and with
+
+18
+00:01:16.301 --> 00:01:21.645
+Mimir's replication factor of 3, ingesters write about 4 million a second.
+
+19
+00:01:21.925 --> 00:01:25.680
+That sets ingester count, WAL disk throughput and the bill.
+
+20
+00:01:25.960 --> 00:01:30.531
+The biggest cuts: drop per-CPU and per-device node_exporter series
+
+21
+00:01:30.531 --> 00:01:35.170
+you never query, drop unused cAdvisor metrics, and strip pod labels
+
+22
+00:01:35.170 --> 00:01:39.464
+from DCGM and inference histograms before they leave the cell.
+
+23
+00:01:40.844 --> 00:01:42.039
+Here's the pipeline.
+
+24
+00:01:42.319 --> 00:01:46.277
+Per-node emitters are collected per cell by Prometheus agents
+
+25
+00:01:46.277 --> 00:01:50.105
+or OTel collectors, with relabel drops and recording rules.
+
+26
+00:01:50.385 --> 00:01:55.234
+They're shipped by WAL-backed remote write and OTLP, with tenant headers
+
+27
+00:01:55.234 --> 00:01:59.409
+and mTLS, into Mimir or Thanos, and queried through frontends.
+
+28
+00:01:59.689 --> 00:02:02.953
+Scrape and alert in the cell, and aggregate in the region.
+
+29
+00:02:03.233 --> 00:02:06.204
+The global store is for cross-cell views and
+
+30
+00:02:06.204 --> 00:02:08.972
+long retention, not for paging on an XID.
+
+31
+00:02:10.352 --> 00:02:11.483
+Second question.
+
+32
+00:02:11.763 --> 00:02:15.812
+Twenty minutes after a model-server rollout, the regional
+
+33
+00:02:15.812 --> 00:02:18.867
+store returns 429s and dashboards go blank.
+
+34
+00:02:19.147 --> 00:02:21.280
+Explain the mechanism and the fixes.
+
+35
+00:02:22.260 --> 00:02:29.260
+[Pause and think — 7 seconds]
+
+36
+00:02:29.660 --> 00:02:31.175
+Churn is the real limit.
+
+37
+00:02:31.455 --> 00:02:33.951
+Inference histograms carry per-pod labels.
+
+38
+00:02:34.231 --> 00:02:38.906
+During a rollout, old and new series both count toward the global series
+
+39
+00:02:38.906 --> 00:02:43.063
+limit, so a rollout of 2,000 pods doubles head series for hours.
+
+40
+00:02:43.343 --> 00:02:45.903
+The immediate fix is raising the tenant limit.
+
+41
+00:02:46.183 --> 00:02:50.327
+The structural fixes are stripping pod and instance labels before
+
+42
+00:02:50.327 --> 00:02:54.343
+remote write, aggregating to model and cell, sizing limits with
+
+43
+00:02:54.343 --> 00:02:57.276
+2x rollout headroom, and adding a churn alert.
+
+44
+00:02:57.556 --> 00:03:01.534
+Remember: metric relabel configs decide what the cell stores,
+
+45
+00:03:01.534 --> 00:03:04.468
+and write relabel configs decide what leaves.
+
+46
+00:03:05.848 --> 00:03:06.957
+Third question.
+
+47
+00:03:07.237 --> 00:03:10.843
+Your global graphs show exactly double the values for one cell.
+
+48
+00:03:11.123 --> 00:03:14.835
+What's misconfigured, and how do Thanos and Mimir each dedup?
+
+49
+00:03:15.815 --> 00:03:21.815
+[Pause and think — 6 seconds]
+
+50
+00:03:22.215 --> 00:03:25.655
+Both HA replicas were accepted: the replica label
+
+51
+00:03:25.655 --> 00:03:28.252
+is missing, or the HA tracker is off.
+
+52
+00:03:28.532 --> 00:03:32.000
+HA pairs need one distinct replica label and identical
+
+53
+00:03:32.000 --> 00:03:34.889
+everything else, including the cluster label.
+
+54
+00:03:35.169 --> 00:03:38.876
+Otherwise you double-count, or with duplicate external labels
+
+55
+00:03:38.876 --> 00:03:42.401
+you get overlapping blocks that halt the Thanos compactor.
+
+56
+00:03:42.681 --> 00:03:45.668
+Mimir dedups at ingest with its HA tracker.
+
+57
+00:03:45.948 --> 00:03:48.337
+Thanos dedups at query time in the querier.
+
+58
+00:03:49.717 --> 00:03:50.805
+Last question.
+
+59
+00:03:51.085 --> 00:03:54.504
+List the ways this pipeline could leak a prompt, a secret,
+
+60
+00:03:54.504 --> 00:03:57.805
+a model name or model weights, and the control for each.
+
+61
+00:03:58.785 --> 00:04:04.785
+[Pause and think — 6 seconds]
+
+62
+00:04:05.185 --> 00:04:10.071
+The pipeline sees everything and runs privileged collectors on every GPU node.
+
+63
+00:04:10.351 --> 00:04:12.676
+Treat it as a tier-0 data system.
+
+64
+00:04:12.956 --> 00:04:16.246
+A collector that mounts slash or slash mnt can read the
+
+65
+00:04:16.246 --> 00:04:19.057
+local weight cache and in-progress checkpoints.
+
+66
+00:04:19.337 --> 00:04:20.873
+Mount only the paths it needs.
+
+67
+00:04:21.153 --> 00:04:26.072
+Metrics, logs and traces live in their own buckets with their own KMS keys,
+
+68
+00:04:26.072 --> 00:04:30.860
+and no observability identity has access to weight or checkpoint buckets.
+
+69
+00:04:31.140 --> 00:04:33.935
+Prompts never enter it, so scrub request bodies.
+
+70
+00:04:34.215 --> 00:04:37.116
+The tenant header comes from the gateway, not the client.
+
+71
+00:04:37.396 --> 00:04:41.334
+And use telemetry to guard weights: bucket access logs go to
+
+72
+00:04:41.334 --> 00:04:45.140
+an immutable SIEM, with alerts on bytes read per identity.
+
+73
+00:04:46.520 --> 00:04:47.480
+Soundbites.
+
+74
+00:04:47.760 --> 00:04:51.195
+Every label is a multiplier, so do the series math first.
+
+75
+00:04:51.475 --> 00:04:54.739
+Scrape and alert in the cell, and aggregate in the region.
+
+76
+00:04:55.019 --> 00:04:56.533
+Churn is the real limit.
+
+77
+00:04:56.813 --> 00:04:59.864
+HA pairs need one distinct replica label.
+
+78
+00:05:00.144 --> 00:05:03.170
+And tail sampling only works if every span lands
+
+79
+00:05:03.170 --> 00:05:05.819
+on the same gateway, so route by trace ID.
+
+80
+00:05:06.099 --> 00:05:08.168
+Now try the walkthrough and quiz below.

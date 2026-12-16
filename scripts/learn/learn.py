@@ -499,7 +499,12 @@ def cmd_index():
         else:
             rows.append("| %d | %s | [lesson](/lessons/%s) | coming |" % (n, esc(t), slug))
     tmpl = (HERE / "index.template.mdx").read_text()
-    (PAGES / "index.mdx").write_text(tmpl.replace("{{READY}}", str(len(built))).replace("{{TOTAL}}", str(len(rows))).replace("{{TABLE}}", "\n".join(rows)))
+    ready, total = len(built), len(rows)
+    if ready == total:
+        status = "**All %d lessons are ready.** New lessons get a Learn page soon after they're published." % total
+    else:
+        status = "**%d of %d lessons are ready.** The rest are on the way and are marked *coming* below." % (ready, total)
+    (PAGES / "index.mdx").write_text(tmpl.replace("{{STATUS}}", status).replace("{{TABLE}}", "\n".join(rows)))
     print("index -> pages/learn/index.mdx (%d ready of %d)" % (len(built), len(rows)))
 
 # ---------------------------------------------------------------- upload / verify

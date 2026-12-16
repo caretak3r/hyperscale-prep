@@ -1,0 +1,213 @@
+---
+title: "54 — Sandboxed agent execution at scale (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 54 — Sandboxed agent execution at scale
+
+*Socratic companion to [Lesson 54 — Sandboxed agent execution at scale](/lessons/54-sandboxed-agent-execution-scale). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:37)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/54-sandboxed-agent-execution-scale-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-54-sandboxed-agent-execution-scale.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/54-sandboxed-agent-execution-scale.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-54-sandboxed-agent-execution-scale.mp4) (3.5 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. A CVE lands in the template base image. Walk the rollout.
+
+<details>
+<summary>Hint</summary>
+
+Recreate.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Version the template (`py-data-v14`), repoint pools, and use `updateStrategy: Recreate` so stale pool members are replaced, not served. `OnReplenish` keeps serving stale members. Claimed sandboxes finish or get recycled at session end, within a deadline.
+
+</details>
+
+### Q2. `operatingMode: Suspended` vs a memory snapshot pause. When should you use each?
+
+<details>
+<summary>Hint</summary>
+
+Disk vs RAM.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Suspend keeps the disk and drops the cores. It's cheap persistence, and resume is a pod start (pre-pull the image), but process state is gone. A memory snapshot keeps process state for fast restore, but it's a RAM dump that needs reseeding and network re-plumbing.
+
+</details>
+
+### Q3. The pool is stuck below target for minutes after a burst. Why?
+
+<details>
+<summary>Hint</summary>
+
+Watch lag.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The expectations gate is waiting on lagging watch events. Use `--separate-watch-connection`, `--api-connections=4`, more pools, and paced refill.
+
+</details>
+
+### Q4. Apiserver 429s during refills. Fix?
+
+<details>
+<summary>Hint</summary>
+
+Pacing.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Unpaced 300-create bursts, plus events and annotations on every transition. Set `--sandbox-warm-pool-max-refill-rate`, use smaller batches, disable events/annotations, and apply the APF overlay or a dedicated sandbox cluster per cell.
+
+</details>
+
+### Q5. Build vs buy: agent-sandbox vs Firecracker-native platforms?
+
+<details>
+<summary>Hint</summary>
+
+Control vs density.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Run agent-sandbox on your own clusters when you need Kubernetes-native integration, your own network and identity controls, and GPU access. Pick a Firecracker-native platform (E2B's runtime, OpenSandbox) when snapshot/resume density and sub-second microVM starts dominate, and you can accept another tier-0 dependency.
+
+</details>
+
+### Q6. What SLIs does an SRE own here?
+
+<details>
+<summary>Hint</summary>
+
+Claim latency, headroom.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Claim-to-ready latency by launch type.
+- Warm-pool headroom.
+- Resume success and latency.
+- Share of sandboxes on the hardened runtime (must be 100%).
+
+Example SLOs: 99% of warm claims ≤ 1 s, 99% of cold claims ≤ 30 s, and resume success ≥ 99.9%.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"The warm pool is full, yet claim p95 is 40 s. What's the cause?"} options={["Slow nodes", "Claims set spec.env / volumeClaimTemplates, forcing cold start", "Network", "Quota"]} answer={1}>
+
+Pass data after adoption.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"Expired sandboxes pile up in etcd. Fix?"} options={["Defrag", "shutdownPolicy: Delete + ttlSecondsAfterFinished + PVC janitor", "More etcd", "Restart"]} answer={1}>
+
+The default is `Retain`.
+
+</MCQ>
+
+<MCQ n={3} kind={"Multiple choice"} q={"Restored VMs lose network. Why?"} options={["CNI bug", "The snapshot captured live connections and old addressing", "DNS", "MTU"]} answer={1}>
+
+Re-plumb networking after restore.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Upgrading to v1.0.0 is rejected by the apiserver. Why?
+
+<details>
+<summary>Show answer</summary>
+
+`v1alpha1` is still in `storedVersions`. Hop through 0.5.x, run the storage migration, prune storedVersions, then apply the new CRDs.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** RL rollouts need GPUs and a model. How do you design the sandbox pool?
+
+<details>
+<summary>Show answer</summary>
+
+Run a separate GPU sandbox template on a hardened runtime that supports GPUs, in a dedicated pool. Serve the model from an inference endpoint the sandbox calls, rather than mounting weights into untrusted sandboxes. If weights must be local, use a read-only scoped cache, no bucket credentials, and default-deny egress.
+
+</details>
+
+**6. Capacity math.** Peak 60 claims/s, cold p95 30 s, watch lag 10 s. Size and shard the pools.
+
+<details>
+<summary>Show answer</summary>
+
+Refill time ≈ **40** s, so 60 × 40 = **2,400** warm members. Shard into **4** pools of **600**, each refilling ~**15**/s, well under the ~70–85/s per-pool ceiling.
+
+</details>
+
+**7. Capacity math.** Warm-hit ratio fell from 0.97 to 0.02. Roughly what fraction of claims now cold-start?
+
+<details>
+<summary>Show answer</summary>
+
+About 98%, so p95 jumps from sub-second to the cold-start p95 (~30 s).
+
+</details>
+
+**8. Security.** Which RBAC and policies keep sandboxes from becoming a privilege escalation?
+
+<details>
+<summary>Show answer</summary>
+
+Tenants get `create` on `SandboxClaim` only. Sandbox, templates, pools and raw pods are platform-only. Admission requires an allowed `runtimeClassName` and rejects SA token automount, hostNetwork, hostPath and privileged. Claim overrides stay Disallowed, and reserved `agents.x-k8s.io/*` labels are filtered.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you run sandboxed agent execution at scale.
+
+<details>
+<summary>Model answer</summary>
+
+"A sandbox platform is a latency product on an isolation product. Claims adopt from warm pools sized at peak claims per second times p95 refill, sharded under the per-pool ceiling, and warm-hit ratio is my first SLI. Claims never set env, so they stay warm and can't override settings. Untrusted code runs on gVisor or microVMs, enforced at admission, and tenants only create claims. Security rollouts use Recreate. Snapshots are taken before secrets exist, signed, and reseeded on clone. The router uses unguessable, token-bound IDs."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 54 — Sandboxed agent execution at scale](/lessons/54-sandboxed-agent-execution-scale)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/54-sandboxed-agent-execution-scale.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

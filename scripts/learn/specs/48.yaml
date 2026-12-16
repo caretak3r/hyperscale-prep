@@ -1,0 +1,174 @@
+lesson: 48
+title: "Workload identity, secrets & PKI at fleet scale"
+derived:
+  - value: "0.01"
+    why: "100% − 99.99%"
+  - value: "1,000,000"
+    why: "illustrative daily token exchanges"
+  - value: "0.5"
+    why: "SVID TTL / 2 in hours"
+video:
+  - slide: title
+    heading: "Workload identity, secrets & PKI"
+    sub: "A Socratic walkthrough of Lesson 48"
+    say: >
+      Welcome to Lesson 48: workload identity, secrets and PKI at fleet scale. SPIFFE and SPIRE, cloud workload identity federation, certificate rotation across 10K plus nodes, and scoped access to weight buckets.
+      Lesson 47 decided where traffic goes. This one is about who is on each end.
+      Four questions, each with a pause.
+  - slide: question
+    q: "SVID TTL is 1 hour. How long can SPIRE be down before mTLS fails?"
+    say: >
+      First question. The SVID TTL is one hour. How long can the SPIRE server be down before mTLS starts failing, and what designs make that window irrelevant?
+    pause: 8
+  - slide: answer
+    heading: "Outage budget ≈ half the SVID TTL"
+    bullets:
+      - "Agents renew at about TTL / 2 → ~30 minutes"
+      - "Per-cell HA SPIRE servers, nested under a regional tier"
+      - "HA datastore; KMS-backed keys"
+      - "Alert on minimum remaining SVID TTL, not pod health"
+    say: >
+      SPIRE's outage budget is about half the SVID TTL. Agents renew around the halfway point, so with a one-hour TTL you have roughly 30 minutes.
+      Make that window irrelevant with per-cell HA SPIRE servers nested under a regional tier, an HA datastore, and KMS-backed keys.
+      And alert on minimum remaining SVID TTL per node, not pod liveness. The classic incident is mesh-wide certificate expired in one cell while SPIRE pods look healthy, because the server can't sign. The datastore is down, KMS access is denied, or the upstream authority is unreachable.
+  - slide: diagram
+    heading: "Attest → issue → exchange → scope"
+    caption: "Node attestation (k8s_psat, aws_iid, gcp_iit, TPM DevID) + workload attestation (kubelet, namespace, SA, image) → SPIFFE IDs · offline HSM root → regional intermediates → nested SPIRE per cell, 1-hour SVIDs · token exchange to cloud · scoped bucket IAM"
+    say: >
+      Here's the flow. Nodes attest with facts the platform can verify: projected service account tokens, cloud instance documents, or TPM DevIDs. Workloads attest by kubelet and kernel: namespace, service account, image.
+      They get SPIFFE IDs from a PKI tree: an offline HSM root, regional intermediates, and nested SPIRE per cell issuing one-hour SVIDs.
+      Then they exchange tokens for cloud access, scoped down to bucket prefixes.
+  - slide: question
+    q: "Walk a SPIRE CA rotation across 150 cells and two federated partners."
+    say: >
+      Second question. Walk through a SPIRE CA rotation across 150 cells and two federated partners. Where does it break, and what do you monitor?
+    pause: 7
+  - slide: answer
+    heading: "Rotation is bundle propagation"
+    bullets:
+      - "Prepare the new key well ahead; publish everywhere"
+      - "Including federated peers, before anything signs with it"
+      - "Breaks as: signed by unknown authority, hours later"
+      - "Monitor bundle age at every consumer; weekly canary rotations"
+    say: >
+      CA rotation is a bundle-propagation problem. Prepare the new key well ahead, publish it in the trust bundle everywhere, including federated peers, and only then activate it for signing.
+      It breaks as certificate signed by unknown authority, hours after the rotation, when a peer or federated trust domain didn't refresh its bundle before the new key activated.
+      Monitor bundle age at every consumer, run canary rotations weekly, and check the prepared authority before activating.
+  - slide: question
+    q: "A new node pool can't serve kubectl logs. What's pending?"
+    say: >
+      Third question. A new node pool can't serve kubectl logs or exec. You see remote error, tls internal error. What's pending, why isn't it auto-approved, and what must an approver check?
+    pause: 6
+  - slide: answer
+    heading: "kubelet-serving CSRs"
+    bullets:
+      - "kubelet-serving CSRs pending; nothing approves them"
+      - "Never auto-approved: SANs claim names and IPs"
+      - "Approver checks SANs against the node's real identity"
+      - "Alert on pending CSR count; never blanket-approve"
+    say: >
+      kubelet-serving CSRs are pending, and nothing approves them. They're never auto-approved because the serving cert claims DNS names and IPs, and a blanket approval lets a node impersonate another.
+      Deploy a SAN-checking CSR approver that compares names and IPs to the node's real identity. Alert on pending CSR count, and never blanket-approve.
+  - slide: question
+    q: "Write IAM for hydrator, server, trainer and eval on a weights bucket."
+    say: >
+      Last question. Write the IAM for hydrator, model server, trainer and eval on a per-tenant weights bucket. Which identity can delete, and which can read other models?
+    pause: 6
+  - slide: answer
+    heading: "One identity per job type per model"
+    bullets:
+      - "Never a node role: that gives every pod every model"
+      - "Hydrator: GetObject on one model/version prefix"
+      - "Server: reads only the local cache"
+      - "Trainer: writes its own run prefix, no Delete, no other runs"
+    say: >
+      One identity per job type per model, never per node. A node role that can read the weights bucket gives every pod on every GPU node every model.
+      The hydrator gets GetObject only on the prefix it's hydrating. The server reads only the local cache, not the bucket. The trainer writes checkpoints to its own run prefix, with no Delete and no read of other runs. Eval reads only the versions it evaluates.
+      Nobody routine can delete. Add object versioning, private endpoints, KMS encryption, and keyless signatures verified at load.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Identity is attested, never configured"
+      - "SPIRE outage budget ≈ half the SVID TTL"
+      - "Short TTL is the revocation mechanism"
+      - "CA rotation = bundle propagation first"
+      - "Per-model, per-tenant IAM; never a node role"
+    say: >
+      Soundbites.
+      Identity is attested from facts the platform can verify, never configured.
+      SPIRE's outage budget is about half the SVID TTL.
+      Short TTL is the revocation mechanism. There's no CRL for SVIDs.
+      CA rotation is bundle propagation first.
+      And weights get per-model, per-tenant IAM, never a node role.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "An app fails exactly ~1 hour after start. Why?"
+    hint: "Rotation."
+    answer: |
+      It read the cert files once at startup and never reloaded the rotated SVID. Use the Workload API streaming client, or spiffe-helper plus a reload signal. Test with a 5-minute TTL in staging.
+  - q: "New pods wait seconds to minutes for an SVID and crash on startup. Fix?"
+    hint: "Entry sync."
+    answer: |
+      The entry isn't synced to the agent yet (5 s sync, controller lag). Apps retry on the Workload API, and an init container blocks until the SVID is present.
+  - q: "The whole control plane is down on a date, and `admin.conf` is rejected. Why?"
+    hint: "kubeadm."
+    answer: |
+      kubeadm's 1-year leaf certs expired on a cluster that never upgraded. Run `kubeadm certs check-expiration` in fleet inventory, use an expiry exporter, renew at least yearly, and restart static pods after renewal.
+  - q: "Nodes back from RMA stay NotReady. Why?"
+    hint: "Client cert."
+    answer: |
+      The kubelet client cert expired while the node was offline. Use the re-bootstrap path in provisioning, and re-image on return.
+  - q: "Compare GKE WI, EKS IRSA, EKS Pod Identity and Azure WI. What's one fleet gotcha each?"
+    hint: "Limits."
+    answer: |
+      GKE: identity sameness across clusters in a project's pool. IRSA: trust-policy size per role, and the OIDC issuer changes on cluster rebuild (`AccessDenied`). EKS Pod Identity: session tags for ABAC. Azure: 20 federated credentials per identity.
+  - q: "What SLIs does an SRE own for identity?"
+    hint: "Expiry, issuance."
+    answer: |
+      - Certificate expiry headroom.
+      - Issuance success.
+      - Token hygiene.
+      - Cloud federation success.
+      - Fleet rotation time.
+
+      Example SLOs: zero certs within 7 days of expiry without a successful renewal, 99.99% of federated token exchanges succeed, and full intermediate-CA rotation within 24 h in drills.
+quiz:
+  - kind: mc
+    q: "How are SVIDs revoked?"
+    options: ["CRL", "Short TTL (X.509 ~1 h, JWT minutes with narrow aud)", "OCSP", "Manual"]
+    answer: 1
+    explain: "There's no CRL for SVIDs."
+  - kind: mc
+    q: "SPIRE server CPU and the datastore are saturated at 300K entries. Fix?"
+    options: ["Bigger VM", "Events-based cache, read replicas, fewer broader ClusterSPIFFEIDs, per-cell servers", "Longer TTL", "Disable agents"]
+    answer: 1
+    explain: "Full entry recompute plus every agent polling."
+  - kind: mc
+    q: "Where does an X509-SVID carry the SPIFFE ID?"
+    options: ["CN", "The only URI SAN", "Subject O", "Extension"]
+    answer: 1
+    explain: "A JWT-SVID carries it as `sub` with a mandatory `aud`."
+  - kind: scenario
+    q: "Rotate the SA signing key on a self-managed cluster that federates into AWS. What's the order?"
+    answer: |
+      Add the new public key to the JWKS (OIDC discovery) first and let AWS see it. Then switch signing to the new key while still accepting the old one. Wait for all projected tokens to rotate, then remove the old key. Never remove before tokens expire.
+  - kind: scenario
+    q: "A pod gets `AccessDenied` from STS after a cluster rebuild. Why?"
+    answer: |
+      The new cluster has a new OIDC issuer, and the trust policy still trusts the old one. Update trust policies, or use a stable issuer.
+  - kind: capacity
+    q: "SVID TTL is 1 hour. How long can SPIRE signing be down?"
+    answer: |
+      About TTL / 2 = **0.5** h (~30 minutes) before agents fail to renew. HA per-cell servers and min-TTL alerts make that window irrelevant.
+  - kind: capacity
+    q: "Example SLO: 99.99% of federated token exchanges succeed. With **1,000,000** exchanges a day, how many may fail?"
+    answer: |
+      **0.01**% × 1,000,000 = 100 failures per day. Failures look like weight-bucket 403s.
+  - kind: security
+    q: "Name permissions that let someone mint or redirect identity."
+    answer: |
+      SPIRE server admin and registration entry writes, the CA/KMS keys, the SA signing key, CSR approval, trust-policy edits on cloud roles, and federation bundle endpoints. Control them with GitOps for entries, HSM/KMS keys with narrow access, SAN-checking approvers, and audit plus two-person review on trust changes.
+explain_back:
+  prompt: "Explain workload identity and PKI for a 10K-node AI fleet."
+  answer: |
+    "Identity is attested, never configured: nodes by TPM or cloud docs, workloads by kubelet facts, then SPIFFE IDs from nested per-cell SPIRE under regional intermediates and an offline root. One-hour SVIDs are the revocation mechanism, and the SPIRE outage budget is half the TTL, so I alert on minimum remaining TTL. CA rotation is bundle propagation first, including federated peers. Cloud access is a token exchange scoped per job type per model. Hydrators read one prefix, servers read the cache, and trainers write without delete."

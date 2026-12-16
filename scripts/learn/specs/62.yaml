@@ -1,0 +1,183 @@
+lesson: 62
+title: "Mock system design: GPU + agent platform end to end"
+derived:
+  - value: "47.6"
+    why: "7.8/day × 100,000 / 16,384"
+  - value: "15.6"
+    why: "7.8/day × 32,768 / 16,384 interruptions per day for the job"
+  - value: "5,538"
+    why: "86,400 s / 15.6 MTBF in seconds"
+  - value: "664,560"
+    why: "2 × 60 × 5,538"
+  - value: "815"
+    why: "√664,560 seconds"
+  - value: "13.6"
+    why: "815 s in minutes"
+  - value: "12,500"
+    why: "100,000 GPUs / 8 per node"
+  - value: "125"
+    why: "12,500 nodes × 10 kW = 125 MW IT"
+  - value: "162.5"
+    why: "125 MW × PUE 1.3"
+video:
+  - slide: title
+    heading: "Mock system design: the full platform"
+    sub: "A Socratic walkthrough of Lesson 62"
+    say: >
+      Welcome to Lesson 62: a full mock system-design interview. Design the compute platform for an AI company that trains frontier models, serves them, and runs 10,000 concurrent internal agents, with about 48,000 GPUs across four regions.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Fill the numbers card: interruptions, checkpoint interval, power."
+    say: >
+      First question. The largest training job is 16,384 GPUs. Using Meta's Llama 3 failure rate, how many interruptions a day across 48K GPUs, what checkpoint interval, and how much power?
+    pause: 8
+  - slide: answer
+    heading: "Fill the numbers table first"
+    bullets:
+      - "Llama 3: 419 interruptions in 54 days on 16,384 GPUs ≈ 7.8/day"
+      - "48K GPUs → ~23/day; a 16K job fails every ~3.1 h"
+      - "Young/Daly √(2 × 60 s × 11,100 s) ≈ 1,150 s ≈ 19 min"
+      - "~6,000 nodes × 10 kW ≈ 60 MW IT, ~80 MW at PUE 1.3"
+    say: >
+      Fill the numbers table first, and give every box a count.
+      Meta's Llama 3 run saw 419 unexpected interruptions in 54 days on 16,384 GPUs, about 7.8 a day. Scaled to 48K GPUs, that's about 23 a day. A job on 16K GPUs fails about every 3.1 hours.
+      Young and Daly: the square root of 2 times checkpoint cost times MTBF. With a 60-second blocking save and an MTBF of 11,100 seconds, that's about 1,150 seconds, about 19 minutes.
+      Power: about 10 kilowatts per 8-GPU node times 6,000 nodes is about 60 megawatts IT, about 80 at a PUE of 1.3.
+  - slide: diagram
+    heading: "Tier-0 + four regions + three workload shapes"
+    caption: "Tier-0 global control plane (Git, Atlantis, Cluster API, Argo CD) · training superclusters ~1,000 GPU nodes, one fabric each · inference clusters ~150 nodes · agent cells · ~120 clusters"
+    say: >
+      Here's the reference architecture. A tier-0 global control plane in its own accounts: Git, Atlantis, Cluster API and Argo CD.
+      Four regions, each with training superclusters of about 1,000 GPU nodes on one fabric, inference clusters of about 150 nodes, and agent cells. About 120 clusters in total.
+      Three workloads, three shapes: training is fabric-bound, inference is latency-bound, and agents are token-bound and hostile.
+  - slide: question
+    q: "Why not one cluster per region?"
+    say: >
+      Second question. Why not one big Kubernetes cluster per region? Give reasons from the control plane and from blast radius.
+    pause: 6
+  - slide: answer
+    heading: "Sized by fabric and blast radius"
+    bullets:
+      - "A job can't span two schedulers well: cluster = fabric"
+      - "Kubernetes tested limit: 5,000 nodes"
+      - "Control-plane load: watches, etcd size, relist storms"
+      - "Inference clusters sized by blast radius (~150 nodes)"
+    say: >
+      Training clusters are sized by the fabric, and inference clusters by blast radius.
+      A training job can't span two schedulers well, so a training cluster is as big as its fabric. 2,000 nodes is still well under the Kubernetes tested limit of 5,000.
+      From the control plane, one 12,000-node cluster means huge watch fan-out, etcd size pressure, and relist storms on every apiserver restart.
+      And from blast radius, one bad webhook, upgrade or etcd alarm takes out the whole region. Small inference clusters of about 150 nodes keep it contained.
+  - slide: question
+    q: "Step time +30%, TTFT p99 doubled, 40 nodes NotReady. One cause or three?"
+    say: >
+      Third question, the curveball. Monday 9:40. The 16K-GPU training job's step time is up 30%. Inference TTFT p99 in us-east-1 doubled. 40 nodes in one inference cluster went NotReady. One cause or three?
+    pause: 6
+  - slide: answer
+    heading: "Look for the shared dependency"
+    bullets:
+      - "Ask: what changed, and what do they share?"
+      - "Same data hall: spine-switch firmware upgrade at 09:30"
+      - "Outside the fleet's change calendar"
+      - "Switch firmware is a deploy: waves and halts"
+    say: >
+      First question: what changed, and where do the affected things share a dependency?
+      All three sit in the same data hall. A scheduled spine-switch firmware upgrade started at 9:30 under the network team's own change process, outside the fleet's change calendar. Packet loss on the RoCE fabric slows NCCL all-reduce, the same network slows inference, and lost connectivity makes nodes NotReady.
+      Halt the upgrade, then make switch firmware a deploy that goes through the same waves, halts and calendar as Kubernetes.
+  - slide: question
+    q: "Run the security review unprompted. Where do you start?"
+    say: >
+      Last question. Security is 15% of the score and a hard gate. Run the review layer by layer. Where do you start?
+    pause: 6
+  - slide: answer
+    heading: "Tier-0 first"
+    bullets:
+      - "Whoever owns Argo CD / Cluster API / Atlantis owns 120 clusters"
+      - "Separate accounts, private endpoints, no standing cluster-admin"
+      - "Signed images by digest at admission; mirrored registries"
+      - "Agent cells can't reach weights; promotion is human-approved"
+    say: >
+      Start with tier-0. Whoever owns Argo CD, Cluster API or Atlantis owns all 120 clusters. Use separate accounts and clusters, private API endpoints, no standing human cluster-admin, break-glass with alerting, and approval-gated applies with per-account OIDC roles.
+      Then cluster admission and RBAC, supply chain with signed images by digest, workload identity, and weights. Agent cells can't reach weights, and promotion to serving is a signed, human-approved pipeline.
+      And if tier-0 is down, nothing stops serving or training. Only change stops.
+      Watch the clock: glance at 25 and 43 minutes, and start security by minute 45.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Three workloads, three shapes"
+      - "Training by fabric, inference by blast radius"
+      - "~23 interruptions/day; checkpoint every ~19 min"
+      - "Tier-0 down: only change stops"
+      - "Switch firmware is a deploy"
+    say: >
+      Soundbites.
+      Three workloads, three shapes.
+      Training clusters are sized by the fabric, and inference clusters by blast radius.
+      At 48K GPUs, hardware failure is a daily event, about two dozen interruptions a day, so checkpoint every 19 minutes.
+      If tier-0 is down, only change stops.
+      And switch firmware is a deploy.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Walk a GPU driver upgrade across the fleet."
+    hint: "Waves, halts, training jobs."
+    answer: |
+      Waves of 1, 2, 5, 10, 25, then the rest, with a 24 h bake. Halt automatically on allocatable-GPU drops, XID spikes, or NCCL/TTFT burn vs control. Clusters running a two-week training job upgrade at a checkpoint boundary or after the job ends, and kubelet skew buys time.
+  - q: "How long does a Kubernetes minor take across 120 clusters?"
+    hint: "Waves."
+    answer: |
+      With waves of 1, 2, 5, 10, 25, rest and a 24 h bake, it's about 6–7 working days per minor, three minors a year.
+  - q: "Tier-0 is down for two hours. What works?"
+    hint: "Only change stops."
+    answer: |
+      Serving, training and agents keep running. Clusters are independent and data planes don't depend on tier-0. Deploys, upgrades and cluster creation stop. Break-glass is a documented, audited path to the per-cluster API with alerting.
+  - q: "What's the AND trap in a bucket policy for released weights?"
+    hint: "One Deny, two conditions."
+    answer: |
+      One Deny statement with two conditions is an AND: it only denies when both match, so a request failing just one slips through. Write two separate Deny statements (e.g., not from the VPC endpoint; not the release role).
+  - q: "The curveball, but caused by a bad node-image rollout. What differs?"
+    hint: "Wave pattern."
+    answer: |
+      The symptoms follow the rollout wave (the image ID label), not the data hall. You'd see allocatable-GPU drops or driver errors on upgraded nodes only, in several halls. Compare upgraded vs not-yet-upgraded nodes in five minutes.
+  - q: "What SLOs would you state?"
+    hint: "One per workload."
+    answer: |
+      Example SLOs: 99.9% inference availability, 99% of tier-1 TTFT ≤ 1 s, 99% of training jobs admitted ≤ 15 min, and ≥ 97% of GPUs healthy and schedulable. Ring promotion gates on canary-vs-stable burn, and the SLA is looser than the SLO.
+quiz:
+  - kind: mc
+    q: "What's the most common way a strong candidate scores \"lean no hire\"?"
+    options: ["Wrong product names", "Running out of time before security or operations", "Too few clusters", "Too many numbers"]
+    answer: 1
+    explain: "Glance at the clock at 25 and 43 minutes."
+  - kind: mc
+    q: "What sets the size of the biggest training fabric?"
+    options: ["Budget", "The largest job (16,384 GPUs = 2,048 nodes)", "Region count", "Kubernetes limit"]
+    answer: 1
+    explain: "One cluster per fabric."
+  - kind: mc
+    q: "How should you handle tool soup (\"Istio, Cilium, Karpenter, Ray...\")?"
+    options: ["Name more", "Name the job each layer does, then one product and why", "Avoid products", "Draw boxes"]
+    answer: 1
+    explain: "Jobs first, then products."
+  - kind: scenario
+    q: "How do 120 clusters roll up into SLOs and pages?"
+    answer: |
+      Burn rate per cell, a global SLO as a traffic-weighted aggregate, and one page per cause, not per cluster.
+  - kind: scenario
+    q: "The interviewer pushes back on a choice. How do you respond?"
+    answer: |
+      Name the cost of each choice yourself before they do, and state the alternative and when you'd switch.
+  - kind: capacity
+    q: "Redo for 100,000 GPUs with a largest job of 32,768: interruptions, checkpoint interval, power."
+    answer: |
+      Fleet: 7.8 × 100,000/16,384 ≈ **47.6**/day. Job: **15.6**/day → MTBF ≈ **5,538** s. Young/Daly √(**664,560**) ≈ **815** s ≈ **13.6** min. Power: **12,500** nodes × 10 kW ≈ **125** MW IT, ~**162.5** MW at PUE 1.3.
+  - kind: capacity
+    q: "Why is the checkpoint interval about 19 minutes at 48K?"
+    answer: |
+      √(2 × 60 × 11,100) = √1,332,000 ≈ 1,150 s ≈ 19 min, with a 60 s blocking save and a 3.1 h MTBF for a 16K job.
+  - kind: security
+    q: "Why do GPU drivers and NCCL builds count as supply chain?"
+    answer: |
+      They run privileged on every GPU node. Mirror, sign, verify at admission, keep SBOMs and patch SLOs, the same as any image.
+explain_back:
+  prompt: "Give the two-minute version of your platform design."
+  answer: |
+    "Three workloads, three shapes. Training clusters match fabrics (a 2K-node fabric for the 16K job), inference uses ~150-node clusters for blast radius, and agents run in hostile-workload cells, about 120 clusters total. The numbers: ~23 interruptions a day, so checkpoint every ~19 minutes, and ~80 MW. A tier-0 plane (Git, Atlantis, Cluster API, Argo CD) is locked down, and if it's down only change stops. Upgrades go in waves with halts, including switch firmware. SLOs per workload gate rollouts. Weights are reachable only by signed, approved pipelines."

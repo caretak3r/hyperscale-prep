@@ -1,0 +1,179 @@
+lesson: 54
+title: "Sandboxed agent execution at scale"
+derived:
+  - value: "98"
+    why: "1 − 0.02 warm-hit ratio, as a percent"
+  - value: "40"
+    why: "30 s cold start p95 + 10 s watch lag"
+  - value: "2,400"
+    why: "60 claims/s × 40 s"
+  - value: "4"
+    why: "illustrative shard count for pools"
+  - value: "600"
+    why: "2,400 / 4 pools"
+  - value: "15"
+    why: "60 claims/s / 4 pools refill rate"
+video:
+  - slide: title
+    heading: "Sandboxed agent execution at scale"
+    sub: "A Socratic walkthrough of Lesson 54"
+    say: >
+      Welcome to Lesson 54: sandboxed agent execution at scale. Kubernetes Agent Sandbox with warm pools, gVisor versus Kata versus Firecracker, sandbox APIs, snapshot and resume, and cold-start economics.
+      Lesson 34 asked, is it safe? This lesson asks, is it fast and cheap enough that nobody routes around it?
+      Four questions, each with a pause.
+  - slide: question
+    q: "Peak 60 claims/s, cold p95 30 s, watch lag 10 s. How many warm members?"
+    say: >
+      First question. Peak is 60 claims a second, cold start p95 is 30 seconds, and watch lag spikes to 10 seconds under load. How many warm members, how many pools, and what refill rate per pool?
+    pause: 8
+  - slide: answer
+    heading: "Pool size = peak rate × p95 refill time"
+    bullets:
+      - "60 claims/s × (30 s + 10 s) = 2,400 warm members"
+      - "Per-pool refill ceiling ~70–85/s: shard"
+      - "e.g. 4 pools × 600, each refilling ~15/s"
+      - "Idle cost = replicas × requests × hours"
+    say: >
+      Pool size is peak claims per second times p95 refill time. Refill takes the 30-second cold start plus up to 10 seconds of watch lag, so 40 seconds. 60 times 40 is 2,400 warm members.
+      Shard so no pool goes past the controller's per-pool refill ceiling of roughly 70 to 85 a second. For example, 4 pools of 600, each refilling about 15 a second, leaves plenty of margin.
+      And remember idle cost: replicas times requests times hours.
+  - slide: diagram
+    heading: "Claim → warm pool → adopt → route"
+    caption: "Tool gateway creates a SandboxClaim · warm hits adopt in sub-second · claims with env or volume templates cold-start · routed via X-Sandbox-ID · controller reconciles templates + warm pools"
+    say: >
+      Here's the path. The tool gateway creates a SandboxClaim against a warm pool. A warm hit adopts a ready sandbox in under a second. A claim that sets env or volume templates forces a cold start.
+      Traffic is routed by X-Sandbox-ID, and the agent-sandbox controller reconciles templates and warm pools.
+  - slide: question
+    q: "Warm-hit ratio dropped from 0.97 to 0.02 overnight, with no template change."
+    say: >
+      Second question. Your warm-hit ratio dropped from 0.97 to 0.02 overnight, with no template change. What's the most likely cause, and how do you prove it from metrics?
+    pause: 6
+  - slide: answer
+    heading: "Warm-hit ratio is the first SLI"
+    bullets:
+      - "An SDK started passing spec.env on the claim"
+      - "Env or volumeClaimTemplates force a cold start"
+      - "Prove: claim latency by launch_type flips warm → cold"
+      - "envVarsInjectionPolicy: Disallowed; pass data after adoption"
+    say: >
+      Most likely, one SDK started passing env on the claim. Claims that set env or volume claim templates force a cold start, so every request goes cold even though the pool is full.
+      Prove it with claim startup latency by launch type. Warm drops away and cold takes over, while the pool's ready size stays at target.
+      Fix it by passing per-task data over the sandbox API after adoption, and keep env injection policy at Disallowed. That's also a security control: it stops a claim from overriding PATH or proxy settings.
+  - slide: question
+    q: "Two cloned sandboxes generated the same session key. Why?"
+    say: >
+      Third question. Two cloned sandboxes generated the same session key. Explain the mechanism and the fixes.
+    pause: 6
+  - slide: answer
+    heading: "A memory snapshot is a RAM dump"
+    bullets:
+      - "Cloned from one memory snapshot without reseeding"
+      - "Reseed on restore: VMGenID (≥5.18) or ioctls"
+      - "Regenerate host keys and IDs; no RNG use before snapshot"
+      - "Golden snapshots before any secret exists; signed"
+    say: >
+      Both were cloned from one memory snapshot without reseeding, so they share RNG state.
+      Reseed entropy on every restore, with VMGenID on kernel 5.18 and later, or ioctls otherwise. Regenerate host keys and IDs, and avoid RNG use before the snapshot.
+      A memory snapshot is a RAM dump. Take golden snapshots before any secret exists, and sign them.
+  - slide: question
+    q: "A tenant can call the router with any X-Sandbox-ID. What breaks?"
+    say: >
+      Last question. A tenant can call the router with any X-Sandbox-ID. What breaks, and what controls do you add?
+    pause: 6
+  - slide: answer
+    heading: "The router is tenant routing"
+    bullets:
+      - "Guessable IDs → reach another tenant's sandbox"
+      - "Unguessable IDs; token-bound sessions at the gateway"
+      - "NetworkPolicy: default-deny ingress except router"
+      - "Alert on any cross-tenant hit"
+    say: >
+      Everything that makes sandboxes fast, pools, snapshots, routers, is a way to accidentally share state across tenants.
+      If IDs are guessable, a tenant reaches another tenant's sandbox. Use unguessable IDs, bind sessions to tokens at the gateway, keep default-deny ingress except from the router, and alert on any cross-tenant hit.
+      And enforce isolation at admission. Model-generated code runs on gVisor or a microVM, never runc. Tenants get create on SandboxClaim only, because a raw Sandbox lets the caller choose the pod spec.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Latency product on an isolation product"
+      - "Warm-hit ratio is the first SLI"
+      - "Pool size = peak claims/s × p95 refill"
+      - "Recreate for CVEs, OnReplenish for features"
+      - "Reseed entropy on every clone"
+    say: >
+      Soundbites.
+      A sandbox platform is a latency product on an isolation product. If it's slow, people bypass it, and the bypass is the breach.
+      Warm-hit ratio is the first SLI.
+      Pool size is peak claims per second times p95 refill time.
+      Use Recreate for CVEs, and OnReplenish for features.
+      And reseed entropy on every clone.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "A CVE lands in the template base image. Walk the rollout."
+    hint: "Recreate."
+    answer: |
+      Version the template (`py-data-v14`), repoint pools, and use `updateStrategy: Recreate` so stale pool members are replaced, not served. `OnReplenish` keeps serving stale members. Claimed sandboxes finish or get recycled at session end, within a deadline.
+  - q: "`operatingMode: Suspended` vs a memory snapshot pause. When should you use each?"
+    hint: "Disk vs RAM."
+    answer: |
+      Suspend keeps the disk and drops the cores. It's cheap persistence, and resume is a pod start (pre-pull the image), but process state is gone. A memory snapshot keeps process state for fast restore, but it's a RAM dump that needs reseeding and network re-plumbing.
+  - q: "The pool is stuck below target for minutes after a burst. Why?"
+    hint: "Watch lag."
+    answer: |
+      The expectations gate is waiting on lagging watch events. Use `--separate-watch-connection`, `--api-connections=4`, more pools, and paced refill.
+  - q: "Apiserver 429s during refills. Fix?"
+    hint: "Pacing."
+    answer: |
+      Unpaced 300-create bursts, plus events and annotations on every transition. Set `--sandbox-warm-pool-max-refill-rate`, use smaller batches, disable events/annotations, and apply the APF overlay or a dedicated sandbox cluster per cell.
+  - q: "Build vs buy: agent-sandbox vs Firecracker-native platforms?"
+    hint: "Control vs density."
+    answer: |
+      Run agent-sandbox on your own clusters when you need Kubernetes-native integration, your own network and identity controls, and GPU access. Pick a Firecracker-native platform (E2B's runtime, OpenSandbox) when snapshot/resume density and sub-second microVM starts dominate, and you can accept another tier-0 dependency.
+  - q: "What SLIs does an SRE own here?"
+    hint: "Claim latency, headroom."
+    answer: |
+      - Claim-to-ready latency by launch type.
+      - Warm-pool headroom.
+      - Resume success and latency.
+      - Share of sandboxes on the hardened runtime (must be 100%).
+
+      Example SLOs: 99% of warm claims ≤ 1 s, 99% of cold claims ≤ 30 s, and resume success ≥ 99.9%.
+quiz:
+  - kind: mc
+    q: "The warm pool is full, yet claim p95 is 40 s. What's the cause?"
+    options: ["Slow nodes", "Claims set spec.env / volumeClaimTemplates, forcing cold start", "Network", "Quota"]
+    answer: 1
+    explain: "Pass data after adoption."
+  - kind: mc
+    q: "Expired sandboxes pile up in etcd. Fix?"
+    options: ["Defrag", "shutdownPolicy: Delete + ttlSecondsAfterFinished + PVC janitor", "More etcd", "Restart"]
+    answer: 1
+    explain: "The default is `Retain`."
+  - kind: mc
+    q: "Restored VMs lose network. Why?"
+    options: ["CNI bug", "The snapshot captured live connections and old addressing", "DNS", "MTU"]
+    answer: 1
+    explain: "Re-plumb networking after restore."
+  - kind: scenario
+    q: "Upgrading to v1.0.0 is rejected by the apiserver. Why?"
+    answer: |
+      `v1alpha1` is still in `storedVersions`. Hop through 0.5.x, run the storage migration, prune storedVersions, then apply the new CRDs.
+  - kind: scenario
+    q: "RL rollouts need GPUs and a model. How do you design the sandbox pool?"
+    answer: |
+      Run a separate GPU sandbox template on a hardened runtime that supports GPUs, in a dedicated pool. Serve the model from an inference endpoint the sandbox calls, rather than mounting weights into untrusted sandboxes. If weights must be local, use a read-only scoped cache, no bucket credentials, and default-deny egress.
+  - kind: capacity
+    q: "Peak 60 claims/s, cold p95 30 s, watch lag 10 s. Size and shard the pools."
+    answer: |
+      Refill time ≈ **40** s, so 60 × 40 = **2,400** warm members. Shard into **4** pools of **600**, each refilling ~**15**/s, well under the ~70–85/s per-pool ceiling.
+  - kind: capacity
+    q: "Warm-hit ratio fell from 0.97 to 0.02. Roughly what fraction of claims now cold-start?"
+    answer: |
+      About 98%, so p95 jumps from sub-second to the cold-start p95 (~30 s).
+  - kind: security
+    q: "Which RBAC and policies keep sandboxes from becoming a privilege escalation?"
+    answer: |
+      Tenants get `create` on `SandboxClaim` only. Sandbox, templates, pools and raw pods are platform-only. Admission requires an allowed `runtimeClassName` and rejects SA token automount, hostNetwork, hostPath and privileged. Claim overrides stay Disallowed, and reserved `agents.x-k8s.io/*` labels are filtered.
+explain_back:
+  prompt: "Explain how you run sandboxed agent execution at scale."
+  answer: |
+    "A sandbox platform is a latency product on an isolation product. Claims adopt from warm pools sized at peak claims per second times p95 refill, sharded under the per-pool ceiling, and warm-hit ratio is my first SLI. Claims never set env, so they stay warm and can't override settings. Untrusted code runs on gVisor or microVMs, enforced at admission, and tenants only create claims. Security rollouts use Recreate. Snapshots are taken before secrets exist, signed, and reseeded on clone. The router uses unguessable, token-bound IDs."

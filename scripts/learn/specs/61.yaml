@@ -1,0 +1,171 @@
+lesson: 61
+title: "Agent platform capstone: 10K concurrent agents"
+derived:
+  - value: "480"
+    why: "8 minutes in seconds"
+  - value: "20.8"
+    why: "10,000 / 480 s tasks/s; also 2× 10.4 peak claims/s"
+  - value: "1,000"
+    why: "10,000 / 10 s model calls/s"
+  - value: "10.4"
+    why: "50% × 20.8 sandbox claims/s"
+  - value: "833"
+    why: "20.8 peak claims/s × 40 s refill"
+video:
+  - slide: title
+    heading: "Capstone: an agent platform for 10K agents"
+    sub: "A Socratic walkthrough of Lesson 61"
+    say: >
+      Welcome to Lesson 61, the agent runtime capstone: designing an agent platform for 10,000 concurrent agents. Gateway, memory, sandbox, browser and observability layers on Kubernetes cells, capacity math, SLOs, cost per task, and the security review.
+      Four questions, each with a pause.
+  - slide: question
+    q: "10,000 concurrent agents, 360 s tasks, a model step every 12 s. Do the math."
+    say: >
+      First question. 10,000 concurrent agents, mean task length 360 seconds, a model step every 12 seconds. 60% of tasks hold a sandbox, and peak is twice the mean. What are the arrival rate, model call rate, and sandbox numbers?
+    pause: 8
+  - slide: answer
+    heading: "Little's law first"
+    bullets:
+      - "Arrivals: 10,000 / 360 ≈ 28 tasks/s, peak 56"
+      - "Model calls: 10,000 / 12 ≈ 833 calls/s"
+      - "Sandboxes: 0.6 × 10,000 = 6,000 live; claims peak 33/s"
+      - "Warm pool ≈ 1,000, sharded; per cell: 250"
+    say: >
+      Little's law first. Concurrency over task length gives arrivals: 10,000 over 360 is about 28 tasks a second, peaking at 56.
+      Concurrency over step interval gives model calls: 10,000 over 12 is about 833 calls a second. At 500 output tokens per step, that's about 417 thousand output tokens a second.
+      Sandboxes: 60% of 10,000 is 6,000 live, with claims peaking at 33 a second. The warm pool is peak claims times p95 refill, about 1,000 members, sharded. Per cell of 2,500 agents, that's a 250-member pool, about 375 browsers and 2,500 streams.
+  - slide: diagram
+    heading: "Global control plane + cells of 2,500"
+    caption: "Global: agent registry, authorization server, model + MCP gateways, policy, signed registries, cell router, kill switch · Cell: run API, durable runs, SSE fan-out, sandbox + browser pools, memory, OTel, egress proxy"
+    say: >
+      Here's the shape. A global control plane holds the agent registry, the authorization server, model and MCP gateways, policy, signed registries, the cell router and the kill switch.
+      Each cell of 2,500 agents has its own run API, durable runs, SSE fan-out, sandbox and browser pools, memory, OTel collectors and an egress proxy.
+      A cell is a blast radius. If two cells share a Redis, they're one cell.
+  - slide: question
+    q: "The model bill doubled overnight; task count is flat. Why?"
+    say: >
+      Second question. The model bill doubled overnight, but task count is flat. What happened, and what guards catch it?
+    pause: 6
+  - slide: answer
+    heading: "Tokens are ~98% of cost per task"
+    bullets:
+      - "Steps per task jumped after a prompt/model change, or a loop"
+      - "Prefix-cache hit drop also raises cost"
+      - "Steps-per-task alert by agent version; loop detector"
+      - "Per-task token budget at the gateway; eval gate on cost"
+    say: >
+      Tokens are about 98% of cost per task. If tasks are flat and cost doubled, steps per task jumped after a prompt or model change, or there's a loop between tools. A prefix-cache hit-rate drop also raises cost, because uncached prefill is the expensive line.
+      Guard it with a steps-per-task alert by agent version, a loop detector, a per-task token budget at the gateway, and an eval gate on cost in the release pipeline.
+      Fix steps per task and prefix caching before you touch compute.
+  - slide: question
+    q: "Explain the Tuesday incident from one root cause."
+    say: >
+      Third question. On Tuesday, sandbox claims went cold, tokens rose, task success fell, and prompts showed up in telemetry, all at once. Explain it from one root cause, and the guards that stop the next one.
+    pause: 6
+  - slide: answer
+    heading: "One SDK release, four symptoms"
+    bullets:
+      - "Passed env on every claim → everything cold-started"
+      - "Retried on timeouts → steps and tokens rose"
+      - "Tools timed out → task success fell"
+      - "Turned on prompt capture → content in telemetry"
+    say: >
+      One cause: a new agent SDK release. It passed env on every sandbox claim, so everything cold-started. It retried on timeouts, so steps and tokens rose. Tools timed out, so task success fell. And it turned on prompt capture.
+      Four guards stop the next one. Disallow env injection on claims and alert on warm-hit ratio. Cap tokens per task at the gateway. Score task success by agent version and gate releases on it. And strip content at the collector, regardless of app settings.
+  - slide: question
+    q: "Which SLOs do you page on, and how do component SLOs compose?"
+    say: >
+      Last question. Write the SLOs you'd page on, and explain how component SLOs compose into a task SLO.
+    pause: 6
+  - slide: answer
+    heading: "Layered SLOs"
+    bullets:
+      - "Task success ≥ 90% (eval-defined), by agent version"
+      - "First event ≤ 2 s; sandbox ready ≤ 1 s; cell headroom ≥ 20%"
+      - "20 serial calls at 99.9% → task ≤ ~98%"
+      - "Set the task SLO below that, or add tested retries"
+    say: >
+      Page on task success, at least 90% and eval-defined, by agent version, because pod health doesn't tell you the agent did its job. First event within 2 seconds, sandbox ready within 1 second, and cell headroom at least 20%.
+      Components compose. If a task makes about 20 serial dependent calls, each at 99.9%, task availability is at most about 98%. Either set the task SLO below that, or add retries and fallbacks and measure that they work.
+      Watch steps per task by agent version for cost regressions.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Little's law first"
+      - "Tokens ≈ 98% of cost: fix steps + prefix cache"
+      - "A cell is a blast radius"
+      - "Task success by agent version is the first SLI"
+      - "Three-layer kill switch; cancel in-flight runs"
+    say: >
+      Soundbites.
+      Little's law first. Everything else falls out.
+      Tokens are about 98% of cost, so fix steps per task and prefix caching.
+      A cell is a blast radius.
+      Task success, scored by evals, by agent version, is the first SLI.
+      And the kill switch has three layers, an SLO, and cancels runs already in flight.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why 2,500 agents per cell?"
+    hint: "Controller ceilings, blast radius."
+    answer: |
+      It keeps each cell's sandbox pool (250) under one shard's limit and claim rates comfortably below controller ceilings, and it bounds blast radius to a quarter of the fleet. Pushing smaller: lower controller ceilings or stricter blast-radius goals. Pushing larger: fixed per-cell overhead.
+  - q: "What stays global, what's per cell, and what happens when a cell dies?"
+    hint: "Checkpoints."
+    answer: |
+      Global: registry, auth server, gateways, policy, signed registries, router and kill switch. Per cell: run API, runs, streams, pools, memory, collectors and proxy. When a cell dies, in-flight runs resume in a spare cell only if checkpoints are regional or replicated, not zonal in the cell. Drill it.
+  - q: "UI shows runs \"stuck\" after 15 s. Why?"
+    hint: "Envoy."
+    answer: |
+      The proxy route timeout on SSE. Disable it on the stream route, send heartbeats, and resume with `Last-Event-ID`.
+  - q: "One tenant's trace contains another tenant's document. Why?"
+    hint: "Shared collection, capture."
+    answer: |
+      A shared vector collection with client-side filtering, or prompt content captured in telemetry. Use per-tenant collections with server-side filters, and turn content capture off, stripped at the collector.
+  - q: "Walk the security review for a browser agent that can send email."
+    hint: "Identity, isolation, approval, kill."
+    answer: |
+      Identity: registered workload, exchanged token with `sub` = user and `act` = agent. Isolation: gVisor/microVM browser pod with no identity and proxy-only egress. Approval: sending email is a risky action, bound to an args hash, with step-up. Kill switch: gateway deny, registry disable, run cancel.
+  - q: "What does the platform do with a \"load the latest fine-tune into serving\" tool request?"
+    hint: "Deny."
+    answer: |
+      Deny it. Agent cells can't reach weights, registries or deploy APIs. The request becomes a promotion PR in the human-gated release pipeline.
+quiz:
+  - kind: mc
+    q: "Sandbox claim p95 went from 300 ms to 40 s. Most likely cause?"
+    options: ["Node failure", "A client passing env on claims, or a template rollout draining the pool", "DNS", "Quota"]
+    answer: 1
+    explain: "Alert on warm-hit ratio."
+  - kind: mc
+    q: "Losing one cell stalls 2,500 tasks for an hour. Why?"
+    options: ["Router", "Checkpoints stored zonally in the cell", "Model", "DNS"]
+    answer: 1
+    explain: "Use a regional or replicated checkpoint store."
+  - kind: mc
+    q: "Which upstream metric measures sandbox claim-to-ready?"
+    options: ["agent_sandbox_claim_ready_seconds", "agent_sandbox_claim_startup_latency_ms", "kube_pod_ready", "sandbox_up"]
+    answer: 1
+    explain: "It's in milliseconds, with an `le=\"1000\"` bucket for a 1 s target."
+  - kind: scenario
+    q: "The kill switch \"worked,\" but runs kept acting for 10 minutes. Fix?"
+    answer: |
+      Use a layered switch with run cancellation and short token TTLs, and measure time-to-stop.
+  - kind: scenario
+    q: "Gateway p99 tracks the IdP. Fix?"
+    answer: |
+      Cache JWKS with background refresh, validate locally, and set an IdP outage budget.
+  - kind: capacity
+    q: "Concurrency 10,000, task length 8 minutes, a step every 10 s. Arrival and model call rates?"
+    answer: |
+      10,000 / **480** s ≈ **20.8** tasks/s, and 10,000 / 10 = **1,000** model calls/s.
+  - kind: capacity
+    q: "Same fleet: 50% of tasks need a sandbox, peak is 2×, refill p95 is 40 s. Warm pool size?"
+    answer: |
+      Claims = 50% × 20.8 = **10.4**/s, so peak is **20.8**/s × 40 s ≈ **833** warm members, sharded.
+  - kind: security
+    q: "What's the confused-deputy threat, and the control?"
+    answer: |
+      An agent uses its own broad rights for a user who shouldn't have them. Every agent type is a registered workload, and runs get an RFC 8693 token with `sub` = user, `act` = agent, one audience, and intersected scopes.
+explain_back:
+  prompt: "Design an agent platform for 10K concurrent agents, in two minutes."
+  answer: |
+    "Little's law first: 10K over 360 s is ~28 tasks/s, and 10K over a 12 s step is ~833 model calls/s. Sandboxes and browsers come from warm pools sized as peak claims times refill. A global plane holds identity, gateways, policy, registries and the kill switch, and four cells of 2,500 each hold runs, streams, pools, memory and egress. Tokens are ~98% of cost, so I watch steps per task. Task SLOs compose from components. Agents get exchanged tokens, run isolated, need approvals for risky actions, and can't reach weights."
