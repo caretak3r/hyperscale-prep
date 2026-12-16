@@ -462,7 +462,7 @@ def cmd_page(n):
     for i, q in enumerate(spec["quiz"], 1):
         kind = q.get("kind", "mc")
         if kind == "mc" or q.get("options"):
-            L.append("<MCQ n={%d} kind=%s q=%s options={%s} answer={%d}>\n\n%s\n\n</MCQ>\n" % (
+            L.append("<MCQ n={%d} kind={%s} q={%s} options={%s} answer={%d}>\n\n%s\n\n</MCQ>\n" % (
                 i, json.dumps(badge.get(kind, kind)), json.dumps(q["q"]), json.dumps(q["options"]), q["answer"], esc(q["explain"])))
         else:
             L.append("**%d. %s.** %s\n" % (i, badge.get(kind, kind.title()), esc(q["q"])))
