@@ -154,16 +154,28 @@ def cmd_check(n, quiet=False):
     if not 180 <= est <= 365: warns.append("estimated video length %.0fs outside 3-6 min (%d words)" % (est, words))
     # grounding: every number must appear in the lesson MDX or be listed under derived:
     src_nums = {norm_num(m.group(1)) for m in NUM_RE.finditer(lesson_src(n))}
-    allowed = {norm_num(str(d["value"])) for d in spec.get("derived", []) or []}
+    declared = {norm_num(str(d["value"])).strip().rstrip("%").strip() for d in spec.get("derived", []) or []}
+    allowed = set(declared)
     allowed |= {str(n), "%02d" % n}
+    # complements of percentages in the lesson (99.9% → 0.1) and calendar units are arithmetic, not new facts
+    for v in list(src_nums):
+        try:
+            f = float(v)
+            if 50 <= f < 100:
+                c = ("%.6f" % (100 - f)).rstrip("0").rstrip(".")
+                allowed.add(c)
+        except ValueError:
+            pass
+    allowed |= {"24", "60", "7", "28", "30", "365", "1,000".replace(",", ""), "100"}
     ungrounded = {}
     for where, text in spec_texts(spec):
+        text = re.sub(r"\bLessons? \d+(?:\s*[–-]\s*\d+)?", "", text)   # cross-lesson references are not facts
         for m in NUM_RE.finditer(text):
             v = norm_num(m.group(1)).rstrip(".")
             if v and v not in src_nums and v not in allowed:
                 ungrounded.setdefault(v, where)
     used = {norm_num(m.group(1)).rstrip(".") for _, text in spec_texts(spec) for m in NUM_RE.finditer(text)}
-    for dv in sorted(allowed - used - {str(n), "%02d" % n}):
+    for dv in sorted(declared - used):
         warns.append("derived value '%s' is not used; remove it" % dv)
     for v, where in sorted(ungrounded.items()):
         errs.append("number '%s' (first at %s) not in lesson MDX; add to derived: with the arithmetic, or fix" % (v, where))

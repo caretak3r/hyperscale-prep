@@ -1,0 +1,214 @@
+---
+title: "04 — Borg/Mesos-like orchestration patterns (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 04 — Borg/Mesos-like orchestration patterns
+
+*Socratic companion to [Lesson 4 — Borg/Mesos-like orchestration patterns](/lessons/04-borg-mesos-orchestration). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:47)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/04-borg-mesos-orchestration-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-04-borg-mesos-orchestration.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/04-borg-mesos-orchestration.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-04-borg-mesos-orchestration.mp4) (4.0 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. What is a Borg alloc, and what do you use in Kubernetes to get something close?
+
+<details>
+<summary>Hint</summary>
+
+Look at 'Allocs / resource shapes vs just request CPU'.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A Borg **alloc** reserved a resource envelope that tasks shared. Kubernetes has no direct equivalent, so operators approximate it with pod `requests`/`limits` and QoS classes (Guaranteed / Burstable / BestEffort), **PriorityClass + preemption**, node-level oversubscription settings (kubelet reserved CPU/memory, eviction thresholds), and VPA or in-place resize where enabled.
+
+</details>
+
+### Q2. Why is a Mesos-style two-level model still useful when you run Kubernetes?
+
+<details>
+<summary>Hint</summary>
+
+What sits above kube-scheduler when serving and training share metal?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+When serving and training share hardware, you need an **admitter/queue above kube-scheduler** that decides *whether* work may start (quota, fair share, gang readiness) before the scheduler decides *where*. That queue (Kueue, Volcano) **is** the framework layer from Mesos.
+
+</details>
+
+### Q3. What's the difference between preemption and eviction?
+
+<details>
+<summary>Hint</summary>
+
+Which component does each?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+**Preemption** is the scheduler removing lower-priority pods to make room for a higher-priority **Pending** pod. **Eviction** is the kubelet reacting to **node pressure** (memory, disk). They have different triggers and different owners, and the design has to handle both. In the failures table, preemption thrash comes from priority values that are too close plus retry storms; the fix is wider priority bands, backoff, and separate node pools for hostile workloads.
+
+</details>
+
+### Q4. Should serving and batch use the same TopologySpread policy?
+
+<details>
+<summary>Hint</summary>
+
+Spread vs pack.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+No. **Spread vs pack is a product choice per tier.** Serving spreads across zones for availability, and batch packs for $/GPU. One TopologySpread for everything is a smell. It can also fight the Cluster Autoscaler: when TopologySpread or a PDB prevents drain, CA scales up and then immediately down. Soften `whenUnsatisfiable` and tune PDBs.
+
+</details>
+
+### Q5. A namespace 'has quota' but its workloads still starve. Why?
+
+<details>
+<summary>Hint</summary>
+
+Quota caps usage; it doesn't order who goes first.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+ResourceQuota is a fence, not a fairness mechanism. Without a **queueing / fair-share layer**, priority decides who runs first. Fix it with a queueing layer plus a per-team ResourceQuota and PriorityClass matrix.
+
+</details>
+
+### Q6. Which SLIs show scheduler health per priority band?
+
+<details>
+<summary>Hint</summary>
+
+Each band gets its own SLO.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- Scheduling latency per band: `scheduler_pod_scheduling_sli_duration_seconds`, split by PriorityClass in recording rules.
+- Pending pods by queue: `scheduler_pending_pods` (active, backoff, unschedulable, gated).
+- Preemption: `scheduler_preemption_attempts_total` and `scheduler_preemption_victims`. Prod-band victims should be near zero.
+- Gangs: pod-group attempt duration, and `kueue_admission_wait_time_seconds` under Kueue.
+
+Example SLOs (examples only): 99% of prod pods scheduled in ≤ 5 s, 95% of batch gangs admitted in ≤ 30 min, and under 0.1% of prod pods preempted per week.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="Which model has a master that offers resources to framework schedulers that accept or reject them?" options={["Borg", "Mesos", "kube-scheduler", "Cluster Autoscaler"]} answer={1}>
+
+Mesos is two-level: the master makes resource offers; frameworks accept or reject. Borg is a single opinionated scheduler per cell.
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="Custom-scheduler pods never bind. What's the most likely cause?" options={["etcd is full", "`spec.schedulerName` doesn't match the non-default scheduler", "PriorityClass too low", "The Cluster Autoscaler is disabled"]} answer={1}>
+
+With multiple schedulers, a `schedulerName` mismatch means no scheduler picks the pod up. Align `spec.schedulerName` with the scheduler Deployment.
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="Guaranteed pods are being OOMKilled. Which explanation does the lesson give?" options={["Preemption by batch pods", "Limits too tight, or node memory accounting / hugepages / kernel", "TopologySpread", "A missing PodGroup"]} answer={1}>
+
+Raise limits, check cgroup v2, and don't confuse eviction with an app leak.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Pods sit Pending forever with events saying `Insufficient cpu`. What do you check and change?
+
+<details>
+<summary>Show answer</summary>
+
+Cause: binpacking with no Cluster Autoscaler headroom, or requests oversized against node allocatable.
+
+Fix: right-size requests, raise the CA max, check kube-reserved, and split SKUs into separate node pools.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** The Cluster Autoscaler scales a node group up and then immediately back down, over and over. What's happening?
+
+<details>
+<summary>Show answer</summary>
+
+TopologySpread or a PDB prevents drain, so the nodes are "unremovable" or the placement is unsatisfiable. Soften `whenUnsatisfiable`, tune the PDB, and use CA ignore annotations carefully.
+
+</details>
+
+**6. Capacity math.** A gang job needs 8 workers. 7 are Running and 1 has been Pending for hours. What fraction of the job's workers are holding resources without doing useful work, and what does that argue for?
+
+<details>
+<summary>Show answer</summary>
+
+7 ÷ 8 = **87.5%** of the gang's workers hold accelerators while the job can't progress. That's why gang scheduling is "an efficiency feature, not a nicety": all-or-nothing admission (PodGroup / Kueue / Volcano) either places all 8 or holds none.
+
+</details>
+
+<MCQ n={7} kind="Multiple choice" q="Example SLO: 99% of prod pods scheduled in \u2264 5 s. Out of every 100 prod pods, how many may take longer than 5 s?" options={["None", "1", "5", "10"]} answer={1}>
+
+99 of every 100 must schedule in ≤ 5 s, so 1 may exceed it. Batch gets a different SLO (95% of gangs in ≤ 30 min), because each priority band has its own SLO.
+
+</MCQ>
+
+**8. Security.** A team gives its training Jobs the same high PriorityClass as production inference. What's the risk, and what controls stop it?
+
+<details>
+<summary>Show answer</summary>
+
+Training waves can **preempt or starve secured serving** and land on GPU nodes holding loaded weights. Bound who can create or use high PriorityClasses (protect the system and serving bands), set per-team ResourceQuota plus Kueue queueing, taint inference/GPU pools with explicit tolerations only, and isolate training from inference node pools.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Contrast Borg's centralized scheduler with Mesos' offer model, and say where Kubernetes sits.
+
+<details>
+<summary>Model answer</summary>
+
+"Borg runs one opinionated scheduler per cell: the Borgmaster places jobs and allocs on Borglets. Mesos is two-level: the master offers resources and framework schedulers accept or reject them. Kubernetes is Borg-inspired, not Borg. kube-scheduler is centralized, with PriorityClass and preemption, TopologySpread, and the Cluster Autoscaler, but it lacks allocs and first-class oversubscription, so I rebuild those with QoS classes, PriorityClass bands, and node pools.
+
+For mixed fleets, the Mesos idea comes back as a queue above the scheduler. Kueue or Volcano does all-or-nothing gang admission and fair share, because partial placement burns GPUs. Each priority band gets its own SLO: prod gets fast scheduling and near-zero preemption, and batch gets eventual throughput and expects to be preempted."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 4 — Borg/Mesos-like orchestration patterns](/lessons/04-borg-mesos-orchestration)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/04-borg-mesos-orchestration.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

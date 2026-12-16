@@ -1,0 +1,191 @@
+lesson: 8
+title: "Cluster networking: CNI, Cilium, eBPF fundamentals"
+derived:
+  - value: "40,320"
+    why: "28 days × 24 h × 60 min"
+  - value: "40"
+    why: "40,320 min × (1 − 99.9%) = 40.32 min, about 40 minutes"
+  - value: "60"
+    why: "minutes per hour"
+  - value: "0.1%"
+    why: "1 − 99.9%"
+  - value: "24"
+    why: "hours per day"
+  - value: "28"
+    why: "illustrative 28-day window"
+video:
+  - slide: title
+    heading: "CNI, Cilium & eBPF fundamentals"
+    sub: "A Socratic walkthrough of Lesson 8"
+    say: >
+      Welcome to Lesson 8, east-west networking inside the cell: what happens after a packet is past the edge and lands on a worker.
+      Interviewers want an operator story, not buzzword bingo.
+      Four questions, each with a pause. Answer out loud before I do.
+  - slide: question
+    q: "Pods are Pending, yet nodes have free CPU and RAM. What's a networking reason?"
+    say: >
+      First question. Pods are stuck Pending, but the nodes have plenty of free CPU and memory.
+      What's a networking reason that could explain it?
+    pause: 6
+  - slide: answer
+    heading: "CNI is ADD/DEL/CHECK plus IPAM"
+    bullets:
+      - "On pod create, kubelet calls the plugin: ADD = veth, IP, routes, DNS"
+      - "IPAM exhausted: cluster-pool, ENI IPs or subnet are out of addresses"
+      - "Fix: expand the pool, larger subnet, ENI prefix delegation, right-size instances"
+      - "Broken /etc/cni/net.d shows up as FailedCreatePodSandBox"
+    say: >
+      IP address exhaustion. Start from the contract: CNI is add, delete and check, plus IPAM. Brands are just implementations.
+      On pod create, the kubelet calls the plugin with add. It creates the veth, assigns an IP, and writes routes and DNS.
+      If the IPAM pool is empty, whether that's Cilium's cluster pool, ENI IPs or the subnet, pods can't get an address, even with free CPU and memory.
+      The fix is to expand the pool, use a larger subnet or ENI prefix delegation, or right-size the instance.
+      A related symptom: failed create pod sandbox, which usually means a broken conf file in the CNI directory, or a crash looping agent.
+  - slide: diagram
+    heading: "The map: east-west after the front door"
+    caption: "Worker datapath (XDP/tc hooks, BPF maps) · CNI + cilium-agent · identity-aware policy + Hubble"
+    say: >
+      Here's the map. Traffic arrives from the Lesson 7 edge onto a worker node.
+      The node's datapath has XDP and tc eBPF hooks, either kube-proxy or Cilium's kube-proxy replacement, and BPF maps for identity, policy, connection tracking and load balancing.
+      The Cilium agent runs as a DaemonSet, handles IPAM, and creates a Cilium endpoint with an identity per pod.
+      And on top sits identity-aware policy, with Hubble to observe the flows.
+  - slide: question
+    q: "Why does kube-proxy in iptables mode hurt at hyperscale Service counts, and what does Cilium do instead?"
+    say: >
+      Second question. Why does kube-proxy in iptables mode hurt when you have huge numbers of Services and Endpoints, and what does Cilium do instead?
+    pause: 7
+  - slide: answer
+    heading: "A rule compiler vs a map lookup"
+    bullets:
+      - "iptables: every Endpoint update rewrites chains; conntrack swells"
+      - "Symptom: node CPU pegged in softirq / iptables"
+      - "Cilium kube-proxy-replacement: Services as eBPF, backends in BPF maps"
+      - "Roll it out staged; validate NodePort, health checks, LoadBalancer"
+    say: >
+      kube-proxy in iptables mode is a rule compiler. Every Endpoint update rewrites chains, conntrack tables swell, and at scale you see node CPU pegged in softirq.
+      Cilium's kube-proxy replacement moves ClusterIP, NodePort and external IPs into eBPF. Backends live in BPF maps, so a Service lookup is a map lookup, with fewer netfilter crossings.
+      That's the soundbite: iptables is a rule compiler, eBPF load balancing is a map lookup.
+      But stage the rollout. Validate NodePort, health checks and LoadBalancer integration, and never run conflicting load balancing modes side by side blindly.
+  - slide: question
+    q: "A NetworkPolicy is 'applied', but traffic still flows. What do you check?"
+    say: >
+      Third question. A NetworkPolicy is applied, but traffic still flows.
+      What do you check?
+    pause: 6
+  - slide: answer
+    heading: "Identities, default-deny and Hubble"
+    bullets:
+      - "Kubernetes NP only, no default-deny, wrong selectors, or Cilium not enforcing"
+      - "Cilium policies identities: labels → security identity → BPF policy maps"
+      - "Use CNP / CCNP; verify the identity"
+      - "Hubble: DROPPED vs FORWARDED, with drop reason"
+    say: >
+      Usually there's no default deny, the selectors are wrong, or Cilium isn't actually enforcing.
+      Remember how Cilium works. It doesn't police IP and port. Labels resolve to a numeric security identity, pods carry that identity, and BPF policy maps allow or deny by identity.
+      Identities are stable while IPs churn, which is why identity-aware policy survives rolling deploys.
+      So verify the identity, use Cilium network policies with a default deny, and check Hubble for dropped versus forwarded, with the drop reason.
+      And after an upgrade, if policy suddenly drops traffic, look for identity changes from renamed labels.
+  - slide: question
+    q: "Why are the Cilium agent and its CRDs part of your trusted computing base?"
+    say: >
+      Last question, on security. Why are the Cilium agent and its custom resources part of your trusted computing base?
+    pause: 6
+  - slide: answer
+    heading: "Privileged CNI agents are TCB"
+    bullets:
+      - "cilium-agent needs host networking and privileged caps"
+      - "Pin versions; restrict who can exec into agent pods"
+      - "RBAC create/update on CNP, CCNP, CiliumEndpoints to platform teams only"
+      - "Encryption ≠ authorization: WireGuard plus policy"
+    say: >
+      Because the agent runs with host networking and privileged capabilities, and the policy resources decide who can talk to your model endpoints.
+      Pin agent versions and restrict who can exec into agent pods.
+      Limit create and update on Cilium network policies, clusterwide policies and Cilium endpoints to platform teams, and review a clusterwide policy as carefully as a ClusterRole.
+      And remember: encryption without policy is confidentiality without authorization. WireGuard is not an allowlist.
+      Alert in Hubble on unexpected forwarded flows to model ports.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "CNI is ADD/DEL/CHECK plus IPAM"
+      - "iptables is a rule compiler; eBPF LB is a map lookup"
+      - "Cilium policies identities, not forever-IPs"
+      - "Hubble drop reason before opening the firewall"
+      - "Encryption without policy is confidentiality without authorization"
+    say: >
+      Soundbites.
+      CNI is add, delete, check, plus IPAM. Brands are implementations.
+      kube-proxy iptables is a rule compiler, and eBPF load balancing is a map lookup.
+      Cilium policies identities, not forever IPs.
+      Check the Hubble drop reason before opening the firewall.
+      And encryption without policy is confidentiality without authorization.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Walk CNI ADD on a new pod, and say what breaks when the IP pool is empty."
+    hint: "kubelet invokes the plugin; IPAM supplies the address."
+    answer: |
+      kubelet invokes the configured plugin with **ADD**: create the veth / move the link, assign an IP from IPAM, and write routes and DNS. **DEL** tears it down, and **CHECK** can verify the setup. If the pool (cluster-pool, ENI IPs, subnet) is empty, pods stay Pending even though there's free CPU/RAM.
+  - q: "What is a Cilium security identity, and why is it better than 'allow this pod IP'?"
+    hint: "What churns, and what's stable?"
+    answer: |
+      Labels resolve to a numeric **security identity**. Endpoints (pods) carry it, and BPF **policy maps** allow or deny by identity. IPs churn, but identities are stable for a label set, so policy survives rolling deploys. A **CiliumEndpoint** holds the per-pod datapath state: identity, IPs, and policy status.
+  - q: "A Service works on the pod IP but fails on the ClusterIP. Where do you look?"
+    hint: "Service translation lives in kube-proxy or BPF LB maps."
+    answer: |
+      Stale kube-proxy rules, a partial kube-proxy-replacement, or a BPF LB map issue. Run `cilium bpf lb list`, confirm the replacement mode, and check whether a kube-proxy DaemonSet is still running.
+  - q: "Intermittent east-west timeouts, and encrypted flows fail with large payloads. What's the common theme?"
+    hint: "Overhead and packet size."
+    answer: |
+      **MTU.** Overlay or WireGuard/IPsec overhead reduces the effective MTU. Clamp MTU/MSS, lower the MTU, use path MTU discovery, and validate with large payloads. Also check for conntrack full and asymmetric routing. Native routing vs overlay is an MTU and cloud-route decision, not a religion.
+  - q: "NodePort or hostPort traffic blackholes. What do you check first?"
+    hint: "externalTrafficPolicy."
+    answer: |
+      `externalTrafficPolicy: Local` on nodes without local ready pods, or a port conflict. Use policy Cluster or fix readiness, and avoid hostPort for density.
+  - q: "Which CNI SLIs matter, and which ones don't?"
+    hint: "Not agent restarts."
+    answer: |
+      - **Unexpected drops:** `cilium_drop_count_total` by reason. Exclude intended policy denials, and count CT-full, map-insertion and no-route drops as bad.
+      - **eBPF map pressure:** `cilium_bpf_map_pressure`. Near 1.0 on the CT or NAT map means new connections are about to fail.
+      - **Node-to-node health:** `cilium_node_health_connectivity_status` and latency.
+
+      Example SLOs (examples only): 99.99% of inter-node probe connections succeed per 5 minutes, and map pressure stays under 0.9 for 99.9% of the time. Page on connectivity loss across many nodes after an agent upgrade.
+quiz:
+  - kind: mc
+    q: "Pods fail with `FailedCreatePodSandBox` / CNI timeout. Most likely cause?"
+    options: ["IPAM exhausted", "Broken /etc/cni/net.d, agent CrashLoop, or disk full", "Wrong PriorityClass", "WAF rule"]
+    answer: 1
+    explain: "Fix the conflist, run `cilium status`, and drain/replace the node."
+  - kind: mc
+    q: "Node CPU is pegged in softirq / iptables during heavy Endpoint churn. Best fix?"
+    options: ["Add more nodes", "IPVS or Cilium kube-proxy-replacement, and reduce ClusterIP sprawl", "Disable conntrack", "Lower MTU"]
+    answer: 1
+    explain: "\"kube-proxy iptables is a rule compiler; eBPF LB is a map lookup.\""
+  - kind: mc
+    q: "Hubble shows no flows at all. Likely cause?"
+    options: ["Hubble not enabled, relay down, or over-filtered namespace", "Policy denies everything", "MTU", "IPAM"]
+    answer: 0
+    explain: "Enable Hubble, port-forward the relay, and observe without over-filtering."
+  - kind: scenario
+    q: "After an upgrade, policy starts dropping legitimate traffic. How do you investigate?"
+    answer: |
+      Suspect an **identity change** (label renames) or a CCNP conflict. Diff the identities, roll policy out in stages, and read the Hubble **drop reason** before opening anything up.
+  - kind: scenario
+    q: "`cilium_bpf_map_pressure` on the CT map is trending toward 1.0. What happens next, and what do you do?"
+    answer: |
+      New connections are about to fail (CT map exhaustion). Ticket it as soon as pressure trends up: raise the CT limits and find the source of the connection churn. The lesson flags CT map exhaustion as a failure signal.
+  - kind: capacity
+    q: "Example SLO: map pressure stays under 0.9 for 99.9% of the time. Over a 28-day window, about how long can a map be above 0.9 before you breach?"
+    answer: |
+      28 × 24 × 60 = 40,320 minutes, and 0.1% of that ≈ **40 minutes**. That's a tight budget, so the alert is a ticket on a rising trend, not a wait for the breach.
+  - kind: security
+    q: "Who should be able to create or update `ciliumclusterwidenetworkpolicies`, and why?"
+    answer: |
+      **Only platform teams.** A CCNP can open or close traffic cluster-wide, so review it as carefully as a ClusterRole. The same goes for `ciliumnetworkpolicies` and `ciliumendpoints`. The agent is privileged TCB: pin versions and restrict exec.
+  - kind: security
+    q: "Nodes are multi-tenant, so you enable WireGuard. Is east-west to model endpoints now secure?"
+    answer: |
+      No. **Encryption ≠ authorization.** You still need identity-aware default-deny policy (CNP/CCNP) to model ports, explicit DNS egress, and Hubble alerts on unexpected FORWARDED flows to model ports.
+explain_back:
+  prompt: "Why does kube-proxy iptables hurt at scale, and what does Cilium put in BPF maps instead?"
+  answer: |
+    "kube-proxy in iptables mode compiles Services into rule chains. At hyperscale Service and Endpoint counts, every Endpoint update rewrites chains, conntrack swells, and you see node CPU pegged in softirq: a control-plane and node CPU tax. Cilium's kube-proxy replacement implements ClusterIP and NodePort in eBPF. Backends sit in BPF LB maps, so translation is a map lookup with fewer netfilter crossings, and policy lives in BPF maps keyed by security identity rather than IP.
+
+    I'd roll it out in stages and validate NodePort, health checks, and LB integration, then watch drop reasons, map pressure, and node-health connectivity as the SLIs. When something's dropped, I read the Hubble drop reason before opening a firewall."

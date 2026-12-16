@@ -1,0 +1,214 @@
+---
+title: "08 — Cluster networking: CNI, Cilium, eBPF fundamentals (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 08 — Cluster networking: CNI, Cilium, eBPF fundamentals
+
+*Socratic companion to [Lesson 8 — Cluster networking: CNI, Cilium, eBPF fundamentals](/lessons/08-cni-cilium-ebpf). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:07)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/08-cni-cilium-ebpf-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-08-cni-cilium-ebpf.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/08-cni-cilium-ebpf.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-08-cni-cilium-ebpf.mp4) (4.0 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Walk CNI ADD on a new pod, and say what breaks when the IP pool is empty.
+
+<details>
+<summary>Hint</summary>
+
+kubelet invokes the plugin; IPAM supplies the address.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+kubelet invokes the configured plugin with **ADD**: create the veth / move the link, assign an IP from IPAM, and write routes and DNS. **DEL** tears it down, and **CHECK** can verify the setup. If the pool (cluster-pool, ENI IPs, subnet) is empty, pods stay Pending even though there's free CPU/RAM.
+
+</details>
+
+### Q2. What is a Cilium security identity, and why is it better than 'allow this pod IP'?
+
+<details>
+<summary>Hint</summary>
+
+What churns, and what's stable?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Labels resolve to a numeric **security identity**. Endpoints (pods) carry it, and BPF **policy maps** allow or deny by identity. IPs churn, but identities are stable for a label set, so policy survives rolling deploys. A **CiliumEndpoint** holds the per-pod datapath state: identity, IPs, and policy status.
+
+</details>
+
+### Q3. A Service works on the pod IP but fails on the ClusterIP. Where do you look?
+
+<details>
+<summary>Hint</summary>
+
+Service translation lives in kube-proxy or BPF LB maps.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Stale kube-proxy rules, a partial kube-proxy-replacement, or a BPF LB map issue. Run `cilium bpf lb list`, confirm the replacement mode, and check whether a kube-proxy DaemonSet is still running.
+
+</details>
+
+### Q4. Intermittent east-west timeouts, and encrypted flows fail with large payloads. What's the common theme?
+
+<details>
+<summary>Hint</summary>
+
+Overhead and packet size.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+**MTU.** Overlay or WireGuard/IPsec overhead reduces the effective MTU. Clamp MTU/MSS, lower the MTU, use path MTU discovery, and validate with large payloads. Also check for conntrack full and asymmetric routing. Native routing vs overlay is an MTU and cloud-route decision, not a religion.
+
+</details>
+
+### Q5. NodePort or hostPort traffic blackholes. What do you check first?
+
+<details>
+<summary>Hint</summary>
+
+externalTrafficPolicy.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+`externalTrafficPolicy: Local` on nodes without local ready pods, or a port conflict. Use policy Cluster or fix readiness, and avoid hostPort for density.
+
+</details>
+
+### Q6. Which CNI SLIs matter, and which ones don't?
+
+<details>
+<summary>Hint</summary>
+
+Not agent restarts.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Unexpected drops:** `cilium_drop_count_total` by reason. Exclude intended policy denials, and count CT-full, map-insertion and no-route drops as bad.
+- **eBPF map pressure:** `cilium_bpf_map_pressure`. Near 1.0 on the CT or NAT map means new connections are about to fail.
+- **Node-to-node health:** `cilium_node_health_connectivity_status` and latency.
+
+Example SLOs (examples only): 99.99% of inter-node probe connections succeed per 5 minutes, and map pressure stays under 0.9 for 99.9% of the time. Page on connectivity loss across many nodes after an agent upgrade.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="Pods fail with `FailedCreatePodSandBox` / CNI timeout. Most likely cause?" options={["IPAM exhausted", "Broken /etc/cni/net.d, agent CrashLoop, or disk full", "Wrong PriorityClass", "WAF rule"]} answer={1}>
+
+Fix the conflist, run `cilium status`, and drain/replace the node.
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="Node CPU is pegged in softirq / iptables during heavy Endpoint churn. Best fix?" options={["Add more nodes", "IPVS or Cilium kube-proxy-replacement, and reduce ClusterIP sprawl", "Disable conntrack", "Lower MTU"]} answer={1}>
+
+"kube-proxy iptables is a rule compiler; eBPF LB is a map lookup."
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="Hubble shows no flows at all. Likely cause?" options={["Hubble not enabled, relay down, or over-filtered namespace", "Policy denies everything", "MTU", "IPAM"]} answer={0}>
+
+Enable Hubble, port-forward the relay, and observe without over-filtering.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** After an upgrade, policy starts dropping legitimate traffic. How do you investigate?
+
+<details>
+<summary>Show answer</summary>
+
+Suspect an **identity change** (label renames) or a CCNP conflict. Diff the identities, roll policy out in stages, and read the Hubble **drop reason** before opening anything up.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** `cilium_bpf_map_pressure` on the CT map is trending toward 1.0. What happens next, and what do you do?
+
+<details>
+<summary>Show answer</summary>
+
+New connections are about to fail (CT map exhaustion). Ticket it as soon as pressure trends up: raise the CT limits and find the source of the connection churn. The lesson flags CT map exhaustion as a failure signal.
+
+</details>
+
+**6. Capacity math.** Example SLO: map pressure stays under 0.9 for 99.9% of the time. Over a 28-day window, about how long can a map be above 0.9 before you breach?
+
+<details>
+<summary>Show answer</summary>
+
+28 × 24 × 60 = 40,320 minutes, and 0.1% of that ≈ **40 minutes**. That's a tight budget, so the alert is a ticket on a rising trend, not a wait for the breach.
+
+</details>
+
+**7. Security.** Who should be able to create or update `ciliumclusterwidenetworkpolicies`, and why?
+
+<details>
+<summary>Show answer</summary>
+
+**Only platform teams.** A CCNP can open or close traffic cluster-wide, so review it as carefully as a ClusterRole. The same goes for `ciliumnetworkpolicies` and `ciliumendpoints`. The agent is privileged TCB: pin versions and restrict exec.
+
+</details>
+
+**8. Security.** Nodes are multi-tenant, so you enable WireGuard. Is east-west to model endpoints now secure?
+
+<details>
+<summary>Show answer</summary>
+
+No. **Encryption ≠ authorization.** You still need identity-aware default-deny policy (CNP/CCNP) to model ports, explicit DNS egress, and Hubble alerts on unexpected FORWARDED flows to model ports.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Why does kube-proxy iptables hurt at scale, and what does Cilium put in BPF maps instead?
+
+<details>
+<summary>Model answer</summary>
+
+"kube-proxy in iptables mode compiles Services into rule chains. At hyperscale Service and Endpoint counts, every Endpoint update rewrites chains, conntrack swells, and you see node CPU pegged in softirq: a control-plane and node CPU tax. Cilium's kube-proxy replacement implements ClusterIP and NodePort in eBPF. Backends sit in BPF LB maps, so translation is a map lookup with fewer netfilter crossings, and policy lives in BPF maps keyed by security identity rather than IP.
+
+I'd roll it out in stages and validate NodePort, health checks, and LB integration, then watch drop reasons, map pressure, and node-health connectivity as the SLIs. When something's dropped, I read the Hubble drop reason before opening a firewall."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 8 — Cluster networking: CNI, Cilium, eBPF fundamentals](/lessons/08-cni-cilium-ebpf)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/08-cni-cilium-ebpf.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

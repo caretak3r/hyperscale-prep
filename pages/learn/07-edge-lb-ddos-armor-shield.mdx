@@ -1,0 +1,218 @@
+---
+title: "07 — Edge load balancing & DDoS (Cloud Armor / AWS Shield) (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 07 — Edge load balancing & DDoS (Cloud Armor / AWS Shield)
+
+*Socratic companion to [Lesson 7 — Edge load balancing & DDoS (Cloud Armor / AWS Shield)](/lessons/07-edge-lb-ddos-armor-shield). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:34)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/07-edge-lb-ddos-armor-shield-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-07-edge-lb-ddos-armor-shield.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/07-edge-lb-ddos-armor-shield.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-07-edge-lb-ddos-armor-shield.mp4) (3.6 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Match each traffic job to its front door.
+
+<details>
+<summary>Hint</summary>
+
+Think in jobs, not logos.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Cacheable HTTP(S):** CDN (CloudFront / Cloud CDN / Fastly / Cloudflare), terminating TLS near users and caching GETs.
+- **Non-cacheable HTTP(S) APIs:** still often a CDN or global HTTPS LB in front of a regional ALB, for anycast plus a WAF attachment point.
+- **TCP/UDP, static anycast IPs, multi-region failover without HTTP semantics:** Global Accelerator (or equivalent L4 anycast), with ALB/NLB/EIP endpoints across regions.
+
+</details>
+
+### Q2. What does Shield Standard give you, and what doesn't it fix?
+
+<details>
+<summary>Hint</summary>
+
+Compare Standard with Advanced.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+**Shield Standard** is always-on L3/L4 protection at no cost on CloudFront, Route 53, GA, ELB, and EIPs. It doesn't give you L7 protection, visibility, SRT, cost protection, or health-based detection; those come with **Shield Advanced**, with L7 auto-mitigation via WAF. It's also not infinite: an NLB/EIP under a UDP flood with an amplifying app protocol still needs GA + Shield Advanced and protocol hardening.
+
+</details>
+
+### Q3. Where should each kind of bad packet die?
+
+<details>
+<summary>Hint</summary>
+
+Follow 'where should this packet die?'
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **UDP/SYN/ICMP floods:** edge L3/L4 scrubbing (Shield Standard / GFE).
+- **HTTP flood / bot with a known signature:** WAF / Cloud Armor static rules.
+- **Unknown signature:** adaptive / auto L7 mitigation, count mode first.
+- **Normal users:** CDN cache if cacheable, otherwise global LB / GA, then the regional ALB.
+
+</details>
+
+### Q4. A Cloud Armor policy is 'attached' but isn't enforcing. How do you debug it?
+
+<details>
+<summary>Hint</summary>
+
+Follow the request through GCP LB objects.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+It's attached to the wrong backend service, or one that isn't on the live URL map path. Trace **URL map → backend service → security policy**.
+
+</details>
+
+### Q5. Global Accelerator is healthy, but users in one country fail. What do you check?
+
+<details>
+<summary>Hint</summary>
+
+Endpoint groups.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+GA endpoint groups: endpoint weights and the traffic dial, a regional outage, and blocked ports. Run dual-region active, and make the health-check path realistic.
+
+</details>
+
+### Q6. Which edge SLIs separate real failures from attack traffic?
+
+<details>
+<summary>Hint</summary>
+
+Whose fault is an ELB-generated 5xx?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Availability:** (`HTTPCode_ELB_5XX_Count` + `HTTPCode_Target_5XX_Count`) ÷ `RequestCount`. An ELB-generated 5xx is your fault even when every target is healthy.
+- **Latency:** `TargetResponseTime`. For streaming LLM responses that's time-to-headers, not TTFT, so pair it with router TTFT.
+- **Attack state:** Shield `DDoSDetected` and related metrics, used to annotate the SLO and apply exclusions, not to page by themselves.
+- **False-positive blocks:** legitimate requests blocked by the WAF (a custom pipeline). Blocking a paying customer is an availability failure.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="Which product anycasts TCP/UDP to endpoints across regions without HTTP semantics?" options={["CloudFront", "Global Accelerator", "AWS WAF", "Route 53 alone"]} answer={1}>
+
+"CloudFront caches; Global Accelerator anycasts TCP/UDP."
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="Legitimate users get 403s after someone 'tuned the WAF'. What practice prevents this?" options={["Disable bot control", "Ship rules in count mode first, check sampled requests, stage rollouts", "Use Shield Standard", "Raise ALB capacity"]} answer={1}>
+
+Rules that are too broad (geo/IP blocks, bot false positives) should ship in count mode first. "Count mode is how you avoid paging yourself."
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="Shield Advanced stays silent while the app dies. Why?" options={["No health-check association; detection is volume-only", "WAF in count mode", "Too many endpoints", "TLS re-encryption"]} answer={0}>
+
+Attach Route 53 health checks, and alert on unhealthy plus a traffic delta. Health checks turn DDoS telemetry into availability telemetry.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Mid-attack, your bill spikes even though nothing 'breached'. What's happening, and what do you change?
+
+<details>
+<summary>Show answer</summary>
+
+Autoscaling and egress are **absorbing junk at the origin**. Keep junk at the edge (anycast + scrubbing + WAF rate limits), use Shield Advanced cost protection, and cache or serve static content wherever possible.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** An NLB/EIP is under a UDP flood, and the team says 'but Shield Standard covers us'. What's your response?
+
+<details>
+<summary>Show answer</summary>
+
+Shield Standard isn't infinite, and an amplifying app protocol makes it worse. Front it with **Global Accelerator + Shield Advanced**, harden the protocol, and avoid running open amplifiers.
+
+</details>
+
+**6. Capacity math.** Example SLO: 99.95% of valid requests not failed by the edge over 28 days. If you serve 10,000,000 valid requests in the window, how many edge failures fit in the budget? Do WAF false positives count?
+
+<details>
+<summary>Show answer</summary>
+
+10,000,000 × 0.05% = **5,000** failed valid requests. Yes, blocking a legitimate (paying) request counts as an availability failure, which is why the lesson also tracks under 0.01% of known-good synthetic requests blocked by WAF. Attack traffic is annotated and excluded, not counted.
+
+</details>
+
+**7. Security.** Name four controls that make the edge real defense rather than 'Shield theater'.
+
+<details>
+<summary>Show answer</summary>
+
+Any four of: **origin lock-down** (only from edge: OAC/OAI, SG prefix lists, private LB), **WAF count-then-block**, **TLS everywhere** (re-encrypt to origin when policy requires), **authn at the edge for models** (API keys / JWT / mTLS), and **rate limits on inference APIs** (per-IP / per-token).
+
+</details>
+
+**8. Security.** Why is an unauthenticated public inference endpoint dangerous beyond cost?
+
+<details>
+<summary>Show answer</summary>
+
+Scrapers can **exfiltrate the model through inference** and steal GPU capacity. Model endpoints are high-value targets: keep origins private, authenticate at the edge, and rate-limit tokens.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> CloudFront looks fine but the ALB is drowning. Walk it, then describe the edge you'd build.
+
+<details>
+<summary>Model answer</summary>
+
+"If the edge is quiet and the origin is drowning, traffic is bypassing the edge: the ALB's own DNS name, an old EIP, or a hardcoded endpoint. I force anycast entry, rotate the endpoints, and lock the origin to accept only edge traffic through OAC, SG prefix lists, or a private LB.
+
+The edge I'd build is layered. DNS points at an anycast front door: CloudFront for cacheable traffic, a global HTTPS LB or Global Accelerator for APIs and L4. Shield scrubbing kills L3/L4 floods, and WAF or Cloud Armor adds rate limits and adaptive L7 mitigation, with new rules always shipped in count mode first. Health checks attach to Shield so impact is visible. For model APIs, it's authn at the edge and per-token rate limits, never a naked public ALB on GPUs."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 7 — Edge load balancing & DDoS (Cloud Armor / AWS Shield)](/lessons/07-edge-lb-ddos-armor-shield)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/07-edge-lb-ddos-armor-shield.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

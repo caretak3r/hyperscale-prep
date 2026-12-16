@@ -1,0 +1,224 @@
+---
+title: "06 — Cloud Interconnect / Direct Connect, Cloud NAT, BGP & route control (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 06 — Cloud Interconnect / Direct Connect, Cloud NAT, BGP & route control
+
+*Socratic companion to [Lesson 6 — Cloud Interconnect / Direct Connect, Cloud NAT, BGP & route control](/lessons/06-cloud-interconnect-nat-bgp). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:56)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/06-cloud-interconnect-nat-bgp-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-06-cloud-interconnect-nat-bgp.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/06-cloud-interconnect-nat-bgp.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-06-cloud-interconnect-nat-bgp.mp4) (3.9 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Name the four layers of dedicated connectivity, independent of the cloud vendor.
+
+<details>
+<summary>Hint</summary>
+
+Physical, virtual, routing, policy.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+1. **Physical / partner:** a port at a colo, or a partner handing you a VLAN.
+2. **Virtual interface / attachment:** private VIF (AWS), VLAN attach (GCP), circuit + peering (Azure).
+3. **Routing domain:** a BGP session into TGW / Direct Connect Gateway / Cloud Router / Virtual WAN hub.
+4. **Propagation policy:** which prefixes you advertise and accept (prefix-lists, AS-path filters, MED / local-pref).
+
+</details>
+
+### Q2. What are your habits for ASNs, advertised prefixes and accepted prefixes?
+
+<details>
+<summary>Hint</summary>
+
+BGP knobs table.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **ASN:** a private ASN (64512–65534) per domain, documented.
+- **Advertise aggregates** (e.g. `10.10.0.0/15`), not every /24.
+- **Accept carefully:** a prefix-list denies `0.0.0.0/0` from corp unless it's intentional.
+- **Local preference / MED** choose primary vs backup.
+
+</details>
+
+### Q3. How should traffic leave a cell? Walk the decision tree.
+
+<details>
+<summary>Hint</summary>
+
+It depends on the destination.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **On-prem RFC1918:** DX / Interconnect / ExpressRoute via hub BGP, with VPN as backup only.
+- **Another VPC / cell:** the TGW / Cloud Router path (Lesson 5).
+- **SaaS / registry / public API:** high-volume with a stable endpoint → Private Link / PSC. Otherwise → Cloud NAT / NAT GW.
+- **User-facing edge:** IGW / LB / CDN (next lesson).
+
+</details>
+
+### Q4. Pods time out to an on-prem API, but `curl https://example.com` works. Where do you look first?
+
+<details>
+<summary>Hint</summary>
+
+The internet path is NAT; the on-prem path is the hub.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The internet working proves NAT, not the hybrid path. Check **BGP peer status**, whether the corp prefix is **propagated** into the right TGW route table, and the attachment association. If it works from a bastion but not from pods, the **pod CIDR isn't advertised or allowed on the corp firewall**: advertise pod + node aggregates and update the corp ACL.
+
+</details>
+
+### Q5. Why run one NAT gateway per AZ?
+
+<details>
+<summary>Hint</summary>
+
+Cost and coupling.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Cross-AZ NAT adds cost and **failure coupling**: one AZ's NAT outage takes down egress for another AZ. Give each AZ's private subnets their own NAT GW, and scale NAT IPs/ports for pod density.
+
+</details>
+
+### Q6. Which SLIs would you own for hybrid paths, and how do you read them?
+
+<details>
+<summary>Hint</summary>
+
+Session state and egress success, not link lights.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **BGP session up:** GCP `router.googleapis.com/bgp/session_up`; AWS DX `ConnectionState`.
+- **Link health:** the Interconnect link operational metric and attachment capacity.
+- **NAT egress success:** GCP `nat_allocation_failed`; AWS `ErrorPortAllocation` and `PacketsDropCount`.
+- **Route health:** `received_routes_count` against the expected prefix count. A sudden drop means withdrawn routes.
+
+Example SLOs (examples only): 99.95% of 5-minute windows with at least one healthy BGP session per region pair, and under 0.01% of NAT connections failing on port allocation.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="What is NAT for in this design?" options={["Reaching on-prem", "Internet egress from private subnets", "A security boundary", "Cross-cell routing"]} answer={1}>
+
+"NAT is for Internet egress, it is not how you reach the mothership." On-prem stays on DX/Interconnect/VPN, and NAT is not a firewall.
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="A new cell can't reach on-prem, but older cells can. Most likely cause?" options={["NAT port exhaustion", "The cell is attached to the nonprod TGW route table", "BFD disabled", "MACsec off"]} answer={1}>
+
+Fix the route-table association and encode the matrix in Terraform.
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="A failover from DX to VPN took 15+ minutes. What does the lesson blame?" options={["NAT IPs", "No BFD / long BGP timers, plus a human ticket", "Overlapping CIDRs", "Peering limits"]} answer={1}>
+
+Tune timers carefully, document the RTO, and rehearse cutover.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** SYN packets go out but connections hang, and you suspect an asymmetric path. What's the fix?
+
+<details>
+<summary>Show answer</summary>
+
+The return path goes through a different firewall or hits uRPF. Use a **symmetric routing policy** and the same hub route table in both directions, and disable strict uRPF only where policy requires. Asymmetry also means **bypassed inspection**.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** On-prem and a cloud cell both use `10.10.0.0/16`. What are your options?
+
+<details>
+<summary>Show answer</summary>
+
+This is an IPAM failure across orgs. Put a **NAT/proxy boundary** in place or **renumber**, and never dual-advertise the overlap.
+
+</details>
+
+**6. Capacity math.** Example SLO: under 0.01% of NAT connections fail on port allocation. If a region makes 1,000,000 NAT connections in a window, how many port-allocation failures fit in the budget? What do you do when you're over?
+
+<details>
+<summary>Show answer</summary>
+
+1,000,000 × 0.01% = **100** failures. When you're over, add NAT IPs, run NAT per AZ, cut SNAT churn, and move registry pulls to Private Link so NAT leaves the hot path.
+
+</details>
+
+**7. Security.** Is NAT a security boundary? What do you use instead?
+
+<details>
+<summary>Show answer</summary>
+
+No. **NAT hides source IPs; it doesn't authenticate or authorize.** Use Private Link plus IAM for sensitive services, prefix-list hygiene for routing, and MACsec / a VPN overlay / app TLS when compliance requires encryption in transit over DX.
+
+</details>
+
+**8. Security.** Checkpoints and training data cross the DX boundary. What controls apply?
+
+<details>
+<summary>Show answer</summary>
+
+The same prefix filters as any PCI path on corp ↔ cloud routes that can reach weight buckets or data lakes. Use Private Link for artifact registries instead of hairpinning through NAT, and **encrypt the hybrid hops** when checkpoints cross DX.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Pods time out to an on-prem API, but internet egress works. Where do you look, and what's the design you'd defend?
+
+<details>
+<summary>Model answer</summary>
+
+"Internet working only proves NAT, which isn't the on-prem path. I check the hub: is the BGP session up, is the corp prefix received and propagated into the route table the cell's attachment is associated with, and is the cell on the right (prod) route table? If a bastion works but pods don't, the pod CIDR isn't advertised or isn't allowed on the corp firewall, so I advertise pod and node aggregates.
+
+The design I defend: DX or Interconnect is just an attachment to the TGW or Cloud Router hub. BGP is the control plane, with aggregates advertised, defaults filtered, and local-pref making DX primary and VPN backup, with failover actually rehearsed. NAT is only for internet egress, one per AZ, and high-volume registry pulls go over Private Link."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 6 — Cloud Interconnect / Direct Connect, Cloud NAT, BGP & route control](/lessons/06-cloud-interconnect-nat-bgp)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/06-cloud-interconnect-nat-bgp.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

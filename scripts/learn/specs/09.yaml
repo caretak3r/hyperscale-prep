@@ -1,0 +1,186 @@
+lesson: 9
+title: "NetworkPolicy, multi-NIC, sFlow"
+derived:
+  - value: "500"
+    why: "illustrative flow of 500 packets, sampled at 1:1000 → 0.5 expected samples"
+  - value: "0.5"
+    why: "500 ÷ 1000"
+  - value: "2,000"
+    why: "illustrative fleet of 2,000 RDMA-capable nodes"
+  - value: "2"
+    why: "2,000 × (1 − 99.9%)"
+  - value: "0.1%"
+    why: "1 − 99.9%"
+video:
+  - slide: title
+    heading: "NetworkPolicy, multi-NIC, sFlow"
+    sub: "A Socratic walkthrough of Lesson 9"
+    say: >
+      Welcome to Lesson 9: the policy story operators get wrong under pressure, why GPU nodes with multiple NICs punch holes in it, and when fabric sampling beats Hubble.
+      Four questions, each with a pause. Answer out loud before I do.
+  - slide: question
+    q: "No NetworkPolicy selects a pod. What can talk to it? And what does an empty podSelector select?"
+    say: >
+      First question. If no NetworkPolicy selects a pod, what can talk to it?
+      And what does an empty pod selector select?
+    pause: 6
+  - slide: answer
+    heading: "Default-allow until a policy selects you"
+    bullets:
+      - "NetworkPolicy is additive allow on selected pods"
+      - "Unselected pod = unrestricted; 'we have policies somewhere' isn't a posture"
+      - "podSelector: {} selects every pod in the namespace"
+      - "Policies selecting the same pod union their allows; start from deny-all"
+    say: >
+      Anything can. Kubernetes NetworkPolicy is additive allow on the pods it selects. If no policy selects a pod, that pod is unrestricted.
+      So we have NetworkPolicies somewhere in the cluster is not a security posture.
+      An empty pod selector selects every pod in the namespace, which is exactly how you write a default deny, and exactly how you lock the wrong namespace by accident.
+      And when several policies select the same pod, their allows union together. You can't subtract with a later policy. That's why default deny has to be the base.
+  - slide: diagram
+    heading: "The map: policy plane, dual-NIC, fabric samples"
+    caption: "Policy binds to eth0 · Multus/SR-IOV secondary plane for RDMA · Hubble + sFlow observability"
+    say: >
+      Here's the map. On top, the policy plane: Kubernetes NetworkPolicy, Cilium policy, and admin and baseline cluster policies.
+      They bind to the primary path, eth zero, where apps and inference live.
+      Multus and SR-IOV hang a second plane, eth one or net one, for RDMA and NCCL, and that plane often has no NetworkPolicy at all.
+      At the bottom, two kinds of observability: Hubble with identity and drop reason, and sFlow sampled at the top-of-rack switch, feeding a secured collector.
+  - slide: question
+    q: "You roll out default-deny egress and every Service name stops resolving. What happened?"
+    say: >
+      Second question. You roll out a default deny for egress, and suddenly every Service name stops resolving.
+      What happened?
+    pause: 6
+  - slide: answer
+    heading: "Egress deny without DNS is a self-inflicted outage"
+    bullets:
+      - "Default-deny egress blocked kube-dns"
+      - "Carve out kube-dns:53 over UDP and TCP; retest nslookup"
+      - "Watch CoreDNS SERVFAIL and client timeouts after rollout"
+      - "Gate: 100% of required paths pass probes after any policy change"
+    say: >
+      The deny blocked DNS. Egress deny without a DNS carve-out is a self-inflicted outage, not a security win.
+      Allow kube-dns on port 53, over both UDP and TCP, then retest with nslookup.
+      As an SRE, watch CoreDNS SERVFAIL responses and client timeouts right after any default deny rollout.
+      The lesson's example SLO makes it a gate: every required path must pass its probe after any policy change, checked in CI and in canary. A deny on a path that's supposed to be allowed is an availability event.
+  - slide: question
+    q: "NetworkPolicy denies a GPU pod's ClusterIP traffic, yet it still reaches a neighbor over RDMA. How?"
+    say: >
+      Third question. NetworkPolicy denies a GPU pod's traffic on the ClusterIP path, yet it still reaches its neighbor over RDMA.
+      How?
+    pause: 7
+  - slide: answer
+    heading: "RDMA is a separate trust boundary"
+    bullets:
+      - "Multus secondary NICs often skip NetworkPolicy"
+      - "Isolate the RDMA plane: VLAN/VRF, VF ACLs, fabric ACLs"
+      - "No secrets, cluster credentials or IMDS listeners on net1"
+      - "Pin default route on eth0; jumbo MTU only on the RDMA plane"
+    say: >
+      Because policy only applies to the primary CNI path. Multus secondary NICs often skip NetworkPolicy completely.
+      So treat the RDMA plane as a separate trust boundary: VLANs or VRFs, VF ACLs, and fabric ACLs. Don't bind sensitive listeners, cluster credentials or metadata endpoints on that plane.
+      Two more footguns. Pin the default route on eth zero, because dual default routes give you asymmetric timeouts.
+      And keep jumbo frames on the RDMA plane only. The Kubernetes plane is often 1500 while RoCE is often 9000, so don't unify MTU blindly.
+  - slide: question
+    q: "When do you reach for sFlow at the TOR instead of Hubble, and why are flow collectors sensitive?"
+    say: >
+      Last question. When do you reach for sFlow at the top-of-rack switch instead of Hubble? And why is a flow collector a security boundary?
+    pause: 7
+  - slide: answer
+    heading: "Use both, and guard the collector"
+    bullets:
+      - "Hubble: per-flow pod identity, verdict and drop reason"
+      - "sFlow: sampled IPs + counters at the fabric; no K8s identity"
+      - "Underlay or secondary-NIC traffic never hits the pod netns, so Hubble is quiet"
+      - "Collectors: mTLS + ACL, short retention, treat like audit logs"
+    say: >
+      Hubble tells you identity and drop reason, so it replaces guessing which policy dropped you.
+      sFlow samples IP tuples and counters at the fabric. It's cheap at top-of-rack scale and great for capacity and DDoS trends, but it has no Kubernetes identity and doesn't see every flow.
+      Reach for sFlow when traffic never touched the pod network namespace, like the underlay or the secondary NIC. That's when Hubble goes quiet during a top-of-rack meltdown.
+      And treat flow collectors like audit systems. Flow logs reveal topology and can carry PII, so put collectors behind mutual TLS and ACLs, keep retention short, and never in a public bucket.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Default-allow until a policy selects you"
+      - "Egress deny without DNS is a self-inflicted outage"
+      - "hostNetwork bypasses NetworkPolicy: DaemonSets are TCB"
+      - "Multus secondary NICs often skip NetworkPolicy"
+      - "sFlow samples IPs; Hubble explains identity: use both"
+    say: >
+      Soundbites.
+      Default allow until a policy selects you.
+      Egress deny without DNS is a self-inflicted outage.
+      hostNetwork bypasses NetworkPolicy, so DaemonSets are trusted computing base.
+      Multus secondary NICs often skip NetworkPolicy, so RDMA is a separate trust boundary.
+      And sFlow samples IPs at the fabric, Hubble explains identity and drop reason. Use both.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Write out the default-deny pattern for a sensitive namespace in words."
+    hint: "Select everything, allow nothing, then carve out."
+    answer: |
+      A policy that selects all pods (`podSelector: {}`) with **empty** ingress/egress, or an explicit deny-all, in **both directions** when you mean it. Then add separate allow policies: a DNS carve-out to kube-dns:53 UDP/TCP, the ingress gateway or known clients, and required egress. Prove it with Hubble DROPPED.
+  - q: "Why do platform teams need Admin/Baseline (or ClusterNetworkPolicy) tiers?"
+    hint: "What if a tenant writes an allow-all in their namespace?"
+    answer: |
+      With only namespaced NetworkPolicy, a **tenant can override the platform's deny**. Admin/Baseline tiers are platform guardrails that tenants shouldn't override. Restrict create/update/delete on all policy CRDs to platform break-glass roles, and use ANP **Pass** carefully.
+  - q: "Name the planes on a GPU node and the policy expectation for each."
+    hint: "Multi-NIC table."
+    answer: |
+      - **Management / K8s primary (eth0):** kubelet, ClusterIP, DNS. NetworkPolicy / Cilium CNP.
+      - **RDMA / RoCE / InfiniBand (eth1 / ib0 / SR-IOV VFs):** NCCL, GPUDirect, storage RDMA. Often **fabric ACL / VF isolation only**.
+      - **Optional storage / backup NIC:** snapshots, checkpoint pulls. Separate subnet + IAM.
+  - q: "A GPU job hangs on NCCL, but HTTP on the K8s network is fine. What do you check?"
+    hint: "The secondary plane."
+    answer: |
+      The secondary NIC: down, wrong VF, MTU, or an IPAM collision. Check the Multus annotation, the NAD, `ip addr` inside the pod, and the whereabouts allocations. Also check `node_infiniband_state_id` and the RDMA allocatable via `kube_node_status_allocatable`: if it drops to zero, the device plugin or NIC is gone.
+  - q: "Does NetworkPolicy apply to a hostNetwork DaemonSet?"
+    hint: "Where does its traffic originate?"
+    answer: |
+      No. **hostNetwork bypasses NetworkPolicy**, and that's expected. Isolate it with node firewalls and PSS, and limit privileged DaemonSets, because DaemonSets are TCB.
+  - q: "Your sFlow collector is either flooded or empty. What do you tune?"
+    hint: "Sampling rate and exporter reachability."
+    answer: |
+      The sample rate is too hot or too cold (e.g. 1:1000 at the TOR), or an ACL blocks exporters. Tune the rate, VRF-limit the exporters, and watch collector CPU. Track **pipeline freshness** (age of the newest sample per collector), because an empty flow dashboard isn't proof of zero traffic.
+quiz:
+  - kind: mc
+    q: "Two NetworkPolicies select the same pod: one allows HTTP from A, the other allows HTTPS from B. What's allowed?"
+    options: ["Only the newest policy", "The union: HTTP from A and HTTPS from B", "The intersection: nothing", "Everything"]
+    answer: 1
+    explain: "\"Policies that select the same pod union their allows; start from deny-all.\""
+  - kind: mc
+    q: "Policy YAML is applied but traffic still flows. Which is NOT on the lesson's list of causes?"
+    options: ["No default-deny", "Pod not selected", "CNI not enforcing NP", "Jumbo MTU on eth1"]
+    answer: 3
+    explain: "The causes are no default-deny, wrong namespace, pod not selected, or a CNI that doesn't enforce NP. Check with `kubectl describe np` and Hubble FORWARDED."
+  - kind: mc
+    q: "Asymmetric timeouts and failing return paths on a dual-NIC node. Most likely cause?"
+    options: ["Dual default routes / wrong source IP", "DNS carve-out missing", "sFlow too hot", "ANP Pass"]
+    answer: 0
+    explain: "Use policy routing and pin the default route via eth0."
+  - kind: scenario
+    q: "Hubble is quiet, but the TOR is melting down. What's going on, and what do you use?"
+    answer: |
+      The traffic **never hit a pod network namespace** (the underlay or the secondary NIC), so Hubble can't see it. Use fabric sFlow/IPFIX and check the Multus path.
+  - kind: scenario
+    q: "After a default-deny rollout, inference TTFT spikes in one namespace. Name two silent causes from the lesson."
+    answer: |
+      Missing allow rules on a path that's supposed to be open, including **egress deny blocking the weight bucket's VPC endpoint**, or a missing DNS carve-out. These are availability events: probe every required path and gate policy changes on 100% probe pass.
+  - kind: capacity
+    q: "The TOR samples at 1:1000. (a) A short, suspicious flow of 500 packets: how many samples do you expect? (b) Example SLO: 99.9% of RDMA-capable nodes have every NIC up. With 2,000 such nodes, how many may have a NIC down?"
+    answer: |
+      (a) 500 ÷ 1000 = **0.5** expected samples. sFlow may miss it entirely, which is why sFlow is for trends and capacity, and Hubble is for per-flow identity.
+
+      (b) 2,000 × 0.1% = **2** nodes.
+  - kind: security
+    q: "List the RDMA-plane controls a GPU fleet needs."
+    answer: |
+      Treat RDMA/RoCE as a **separate trust zone**: VF ACLs, VLAN/VRF, and fabric ACLs. Put no cluster credentials, Secrets, or IMDS listeners on that plane, bind no sensitive listeners on net1, and block casual RDMA access between tenants. Default-deny east-west to model namespaces on eth0 as well.
+  - kind: security
+    q: "Why are sFlow collectors and flow logs sensitive, and how do you protect them?"
+    answer: |
+      Flow data exposes **topology and carries PII risk**. Put collectors behind mTLS and network ACLs, keep retention short, never use public buckets, and treat flow logs like audit logs.
+explain_back:
+  prompt: "Why can a GPU pod still talk to a neighbor over RDMA after NetworkPolicy denies ClusterIP on eth0, and what do you do about it?"
+  answer: |
+    "NetworkPolicy binds to the primary CNI path, eth0. Multus and SR-IOV attach a second plane for RDMA and NCCL, and that plane often has no NetworkPolicy at all. So a deny on ClusterIP says nothing about the RDMA IP. I design the RDMA plane as its own trust boundary: VLAN or VRF separation, VF and fabric ACLs, no secrets, cluster credentials or metadata listeners bound there, and nothing sensitive listening on net1.
+
+    On eth0, I start from default-deny with a DNS carve-out, because policies only union allows, and platform Admin and Baseline tiers so tenants can't override it. I pin the default route to eth0 and keep jumbo MTU only on RDMA. For visibility, I use Hubble for identity and drop reasons and fabric sFlow for the underlay, with the collectors locked down like audit systems."

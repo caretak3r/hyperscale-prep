@@ -1,0 +1,214 @@
+---
+title: "09 — NetworkPolicy, multi-NIC, sFlow (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 09 — NetworkPolicy, multi-NIC, sFlow
+
+*Socratic companion to [Lesson 9 — NetworkPolicy, multi-NIC, sFlow](/lessons/09-networkpolicy-multi-nic-sflow). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (5:07)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/09-networkpolicy-multi-nic-sflow-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-09-networkpolicy-multi-nic-sflow.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/09-networkpolicy-multi-nic-sflow.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-09-networkpolicy-multi-nic-sflow.mp4) (4.0 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Write out the default-deny pattern for a sensitive namespace in words.
+
+<details>
+<summary>Hint</summary>
+
+Select everything, allow nothing, then carve out.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+A policy that selects all pods (`podSelector: {}`) with **empty** ingress/egress, or an explicit deny-all, in **both directions** when you mean it. Then add separate allow policies: a DNS carve-out to kube-dns:53 UDP/TCP, the ingress gateway or known clients, and required egress. Prove it with Hubble DROPPED.
+
+</details>
+
+### Q2. Why do platform teams need Admin/Baseline (or ClusterNetworkPolicy) tiers?
+
+<details>
+<summary>Hint</summary>
+
+What if a tenant writes an allow-all in their namespace?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+With only namespaced NetworkPolicy, a **tenant can override the platform's deny**. Admin/Baseline tiers are platform guardrails that tenants shouldn't override. Restrict create/update/delete on all policy CRDs to platform break-glass roles, and use ANP **Pass** carefully.
+
+</details>
+
+### Q3. Name the planes on a GPU node and the policy expectation for each.
+
+<details>
+<summary>Hint</summary>
+
+Multi-NIC table.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+- **Management / K8s primary (eth0):** kubelet, ClusterIP, DNS. NetworkPolicy / Cilium CNP.
+- **RDMA / RoCE / InfiniBand (eth1 / ib0 / SR-IOV VFs):** NCCL, GPUDirect, storage RDMA. Often **fabric ACL / VF isolation only**.
+- **Optional storage / backup NIC:** snapshots, checkpoint pulls. Separate subnet + IAM.
+
+</details>
+
+### Q4. A GPU job hangs on NCCL, but HTTP on the K8s network is fine. What do you check?
+
+<details>
+<summary>Hint</summary>
+
+The secondary plane.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The secondary NIC: down, wrong VF, MTU, or an IPAM collision. Check the Multus annotation, the NAD, `ip addr` inside the pod, and the whereabouts allocations. Also check `node_infiniband_state_id` and the RDMA allocatable via `kube_node_status_allocatable`: if it drops to zero, the device plugin or NIC is gone.
+
+</details>
+
+### Q5. Does NetworkPolicy apply to a hostNetwork DaemonSet?
+
+<details>
+<summary>Hint</summary>
+
+Where does its traffic originate?
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+No. **hostNetwork bypasses NetworkPolicy**, and that's expected. Isolate it with node firewalls and PSS, and limit privileged DaemonSets, because DaemonSets are TCB.
+
+</details>
+
+### Q6. Your sFlow collector is either flooded or empty. What do you tune?
+
+<details>
+<summary>Hint</summary>
+
+Sampling rate and exporter reachability.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The sample rate is too hot or too cold (e.g. 1:1000 at the TOR), or an ACL blocks exporters. Tune the rate, VRF-limit the exporters, and watch collector CPU. Track **pipeline freshness** (age of the newest sample per collector), because an empty flow dashboard isn't proof of zero traffic.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind="Multiple choice" q="Two NetworkPolicies select the same pod: one allows HTTP from A, the other allows HTTPS from B. What's allowed?" options={["Only the newest policy", "The union: HTTP from A and HTTPS from B", "The intersection: nothing", "Everything"]} answer={1}>
+
+"Policies that select the same pod union their allows; start from deny-all."
+
+</MCQ>
+
+<MCQ n={2} kind="Multiple choice" q="Policy YAML is applied but traffic still flows. Which is NOT on the lesson's list of causes?" options={["No default-deny", "Pod not selected", "CNI not enforcing NP", "Jumbo MTU on eth1"]} answer={3}>
+
+The causes are no default-deny, wrong namespace, pod not selected, or a CNI that doesn't enforce NP. Check with `kubectl describe np` and Hubble FORWARDED.
+
+</MCQ>
+
+<MCQ n={3} kind="Multiple choice" q="Asymmetric timeouts and failing return paths on a dual-NIC node. Most likely cause?" options={["Dual default routes / wrong source IP", "DNS carve-out missing", "sFlow too hot", "ANP Pass"]} answer={0}>
+
+Use policy routing and pin the default route via eth0.
+
+</MCQ>
+
+**4. Scenario: what breaks / what would you do.** Hubble is quiet, but the TOR is melting down. What's going on, and what do you use?
+
+<details>
+<summary>Show answer</summary>
+
+The traffic **never hit a pod network namespace** (the underlay or the secondary NIC), so Hubble can't see it. Use fabric sFlow/IPFIX and check the Multus path.
+
+</details>
+
+**5. Scenario: what breaks / what would you do.** After a default-deny rollout, inference TTFT spikes in one namespace. Name two silent causes from the lesson.
+
+<details>
+<summary>Show answer</summary>
+
+Missing allow rules on a path that's supposed to be open, including **egress deny blocking the weight bucket's VPC endpoint**, or a missing DNS carve-out. These are availability events: probe every required path and gate policy changes on 100% probe pass.
+
+</details>
+
+**6. Capacity math.** The TOR samples at 1:1000. (a) A short, suspicious flow of 500 packets: how many samples do you expect? (b) Example SLO: 99.9% of RDMA-capable nodes have every NIC up. With 2,000 such nodes, how many may have a NIC down?
+
+<details>
+<summary>Show answer</summary>
+
+(a) 500 ÷ 1000 = **0.5** expected samples. sFlow may miss it entirely, which is why sFlow is for trends and capacity, and Hubble is for per-flow identity.
+
+(b) 2,000 × 0.1% = **2** nodes.
+
+</details>
+
+**7. Security.** List the RDMA-plane controls a GPU fleet needs.
+
+<details>
+<summary>Show answer</summary>
+
+Treat RDMA/RoCE as a **separate trust zone**: VF ACLs, VLAN/VRF, and fabric ACLs. Put no cluster credentials, Secrets, or IMDS listeners on that plane, bind no sensitive listeners on net1, and block casual RDMA access between tenants. Default-deny east-west to model namespaces on eth0 as well.
+
+</details>
+
+**8. Security.** Why are sFlow collectors and flow logs sensitive, and how do you protect them?
+
+<details>
+<summary>Show answer</summary>
+
+Flow data exposes **topology and carries PII risk**. Put collectors behind mTLS and network ACLs, keep retention short, never use public buckets, and treat flow logs like audit logs.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Why can a GPU pod still talk to a neighbor over RDMA after NetworkPolicy denies ClusterIP on eth0, and what do you do about it?
+
+<details>
+<summary>Model answer</summary>
+
+"NetworkPolicy binds to the primary CNI path, eth0. Multus and SR-IOV attach a second plane for RDMA and NCCL, and that plane often has no NetworkPolicy at all. So a deny on ClusterIP says nothing about the RDMA IP. I design the RDMA plane as its own trust boundary: VLAN or VRF separation, VF and fabric ACLs, no secrets, cluster credentials or metadata listeners bound there, and nothing sensitive listening on net1.
+
+On eth0, I start from default-deny with a DNS carve-out, because policies only union allows, and platform Admin and Baseline tiers so tenants can't override it. I pin the default route to eth0 and keep jumbo MTU only on RDMA. For visibility, I use Hubble for identity and drop reasons and fabric sFlow for the underlay, with the collectors locked down like audit systems."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 9 — NetworkPolicy, multi-NIC, sFlow](/lessons/09-networkpolicy-multi-nic-sflow)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/09-networkpolicy-multi-nic-sflow.vtt) is the exact narration.
+
+- Back to the [Learn index](/learn)

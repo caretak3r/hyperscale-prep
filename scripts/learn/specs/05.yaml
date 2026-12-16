@@ -1,0 +1,183 @@
+lesson: 5
+title: "Cloud networking: VPC, peering, Shared VPC, Transit Gateway"
+derived:
+  - value: "49"
+    why: "each of 50 VPCs peers with the other 49"
+video:
+  - slide: title
+    heading: "Cloud networking: VPC, peering, Shared VPC, Transit Gateway"
+    sub: "A Socratic walkthrough of Lesson 5"
+    say: >
+      Welcome to Lesson 5, cloud networking.
+      The interviewer isn't asking you to define a VPC. They want to know whether you've designed the network that a hundred clusters hang on.
+      Four questions, each with a pause. Answer out loud before I do.
+  - slide: question
+    q: "Peering A↔B and B↔C works. Can A reach C?"
+    say: >
+      First question. You have VPC peering from A to B, and from B to C. Both work.
+      Can A reach C?
+    pause: 6
+  - slide: answer
+    heading: "Peering is not transitive"
+    bullets:
+      - "A↔B + B↔C does not give A→C"
+      - "Peering = private pipe between two VPCs; good for a stable pair at max bandwidth"
+      - "Many spokes → N² peerings; 50 accounts would need 1225"
+      - "Build a hub: Transit Gateway with route tables"
+    say: >
+      No. Peering is not transitive, and that's the whole joke.
+      Peering is a private pipe between exactly two VPCs. It's still right for a stable pair that needs high packets per second and low latency.
+      But once many spokes need to reach shared services, a peering mesh grows with the square of the VPC count. The lesson's number: connecting 50 accounts would take 1225 peerings.
+      So you build a hub. Transit Gateway gives you transitive routing, and its route tables decide which spokes talk.
+  - slide: diagram
+    heading: "The map: how cells actually connect"
+    caption: "Network hub account · prod spokes · optional Shared VPC · peering is not transitive"
+    say: >
+      Here's the map. A network hub account holds the Transit Gateway and a shared services VPC for CI, bastions and observability.
+      Each prod account's VPC, with its cluster cell, connects through an attachment plus a route table.
+      A Shared VPC host project can attach to the hub too.
+      And the dotted peering box reminds you: A to B only, not transitive.
+      Notice every VPC has its own non-overlapping range. That's deliberate.
+  - slide: question
+    q: "Pods time out reaching a shared database across the TGW. How do you triage?"
+    say: >
+      Second question. Pods in one cell time out trying to reach a shared database across the Transit Gateway.
+      How do you triage it?
+    pause: 7
+  - slide: answer
+    heading: "Timeout means route, SG, NACL or TGW"
+    bullets:
+      - "Timeout → route/SG/NACL/TGW; refused → something listening said no"
+      - "Check the VPC route to the TGW, then TGW RT association AND propagation"
+      - "Allow pod + node CIDRs in SGs, not just the bastion's"
+      - "Test from both ends: one-way routes = asymmetric blackhole"
+    say: >
+      Start with the symptom. A timeout, rather than connection refused, tells you the layer. Timeout means route, security group, NACL or Transit Gateway. Refused means something was listening and said no.
+      Then walk the path. Is there a VPC route to the Transit Gateway? Is the attachment associated with the right route table, and is propagation on? Association is not propagation.
+      If it works from a bastion but not from pods, the pod CIDR isn't in the allow list.
+      And always test from both ends, because routes installed in only one direction give you an asymmetric blackhole.
+  - slide: question
+    q: "Two cells both use 10.0.0.0/16. Why is that catastrophic once they share a hub?"
+    say: >
+      Third question. Two cells were both built on ten dot zero dot zero dot zero slash sixteen.
+      Why is that catastrophic once they share a hub?
+    pause: 6
+  - slide: answer
+    heading: "CIDR is a product decision"
+    bullets:
+      - "Peering refuses overlapping CIDRs; TGW won't NAT colliding prefixes"
+      - "Fix is renumbering (painful) or a Private Link / proxied path"
+      - "Own an IPAM ledger before the first cell"
+      - "Leave headroom: with AWS VPC CNI, pods use VPC IPs"
+    say: >
+      Because overlap is the silent killer. Peering refuses overlapping CIDRs, and a Transit Gateway won't magically NAT colliding prefixes.
+      Your only fixes are renumbering one VPC, which is painful, or a Private Link or proxied path. Never force an overlap.
+      That's why CIDR is a product decision. Own an IPAM ledger before the first cell.
+      And leave headroom. On the AWS VPC CNI, pod IPs come from VPC subnets, so the VPC must fit node ENIs and pods. On GKE Shared VPC, small secondary ranges mean IP exhaustion and Pending pods.
+  - slide: question
+    q: "How should model weights and registries be reachable from GPU cells?"
+    say: >
+      Last question, on security. How should model weight stores and container registries be reachable from GPU cells?
+    pause: 6
+  - slide: answer
+    heading: "Private Link, not a flat mesh"
+    bullets:
+      - "Weights and registries on Private Link / PSC, not flat TGW reach from every sandbox"
+      - "Training VPCs: egress to artifact registries only; inference: pull-only"
+      - "Separate TGW route tables for prod / nonprod / shared; association is policy"
+      - "No 'temporary' overlap with prod serving"
+    say: >
+      Through Private Link or Private Service Connect, not flat Transit Gateway reachability from every sandbox cell.
+      Training VPCs get egress to artifact registries only, and inference VPCs get pull-only paths.
+      Keep separate Transit Gateway route tables for prod, nonprod and shared. Association is policy.
+      And never temporarily overlap a training CIDR with prod serving, because temporary overlaps become permanent exfiltration paths.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Peering is not transitive"
+      - "CIDR is a product decision"
+      - "Association ≠ propagation"
+      - "Shared VPC separates network ownership from workload ownership"
+      - "Timeout vs connection refused tells you the layer"
+    say: >
+      Five soundbites.
+      Peering is not transitive. That's the whole joke.
+      CIDR is a product decision.
+      Association is not propagation.
+      Shared VPC separates network ownership from workload ownership.
+      And timeout versus connection refused tells you the layer.
+      Now work through the walkthrough and quiz below.
+walkthrough:
+  - q: "Give one sentence each for when you'd choose peering, Shared VPC, or Transit Gateway."
+    hint: "Follow the decision tree."
+    answer: |
+      - **Peering:** a stable pair that needs max bandwidth, with no transitive requirement.
+      - **Shared VPC:** same org, many clusters, one CIDR preferred. The host project owns subnets and firewall, and service projects consume them via IAM.
+      - **TGW / hub:** multi-account, many spokes, transitive reachability via route tables.
+      - If you don't need private reachability at all: Private Link / PSC, or public + auth.
+  - q: "What does Shared VPC change about ownership, and what problem can app teams NOT fix themselves?"
+    hint: "Secondary ranges live in the host project."
+    answer: |
+      The **network team owns subnets, secondary ranges (pods/services), and firewall in the host project**. App teams own workloads in service projects. Secondary-range exhaustion for pods is a **subnet problem in the host project**: app teams can't fix it with a Helm chart. Watch IP allocation metrics before the next cell scales, and plan /14 or /15 pod space early.
+  - q: "Trace a packet from a pod in VPC A to a shared DB through the TGW."
+    hint: "VPC route → attachment → TGW route table → attachment → ENI."
+    answer: |
+      Pod → node ENI / VPC router (the VPC route for `10.0.0.0/16` points to the TGW) → TGW attachment A → **lookup in the TGW route table associated with attachment A** → the shared-services attachment → the DB ENI. The return path needs the mirror routes, plus SG/NACL rules allowing the pod and node CIDRs.
+  - q: "Why does the CNI model matter for VPC CIDR planning?"
+    hint: "Where do pod IPs come from?"
+    answer: |
+      On **AWS VPC CNI**, pod IPs come from VPC subnets, so the VPC CIDR needs headroom for node ENIs plus pods. On **overlay CNIs** (Calico/Cilium VXLAN), the pod CIDR can be independent, but then **egress SNAT and NetworkPolicy** become the path you debug. Pick one model per fleet and write it down.
+  - q: "Cross-account peering works but DNS names don't resolve. Why?"
+    hint: "Private zones have to be linked."
+    answer: |
+      Private DNS isn't linked. Associate the Route53 private hosted zones, or set up Cloud DNS peering, on both sides.
+  - q: "What would you measure as the SRE for the network fabric?"
+    hint: "Consoles show device health, not your paths."
+    answer: |
+      - **Path availability:** blackbox probes per critical path (`probe_success`, `probe_duration_seconds`).
+      - **TGW drops:** CloudWatch `PacketDropCountBlackhole` and `PacketDropCountNoRoute` per attachment. A non-zero blackhole count after a route change means a missing propagation.
+      - **IP headroom:** free IPs per subnet / pod CIDR.
+
+      Example SLO (example only): 99.99% of 1-minute probe intervals succeed on tier-1 paths. Provider SLAs pay credits, not your lost inference minutes, so design for one attachment blackholing and keep a second path.
+quiz:
+  - kind: mc
+    q: "A↔B and B↔C are peered. A can't reach C. What's the right structural fix?"
+    options: ["Enable transitive peering", "Move to a TGW hub, or add A↔C peering deliberately", "Open 0.0.0.0/0 in security groups", "Add a NAT gateway"]
+    answer: 1
+    explain: "Peering is non-transitive. Either build a hub (TGW + route tables) or add the A↔C peering on purpose."
+  - kind: mc
+    q: "A new cell can't reach shared services, but other cells can. Most likely cause?"
+    options: ["Overlapping CIDR", "Attachment associated with the wrong TGW route table (prod vs nonprod)", "DNS TTL", "Pod limits"]
+    answer: 1
+    explain: "Fix the association and document the route-table matrix in Terraform. Association is policy."
+  - kind: mc
+    q: "You see intermittent cross-AZ timeouts through the TGW. What does the lesson point to?"
+    options: ["TGW subnet placement missing an AZ, or a NACL deny", "Peering limit reached", "Wrong schedulerName", "etcd latency"]
+    answer: 0
+    explain: "Attach the TGW in ≥ 2 AZs, and open NACLs for ephemeral ports and return traffic."
+  - kind: scenario
+    q: "Connectivity works from a bastion in the shared VPC but fails from pods. What do you change?"
+    answer: |
+      The pod CIDR isn't in the TGW/SG allow list, and SNAT hides the node IP inconsistently. Allow **both pod and node CIDRs**. Prefer VPC CNI predictability, or an explicit egress gateway.
+  - kind: scenario
+    q: "Routes look 'connected' on one side, but traffic blackholes. What's the classic mistake?"
+    answer: |
+      Only one direction of routes is installed, which gives an **asymmetric blackhole**. Always pair routes, and test from **both** ends.
+  - kind: capacity
+    q: "You need every one of 50 account VPCs to reach every other. How many peerings would a full mesh need, compared with TGW attachments?"
+    answer: |
+      Full mesh: 50 × 49 ÷ 2 = **1225** peerings. A hub needs one attachment per VPC: **50** attachments, plus route tables to segment who talks to whom. That's the lesson's "connect 50 accounts without 1225 peerings."
+  - kind: security
+    q: "Why is route-table segmentation a security control, and what's the rule for 'temporary' CIDR overlaps?"
+    answer: |
+      TGW route-table association decides which spokes trust each other. Keep separate route tables for prod, nonprod, and shared so prod never trusts nonprod "just for debugging." Temporary overlap exceptions become **permanent exfiltration paths**: renumber or proxy instead.
+  - kind: security
+    q: "How should a GPU training VPC and an inference VPC reach model weights and registries?"
+    answer: |
+      Via **Private Link / PSC**, not flat TGW reachability from every sandbox. Training VPCs get egress to artifact registries only, and inference VPCs get pull-only paths. Never overlap a training CIDR with prod serving.
+explain_back:
+  prompt: "Pods time out reaching a shared DB across accounts. Walk the triage and the fix."
+  answer: |
+    "First, timeout versus refused: a timeout tells me it's a route, security group, NACL, or TGW problem, not the app. I walk the path. Does the pod's VPC have a route for the shared range pointing at the TGW? Is attachment A associated with the right TGW route table, and is the destination prefix propagated or statically routed there? Association isn't propagation. Are the return routes installed too? One-way routes blackhole. Then the SGs and NACLs: they must allow both pod and node CIDRs, not just the bastion. TGW blackhole and no-route drop counters per attachment confirm it.
+
+    If the two sides overlap on CIDR, there's no routing fix; I'd renumber or use Private Link. Long term: an IPAM ledger before every cell, and route tables in Terraform."
