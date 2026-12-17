@@ -1,0 +1,651 @@
+# Lesson 79 — Image and video generation (diffusion) serving as a platform product: step scheduling and batching vs autoregressive serving, async job APIs and queue-depth SLOs, GPU memory and sequence-parallel inference for long video, step caching and distillation as cost knobs, per-resolution capacity math, and output provenance and abuse controls (C2PA, watermarking, NCII/CSAM classifiers)
+
+*2026-12-17*
+
+[Lesson 77](/lessons/77-multimodal-serving-platform) treated images and video as *inputs* that turn into tokens. [Lesson 78](/lessons/78-realtime-speech-voice-serving-platform) treated audio as a live stream. This lesson covers the other direction: the model *produces* the media. Diffusion serving breaks most LLM-serving habits. There is no prefill and decode, the KV cache doesn't grow, and there's no time to first token. A request is a fixed number of **full forward passes over every latent token**, doubled when classifier-free guidance (CFG) is on. A 1-megapixel image is ~4,000 tokens and takes seconds. A 5-second 720p clip is ~75,000 tokens and takes minutes, even on a whole 8-GPU node. That pushes the product toward **async jobs**, where the SLO first shows up as queue wait. And the output is a picture or a video of someone, so the safety classifiers, the watermark and the signed provenance manifest are part of the serving path, not a separate compliance project. This lesson covers the platform view: how batching and scheduling differ from autoregressive serving, job APIs and queue SLOs, memory and sequence parallelism for long video, caching and distillation as cost knobs, per-resolution capacity math, and output provenance and abuse controls.
+
+> **What's verified here (2026-12-17).** Versions come from GitHub releases: vLLM-Omni **v0.34.0** (latest stable; v0.35.0rc1 is a pre-release), vLLM **v0.35.0**, SGLang **v1.0.0** (SGLang Diffusion lives in `python/sglang/multimodal_gen`), xDiT **0.8.0**, cache-dit **v1.5.10**, Diffusers **v0.43.0**, TensorRT **11.5**, TensorRT-LLM **v1.3.0** (VisualGen docs on `main`), TensorRT Model Optimizer **0.48.1**, KEDA **v2.21.2**, cosign **v3.1.6**, Kyverno **v1.20.0**, sigstore model-transparency **v1.1.1**, c2patool **0.27.23**, c2pa-rs **0.92.8**, c2pa-python **0.39.1**. The C2PA specification is **2.5 (October 2026)** on spec.c2pa.org (2.4 was April 2026; the GitHub release tag still says 2.3, December 2025). Behavior comes from source and docs at those tags: vLLM-Omni `docs/serving/videos_api.md`, `docs/design/feature/diffusion_continuous_batching.md`, `docs/user_guide/diffusion/parallelism/sequence_parallel.md`, the TeaCache and Cache-DiT guides, `vllm_omni/metrics/definitions.py`, `vllm_omni/entrypoints/openai/{api_server,stores,storage}.py` and `entrypoints/cli/serve.py`; SGLang `docs/docs/sglang-diffusion/{production_metrics,dynamic_batching,ring_sp_performance}.mdx`; Wan2.2 `wan/configs/*.py` and its README efficiency table; the C2PA 2.3, 2.4 and 2.5 specs. Advisories come from the GitHub advisory API (Diffusers: CVE-2026-44513 and CVE-2026-45804, fixed in 0.38.0; vLLM-Omni has no published repository advisories). Legal points come from the FTC, congress.gov, California's legislature site and the EU's AI Act FAQ. **Tests on this box (8 vCPU, CPU only):** `diffusion_capacity.py` (token counts, FLOPs, implied MFU, sequence-parallel traffic, capacity and cost-knob arithmetic over published and **assumed** inputs, each labeled), `queue_sim.py` (discrete-event simulation of an async video job queue using the vendor service times), and `provenance_lab.py` (invisible-watermark 0.2.0 robustness under nine edits, C2PA signing, tamper and strip with c2patool 0.27.23 and its **sample test certificate**, and perceptual-hash matching). A 12-rule ValidatingAdmissionPolicy ran against a real **kube-apiserver v1.37.3** (etcd v3.7.4, server-side dry run). **Not run:** any GPU, any diffusion model, a vLLM-Omni or SGLang server, any NCII/CSAM classifier or hash list.
+
+## What interviewers are really probing
+
+- **Do you know why this isn't LLM serving?** Every denoising step is a full forward pass over all latent tokens, so diffusion is **compute-bound**, not memory-bandwidth-bound. Wan2.2's config (VAE stride 4×8×8, patch 1×2×2) makes a 5 s, 81-frame 720p clip **75,600 tokens**. With 40 steps and CFG that's **80 forward passes, about 522 PFLOP**, and **72%** of it is attention. Wan publishes 155.1 s on 8× H100, which implies **~43% MFU** at best. Batching only helps when one request doesn't fill the GPU (small images), and only requests with the same shape can share a batch.
+- **Can you run it as an async job product?** Minutes-long work means `POST` → `202` + job id → poll or webhook, and **queue wait** is the first SLO to break. vLLM-Omni's `/v1/videos` gives you the API shape, but its job store is an **in-process dict**. It has no owner field, it's lost on restart, and the server refuses to run it with more than one API worker. In my queue simulation, the same 80% utilization gives a p95 wait of **88 s** on 8 nodes but **11 s** on 32 nodes. A 2× burst for 15 minutes left **151 jobs** queued and took **41 minutes** to drain.
+- **Can you do per-resolution capacity math?** 720p is **2.31×** the tokens of 480p, attention FLOPs grow **5.3×**, and Wan's measured time grows **3.0–3.2×**. GPU-seconds per 720p clip are **1,042** on 1 GPU but **1,241** on 8 (84% scaling efficiency). So for 600 480p + 400 720p clips an hour at 70% busy, it's **31 nodes** if every job gets one GPU (17-minute 720p latency) or **37 nodes** with 8-GPU sequence parallelism (2.6 minutes). Latency costs GPUs, and that's a product decision.
+- **Do you treat caching and distillation as priced quality tiers?** TeaCache and Cache-DiT skip or reuse redundant step computation for **1.5–2×** (vLLM-Omni's guides). A 4-step distilled LoRA (Wan2.2-Lightning) removes 76 of 80 forward passes, a **20×** DiT speedup. End to end that's only **~9×**, because the VAE decode, text encoder and muxing don't shrink (Amdahl, with my assumed 10 s for them). Every knob changes the output, so each needs a quality gate and its own SKU.
+- **Do you own what comes out?** Outputs need NCII/CSAM classifiers and hash matching that **fail closed**, the reporting and takedown obligations behind them (NCMEC reports under 18 U.S.C. 2258A with one-year preservation; the TAKE IT DOWN Act's **48-hour** removal, enforced by the FTC since 19 May 2026), and provenance for the AI-labeling laws (EU AI Act Art. 50(2); California's AI Transparency Act, operative 2 Aug 2026). In my lab, a C2PA manifest validated, flagged a one-byte tamper, and **disappeared completely** after one re-encode. The invisible watermark survived that re-encode (0.98 of bits) but not a crop or a 5° rotation. So you need both, plus a takedown index.
+
+## Core diagram
+
+![Image and video generation serving as a platform product. Top row, the job path: client and gateway (POST job returns 202 and a job id with an idempotency key; tenant auth and quota; caps on pixels, frames, steps and outputs, since vLLM-Omni's default cap is 8K or 33.2 megapixels; prompt and reference-image safety before any GPU time, blocking real person plus sexual content and minors; delivery by poll, webhook or preview stream). Job service and durable queues: job database with owner, class, state and cost; one queue per class (image 1 MP, image 4 MP, video 480p, video 720p, long video); states queued, in progress, safety, completed; cancel aborts between denoise steps; vLLM-Omni's /v1/videos store is in-process with no owner field, lost on restart and limited to one API worker, so keep it behind your own job service. GPU worker pools per class: image pool one GPU per job with same-shape batching; video pool one job per 8-GPU NVLink node with Ulysses, Ring and CFG parallelism kept inside the node; Wan2.2 A14B 720p 5 s is 75,600 tokens and 522 PFLOP, 155.1 s on 8 H100 by the vendor table, about 43 percent MFU; knobs are step caching (TeaCache or Cache-DiT 1.5 to 2x), 4-step distillation (20x on the DiT, about 9x end to end) and FP8; weights come from a signed bundle on a read-only image volume. Output pipeline, fail closed: classifiers on sampled frames for NCII, CSAM, violence and likeness; hash matching against known-CSAM lists and StopNCII, plus perceptual hashes for re-uploads under the TAKE IT DOWN Act's 48 hours; a CSAM hit is held, reported to NCMEC and preserved for one year; invisible watermark; C2PA manifest with c2pa.created and trainedAlgorithmicMedia signed with a KMS or HSM key that only the signer tier holds. Storage and delivery: per-tenant bucket and KMS key, short-lived owner-checked signed URLs, TTL on outputs, fetch audit; C2PA survives copies but not re-encodes (lab: no claim found after re-encode while the watermark still read 0.98 of bits); takedown index of perceptual hash and job id. Middle row: per-resolution capacity (480p 32,760 vs 720p 75,600 tokens; vendor times; 31 vs 37 nodes), long video and sequence parallelism (20 s 720p is 291,600 tokens and about 1,826 s; 54 GB of BF16 weights; 1.08 TB of Ulysses all-to-all per rank per video, 1.6 percent of runtime on NVLink vs 14 percent over 400G InfiniBand), cost knobs (Amdahl table), and the queue simulation. Bottom row: security and hardening, and example SLOs, SLA scope and alerting](/image-video-diffusion-serving.png)
+
+**How to read it.** The top row is one job, left to right. The green line back to the client is delivery. Notice where the GPU sits: in the middle, with a durable queue in front of it and a fail-closed safety and signing pipeline behind it. The **blue gateway** turns away work you don't want to pay for (oversized requests, unsafe prompts) before it costs GPU time. The **orange job service** owns state that has to survive restarts: who asked, what class, where it is in line. The **purple pools** are split by class because a 2.6-minute video and a 5-second image can't share a queue without wrecking each other's latency. The **red output pipeline** is the only way out for a finished image or video, and the only component holding the provenance signing key. The middle row holds the numbers behind sizing and SLOs. The bottom row is the security and SLO material interviewers push on.
+
+```mermaid
+flowchart LR
+  CL(["Client / app"])
+  subgraph EDGE["Gateway"]
+    GW["Auth, quota, caps<br/>prompt + reference safety"]
+  end
+  subgraph CTRL["Job control"]
+    JS[("Job DB + per-class queues<br/>owner, state, cost")]
+    SCH["Scheduler<br/>class to pool"]
+  end
+  subgraph CELL["GPU cell"]
+    IMG["Image pool<br/>1 GPU, same-shape batch"]
+    VID["Video pool<br/>8 GPU node, Ulysses / CFG"]
+  end
+  subgraph OUT["Output pipeline (fail closed)"]
+    SAF["NCII / CSAM classifiers<br/>hash match"]
+    SIG["Watermark + C2PA sign<br/>key in KMS / HSM"]
+  end
+  ST[("Per-tenant bucket<br/>signed URLs, TTL")]
+  REG[("Signed weight bundle<br/>DiT + VAE + encoders")]
+  CL -->|"1 POST job"| GW
+  GW -->|"2 enqueue"| JS
+  JS --> SCH
+  SCH -->|"image class"| IMG
+  SCH -->|"video class"| VID
+  IMG -->|"frames"| SAF
+  VID -->|"frames"| SAF
+  SAF -->|"pass"| SIG
+  SAF -.->|"block, report, preserve"| JS
+  SIG --> ST
+  ST -->|"3 webhook or poll"| CL
+  REG -.->|"read-only image volume"| IMG
+  REG -.->|"read-only image volume"| VID
+```
+
+## Idiosyncrasies / operator depth
+
+### Diffusion is not autoregressive serving
+
+| | Autoregressive LLM ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)) | Diffusion image / video |
+|---|---|---|
+| Unit of work | tokens produced one at a time; output length unknown | a fixed number of denoising steps (Wan2.2 T2V config: `sample_steps = 40`), each a **full forward pass over every latent token** |
+| Bottleneck | decode is memory-bandwidth-bound (weights + KV read per token) | compute-bound: attention over 10⁴–10⁵ tokens, every step |
+| State | KV cache grows with the sequence; paging, prefix caching, tiering | latents are a fixed size from the start; no growing per-request cache (causal/AR video models are the exception) |
+| Batching | continuous batching of any lengths | only requests with the same **shape, guidance, LoRA and schedule** can share a forward pass |
+| CFG | n/a | two passes per step (conditional + unconditional) unless the model is guidance-distilled; CFG-parallel puts them on two GPUs |
+| User-visible latency | TTFT, TPOT | queue wait, time to first preview, completion time |
+| Preemption | swap or recompute KV | abort between steps; progress is lost unless you keep the latents |
+| Cost driver | input + output tokens | pixels × frames × steps × (2 with CFG) |
+
+The fal.ai founders put it plainly in the Latent Space episode (References): LLM decode waits on moving weights from memory, while a diffusion model denoises "thousands, tens of thousands of tokens for a video" at once and saturates the GPU's compute. Two consequences follow. First, roofline thinking ([L23](/lessons/23-gpu-observability-dcgm-nccl-roofline)) says the win comes from better kernels (FlashAttention-3/4, FP8 attention), fewer steps and less work per step, not from bigger batches. Second, **SM utilization tells you almost nothing** about headroom on a video pool. One job keeps the node at ~100% busy. Capacity is a queue, not a utilization curve.
+
+### Batching and step scheduling
+
+vLLM-Omni v0.34.0 picks one of four execution modes from two flags (`docs/design/feature/diffusion_continuous_batching.md`):
+
+| Flags | Engine mode | What it does | Use it for |
+|---|---|---|---|
+| `--max-num-seqs 1` | `REQUEST_BATCH` | one whole request per `forward()` | video, or anything that already fills the GPU |
+| `--max-num-seqs N` | `REQUEST_BATCH` | one fused `forward()` over compatible requests (Flux, LTX-2, SD3, Qwen-Image declare `supports_request_batch`) | bursts of small, same-size images |
+| `--step-execution --max-num-seqs 1` | `STEP_BATCH` | advance one request one step per tick; **abortable between steps** | cancellable jobs, previews |
+| `--step-execution --max-num-seqs N` | `STEP_BATCH` | continuous batching: requests at different step indices advance together in "step waves" | mixed arrival times, same shape (Qwen-Image, BAGEL, HunyuanImage3) |
+
+Three operator details from that design doc. **The compatibility key** (`RequestBatchSamplingParamsKey` / `StepBatchSamplingParamsKey`) includes shape, guidance, output count, LoRA identity and the attention schedule, so a 1024² request and a 1344×768 request never share a batch. Only MixFusion relaxes resolution, and in v0.34.0 only `QwenImagePipeline` supports it. **Admission is FIFO and conservative**: an incompatible request at the head of the queue blocks compatible ones behind it, which is head-of-line blocking you created yourself. **`--request-batch-max-wait-ms`** defaults to 0. Raising it lets bursty arrivals accumulate into a batch, at the cost of added latency for the first request.
+
+SGLang Diffusion (v1.0.0) has the same idea with different knobs: dynamic batching is off by default (`--batching-max-size 1`). `--batching-mode dynamic --batching-max-size 8 --batching-delay-ms 5` turns it on, and a JSON rules file can cap the batch per model and resolution. TensorRT-LLM's VisualGen documents `batching_config` with `max_batch_size=1` by default and a `max_queue_delay_ms` collection window, with the warning that "larger batches consume more memory, and a collection window adds latency under light traffic".
+
+The platform move that actually makes batches form is a **product** decision: offer a small set of allowed resolutions (for example 1024², 1344×768, 768×1344) instead of free-form width and height. Then route each size to its own queue. Free-form sizes mean batch size 1 forever.
+
+### Async job APIs: what the engine gives you and what it doesn't
+
+vLLM-Omni's `/v1/videos` is OpenAI-shaped: `POST /v1/videos` (multipart) returns `{"id", "status": "queued", "created_at"}`. Then `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, `GET /v1/videos` to list, and `DELETE /v1/videos/{id}`. `queued` means "waiting for diffusion scheduler admission", and the job moves to `in_progress` when the scheduler first selects it. `DELETE` issues a bounded engine abort (`VLLM_OMNI_ABORT_TIMEOUT`, default 2 s). In step-execution mode, the scheduler handles cancellation between steps, but the v0.34.0 feature matrix lists step execution as unsupported for Wan2.2. In request mode only MiniMax-H3 checks for cancellation inside the pipeline; other pipelines "may still drain their current request batch". So a cancelled Wan job can burn its full 155 s of node time anyway, and goodput has to count that. Outputs are written under `VLLM_OMNI_SERVER_STORAGE__PATH`, and `VLLM_OMNI_SERVER_STORAGE__FILE_TTL` turns on expiry, swept every 300 s by default. `/v1/videos/sync` blocks and returns bytes, and is meant for benchmarks.
+
+Reading `api_server.py` and `stores.py` at v0.34.0 shows why this is an engine API and not a product API:
+
+- `VIDEO_STORE` is an `AsyncDictStore`, "a small async-safe **in-memory** key-value store". A pod restart forgets every job, including finished ones whose files are still on disk.
+- `_require_single_api_video_store` rejects multiple API server workers because "VIDEO_STORE and VIDEO_TASKS are process-local, including reads and cancellation."
+- `list_videos` returns **every** job in the store. The job record has no owner, so anyone holding the engine key can list and download everyone's output. That's an IDOR by design, fine for one-tenant use and unacceptable behind a shared gateway.
+
+So the platform puts a **job service** in front: a durable store (Postgres or similar) plus one queue per class. It records an owner and tenant on every job, enforces idempotency keys on `POST`, and estimates cost at admission (GPU-seconds from the class table below, charged against quota). It retries platform failures with a cap (a deterministic OOM at 4K will OOM again), propagates cancel to the engine, delivers signed webhooks, and hands out owner-checked signed URLs. Multi-stage work (generate, then upscale, frame-interpolate or add audio) is a workflow, and Temporal or Argo ([L16](/lessons/16-temporal-argo-workflows), [L57](/lessons/57-agent-ui-protocols-durable-execution)) is the right home for it. For **previews**, vLLM-Omni exports `vllm_omni:image_ttfp_s` (image-stage submit to first materialized output), and chunk-capable video pipelines can stream fragmented MP4 over `/v1/realtime/video`. The preview turns a 2-minute wait into something users will sit through.
+
+### Per-resolution capacity math
+
+**Tokens** (Wan2.2 config: VAE stride (4, 8, 8), patch (1, 2, 2), 81 frames = 21 latent frames):
+
+| Resolution | Latent grid after patching | Tokens | vs 480p |
+|---|---|---|---|
+| 480p (832×480) | 21 × 30 × 52 | **32,760** | 1.00× |
+| 720p (1280×720) | 21 × 45 × 80 | **75,600** | 2.31× tokens, **5.33×** attention FLOPs |
+
+**Vendor timings** (Wan2.2 README, T2V-A14B on H100/H800; multi-GPU uses `--ulysses_size 4/8 --dit_fsdp --t5_fsdp`, single GPU uses `--offload_model True --convert_model_dtype`):
+
+| | 1 GPU | 4 GPUs | 8 GPUs |
+|---|---|---|---|
+| 480p time / peak memory | 326.9 s / 41.3 GB | 91.7 s / 40.9 GB | 51.5 s / 26.3 GB |
+| 720p time / peak memory | 1,041.5 s / 59.8 GB | 288.7 s / 51.7 GB | 155.1 s / 37.1 GB |
+| 720p speedup (scaling efficiency) | 1.00× | 3.61× (90%) | 6.72× (84%) |
+| 720p GPU-seconds per clip | **1,042** | 1,155 | **1,241** |
+| 720p ÷ 480p time | 3.19× | 3.15× | 3.01× |
+
+Measured time grows 3.0–3.2× for 2.31× the tokens. That's between linear and quadratic, because attention is only part of the work. My FLOP model (per layer: QKV/O projections, self-attention `4N²d`, cross-attention to 512 text tokens and a 13,824-wide FFN; d = 5,120, 40 layers, 40 steps × 2 for CFG) gives:
+
+| | PFLOP per clip | Attention share | Ideal on 8× H100 (989 TFLOPS dense BF16 each) | Implied MFU vs the vendor's 8-GPU time |
+|---|---|---|---|---|
+| 480p | 134.3 | 52% | 17.0 s | 33% |
+| 720p | 521.9 | 72% | 66.0 s | **43%** |
+
+The implied MFU is an upper bound, because the vendor time also includes the text encoder and the VAE. It *rises* with resolution because bigger attention kernels run more efficiently, which is why the measured ratio (3.0×) is below the FLOP ratio (3.9×). Note also that the single-GPU numbers include offload overhead, so the true sequence-parallel tax is larger than the 19% GPU-seconds gap shown here.
+
+**A capacity worked example** (`diffusion_capacity.py`; mix and 70% target **assumed**, times **vendor**): 600 480p + 400 720p clips per peak hour.
+
+| Layout | GPU-seconds per hour | Busy GPUs | GPUs at 70% | 8-GPU nodes | 720p latency |
+|---|---|---|---|---|---|
+| 1 GPU per job (offload) | 612,740 | 170.2 | 244 | **31** | 17.4 min |
+| 8 GPUs per job (Ulysses 8) | 743,520 | 206.5 | 296 | **37** | 2.6 min |
+
+Six extra nodes buy a 6.7× faster clip. Whether that's worth it is a product call, and it's the same latency-versus-cost trade as ASR chunk size in [L78](/lessons/78-realtime-speech-voice-serving-platform). Many platforms sell both: a "fast" tier on SP nodes and a "relaxed" tier on single GPUs that soaks up off-peak capacity ([L26](/lessons/26-gpu-cost-attribution-reclaim-spot)).
+
+**Images** (FLUX.1-dev-class DiT: ~11.9B parameters, 19 double + 38 single blocks, d = 3,072, 28 steps, guidance-distilled so no CFG). Tokens = (pixels ÷ 16)². The seconds column uses an **assumed 40% MFU** on one H100, so read it as relative cost, not a benchmark:
+
+| Size | Tokens | TFLOP per image | Attention share | Cost vs 1024² | Seconds at assumed 40% MFU |
+|---|---|---|---|---|---|
+| 512² | 1,024 | 1,070 | 4% | 0.31× | 2.7 |
+| 1024² | 4,096 | 3,487 | 12% | 1.00× | 8.8 |
+| 2048² | 16,384 | 16,858 | 33% | **4.83×** | 42.6 |
+
+For a measured anchor, vLLM-Omni's FP8 guide reports Qwen-Image-2.1 at 1024² on an H200 taking ~7.34 s in BF16 and ~6.06 s with FP8 DiT weights. **Price per resolution class**, not per image: a 2048² image costs almost five 1024² images, and one 720p clip on 8 GPUs (1,241 GPU-seconds) costs about as much as 140 FLUX-class 1024² images at the assumed MFU.
+
+**Queue behavior** (`queue_sim.py`: Poisson arrivals, 60/40 480p/720p by count, vendor 8-GPU service times with ±15% jitter, one job per node, FIFO):
+
+| Nodes | Utilization | Arrivals/h | p95 queue wait | p99 queue wait | p95 720p completion |
+|---|---|---|---|---|---|
+| 8 | 70% | 217 | 44 s | 79 s | 199 s |
+| 8 | 80% | 248 | 88–92 s | 152–160 s | 247 s |
+| 8 | 90% | 279 | 197 s | 292–304 s | 352 s |
+| 32 | 80% | 992 | 11 s | 27 s | 166 s |
+| 32 | 90% | 1,116 | 53 s | 80–81 s | 208 s |
+| 32, 2× burst for 15 min on a 70% base | — | 868 → 1,735 | **419 s** in the burst window | max 449 s | 151 jobs queued at burst end; **41 min** until waits drop below 60 s |
+
+Big pools absorb randomness (32 nodes at 90% beat 8 nodes at 80%). But a burst is pure arithmetic: excess work ÷ spare capacity. At 30% spare, it drains at a third of the rate it arrived. Scale-out lead time matters too. A video node has to pull a 54 GB bundle and warm up before it takes work, so autoscaling needs to be **predictive or backlog-based, not reactive on utilization** ([L28](/lessons/28-inference-autoscaling-scale-to-zero)).
+
+### GPU memory and sequence parallelism for long video
+
+**Memory.** Wan2.2 A14B is a two-expert MoE: a high-noise expert for early steps and a low-noise expert for later ones, **27B total, 14B active per step**. That's 54 GB of BF16 weights if both stay resident, before the umT5 text encoder, the VAE and activations. On an 80 GB GPU that means offload (the vendor's single-GPU 720p run peaks at 59.8 GB with `--offload_model`) or FSDP across the SP group (37.1 GB peak on 8 GPUs). One 720p hidden-state tensor is 75,600 × 5,120 × 2 B = **0.77 GB**, and a 20 s clip is 3 GB per tensor, per layer, before attention and FFN intermediates. The VAE decode has its own peak at the end of the job, which is why vLLM-Omni has `--vae-use-tiling`, `--vae-use-slicing` and `--vae-patch-parallel-size`.
+
+**Long video scales worse than linearly** (720p at 16 fps; FLOPs from the same model; seconds scaled at the 720p implied MFU, an **assumption** for longer clips):
+
+| Clip | Frames | Latent T | Tokens | Attention share | PFLOP | Est. time on 8× H100 |
+|---|---|---|---|---|---|---|
+| 5 s | 81 | 21 | 75,600 | 72% | 522 | 155 s (vendor) |
+| 10 s | 161 | 41 | 147,600 | 83% | 1,715 | ~510 s |
+| 20 s | 321 | 81 | 291,600 | 91% | 6,140 | ~1,826 s |
+
+Doubling the duration costs ~3.3×, and 4× the duration costs ~11.8×. That's why long-video products generate in chunks or segments (autoregressive/causal video, "next segment while this one plays"), use sparse or windowed attention, or charge steeply by the second.
+
+**Parallelism options** (vLLM-Omni `--usp`, `--ring`, `--allgather-degree`, `--cfg-parallel-size`, `--vae-patch-parallel-size`; SGLang `--ulysses-degree`, `--ring-degree`, `--enable-cfg-parallel`; xDiT adds PipeFusion):
+
+| Method | Splits | Communication | Constraints / notes |
+|---|---|---|---|
+| Ulysses SP | attention heads after an all-to-all on the sequence | 4 all-to-alls per attention layer (Q, K, V in, O out) | heads and sequence must divide by the degree. Wan has 40 heads, so 8 works and 16 needs `ulysses_mode="advanced_uaa"`. Best on NVLink |
+| Ring attention | sequence; K/V blocks circulate | P2P ring, overlaps with compute | block-loop overhead is high for short sequences |
+| Ulysses × AllGather-KV | heads × sequence; K/V gathered globally | all-to-all + all-gather | `ring_degree` must be 1; global K/V must fit |
+| CFG parallel | conditional vs unconditional pass | one exchange per step | needs CFG; useless on guidance-distilled models |
+| VAE patch / tile parallel | decode spatially | halo exchange | tiling approximates. In vLLM-Omni's table, `rank` split with margin 0 has ~11–14× the error of the default margin 2 |
+| PipeFusion (xDiT) | layers × patches, using stale activations | P2P between stages | lower bandwidth need, so viable across slower links |
+
+vLLM-Omni's guide claims "1.5x–3.6x speedup for large images and videos" from SP and warns it is "not for small images (under 1024px)", where the overhead exceeds the benefit.
+
+**Keep the SP group inside the NVLink domain.** For 720p on Ulysses 8, each rank moves (N·d·2 B ÷ 8) × 7/8 per all-to-all × 4 per layer × 40 layers × 80 forwards = **1.08 TB per rank per clip**. At ~450 GB/s per direction on H100 NVLink, that's ~2.4 s (**1.6%** of the 155 s run). Over a 400 Gb/s NIC (50 GB/s) it's ~21.7 s (**14%**) unless hidden behind compute. ScaleFusion (MLSys 2025) exists to hide exactly this cross-machine traffic: it reports 3.60× strong scaling from 1 to 4 p4d nodes. So the scheduler places one video job per node ([L19](/lessons/19-gpu-topology-nvlink-rdma-nccl), [L20](/lessons/20-training-inference-scheduling-kueue-volcano)), or per NVL72 slice for bigger degrees ([L70](/lessons/70-rack-scale-gpu-nvl72-operations)). SP ranks share `/dev/shm` through an `emptyDir` with `medium: Memory`, never `hostIPC`.
+
+### Step caching, distillation and quantization as cost knobs
+
+| Knob | Mechanism | Published speedup | Quality risk | Operational catch |
+|---|---|---|---|---|
+| TeaCache (`--cache-backend tea_cache`) | skip a step's transformer when the timestep-modulated input barely changed (`rel_l1_thresh`, default 0.2) | 1.5–2.0× on 50-step runs; ~1.1× on few-step distilled models (vLLM-Omni guide) | artifacts as the threshold rises | needs per-model polynomial coefficients; the vLLM-Omni talk in Watch notes recent video models don't ship them, so TeaCache is unavailable there |
+| Cache-DiT (`--cache-backend cache_dit`): DBCache, TaylorSeer, SCM | reuse middle-block residuals, forecast skipped steps | ~1.7–2.2× at 50 steps with `residual_diff_threshold` 0.24 (vLLM-Omni guide) | detail loss, temporal flicker in video | per-model thresholds; summary via `--enable-cache-dit-summary` |
+| FBCache (ParaAttention) | first-block residual decides whether to reuse the rest | model-dependent | same | same |
+| Step distillation (Wan2.2-Lightning 4-step LoRA; FLUX.1 [schnell] 1–4 steps) | a student trained to take few steps, no CFG | Lightning: "x20 speed-up" (4 steps, no CFG) | prompt adherence and motion diversity | it's a different model artifact: eval, sign and version it ([L74](/lessons/74-multi-lora-adapter-serving-platform)) |
+| FP8 / NVFP4 weights and attention ([L73](/lessons/73-quantized-speculative-serving-platform)) | lower-precision GEMMs / attention | Qwen-Image-2.1, H200: 7.34 s → 6.06 s FP8 DiT (vLLM-Omni) | measured ~33 dB PSNR vs BF16 in that doc | calibration per model; derived artifact to sign |
+| Fewer steps / lower resolution + upscaler | less work | linear in steps; quadratic-ish in pixels | visible | product tier, not a hidden setting |
+
+**Amdahl decides the real number.** On the 720p 8-GPU run, assume 10 s of non-DiT time (text encoding, VAE decode, muxing; for scale, vLLM-Omni measured a Wan-family VAE decode of 720p × 189 frames at 6.0 s on one GB200):
+
+| Knob | DiT speedup | End-to-end time | End-to-end speedup | Non-DiT share | GPUs for 400 720p clips/h at 70% |
+|---|---|---|---|---|---|
+| Baseline (40 steps + CFG) | 1× | 155.1 s | 1.00× | 6% | 197 |
+| TeaCache | 1.5× | 106.7 s | 1.45× | 9% | 136 |
+| Cache-DiT | 2.0× | 82.5 s | 1.88× | 12% | 105 |
+| 4-step distilled, no CFG | 20× | 17.3 s | **8.99×** | **58%** | 22 |
+
+After distillation, the VAE is the bottleneck. That's why the frameworks now ship VAE fast paths (vLLM-Omni's `lossless` VAE path decoded the same clip in 3.26 s instead of 6.00 s, bit-identical), VAE patch parallelism and light VAEs.
+
+**Every knob is a quality tier, so gate it like a release** ([L31](/lessons/31-evaluation-release-gating-canary-weights), [L32](/lessons/32-offline-online-eval-consistency-llm-judge)). Use a golden prompt set with fixed seeds per class, compute LPIPS/PSNR against the reference path plus a prompt-adherence score, and add human or LLM-judge review for motion and faces. Then **expose the knob in the API** (for example `quality: lossless | high | fast`, which vLLM-Omni already implements per request for MiniMax-H3's Cache-DiT profile) so price and SLO follow the choice. A silent threshold change is a quality incident that no latency SLO catches.
+
+## Concrete commands & config
+
+### Video worker on vLLM-Omni v0.34.0 (Wan2.2 T2V A14B, one job per 8-GPU node)
+
+```bash
+# Weights from a digest-pinned, read-only image volume at /models; key from a Secret; no hub access (L27, L68).
+export HF_HUB_OFFLINE=1                                  # VLLM_API_KEY via secretKeyRef in the pod spec
+export VLLM_OMNI_SERVER_STORAGE__PATH=/var/tmp/out       # emptyDir; the job service copies results out
+export VLLM_OMNI_SERVER_STORAGE__FILE_TTL=3600           # local outputs expire (sweep every 300 s by default)
+# 2 (CFG branches) x 4 (Ulysses) = 8 GPUs inside one NVLink node; one job at a time; VAE decode spread over 8 GPUs;
+# pixel cap 1280x720 (the default is 7680*4320, i.e. 8K). v0.34.0's feature matrix: Wan2.2 supports SP, CFG-parallel,
+# TP, HSDP, VAE patch parallel and Cache-DiT, but NOT TeaCache, quantization or --step-execution (cancel is per request).
+vllm serve /models/wan2.2-t2v-a14b --omni --port 8091 \
+  --cfg-parallel-size 2 --usp 4 \
+  --max-num-seqs 1 \
+  --vae-patch-parallel-size 8 \
+  --max-generated-image-size 921600
+# Optional, behind a quality tier only: --cache-backend cache_dit --cache-config '{"residual_diff_threshold": 0.24}'
+```
+
+### Image worker with request batching
+
+```bash
+# Fuse up to 4 same-shape requests, waiting up to 20 ms for peers; cap at 2048x2048.
+vllm serve /models/qwen-image --omni --port 8091 \
+  --max-num-seqs 4 --request-batch-max-wait-ms 20 \
+  --max-generated-image-size 4194304
+
+# SGLang Diffusion v1.0.0 equivalent with Prometheus metrics (off by default).
+# batching.json holds per-resolution caps, e.g. {"resolution": "2048x2048", "max_batch_size": 1}.
+sglang serve --model-path /models/flux.1-dev --port 30010 \
+  --batching-mode dynamic --batching-max-size 8 --batching-delay-ms 5 \
+  --batching-config /etc/genmedia/batching.json \
+  --enable-metrics
+```
+
+### The job API, as the engine sees it (the job service wraps this)
+
+```bash
+id=$(curl -s http://video-worker-0:8091/v1/videos -H "Authorization: Bearer $VLLM_API_KEY" \
+  -F "prompt=A cinematic tracking shot of a mountain lake at sunrise" \
+  -F "width=1280" -F "height=720" -F "num_frames=81" -F "fps=16" -F "num_inference_steps=40" | jq -r .id)
+curl -s http://video-worker-0:8091/v1/videos/$id -H "Authorization: Bearer $VLLM_API_KEY" | jq .status   # queued | in_progress | completed | failed
+curl -s -X DELETE http://video-worker-0:8091/v1/videos/$id -H "Authorization: Bearer $VLLM_API_KEY"       # bounded abort (VLLM_OMNI_ABORT_TIMEOUT=2 s)
+# GET /v1/videos lists EVERY job on this process: never expose the engine port to tenants.
+```
+
+### Worker pod shape (image volume, shm, egress label, no SA token)
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: video-worker-0
+  namespace: genmedia
+  labels: {genmedia.platform/tier: worker-video, genmedia.platform/egress: scheduler-and-safety-only}
+  annotations: {genmedia.platform/max-pixels: "921600"}
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: engine
+      image: registry.internal/genmedia/vllm-omni:v0.34.0@sha256:<digest>
+      args: ["serve", "/models/wan2.2-t2v-a14b", "--omni", "--cfg-parallel-size", "2", "--usp", "4"]
+      env:
+        - {name: HF_HUB_OFFLINE, value: "1"}
+        - {name: VLLM_OMNI_SERVER_STORAGE__FILE_TTL, value: "3600"}
+        - name: VLLM_API_KEY
+          valueFrom: {secretKeyRef: {name: engine-key, key: k}}
+      resources: {limits: {nvidia.com/gpu: 8}}
+      securityContext: {runAsNonRoot: true, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false,
+                        capabilities: {drop: ["ALL"]}, seccompProfile: {type: RuntimeDefault}}
+      volumeMounts:
+        - {name: weights, mountPath: /models, readOnly: true}
+        - {name: dshm, mountPath: /dev/shm}          # NCCL / SP shared memory without hostIPC
+        - {name: out, mountPath: /var/tmp/out}
+  volumes:
+    - name: weights
+      image: {reference: "registry.internal/weights/wan2.2-t2v-a14b-bundle@sha256:<digest>", pullPolicy: IfNotPresent}
+    - {name: dshm, emptyDir: {medium: Memory, sizeLimit: 16Gi}}
+    - {name: out, emptyDir: {sizeLimit: 200Gi}}
+```
+
+### Worker egress: only the scheduler and the safety tier
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: worker-egress, namespace: genmedia}
+spec:
+  podSelector: {matchLabels: {genmedia.platform/egress: scheduler-and-safety-only}}
+  policyTypes: [Egress, Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {genmedia.platform/tier: scheduler}}}]
+  egress:
+    - to: [{podSelector: {matchLabels: {genmedia.platform/tier: safety}}}]
+    - to: [{podSelector: {matchLabels: {genmedia.platform/tier: scheduler}}}]
+    - to: [{podSelector: {matchLabels: {genmedia.platform/tier: worker-video}}}]   # NCCL between pods if a job spans pods
+# No DNS to the internet, no object store, no metadata service: finished frames leave only via the safety tier.
+```
+
+### Autoscale on backlog, not GPU utilization (KEDA v2.21.2)
+
+```yaml
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: video-720p, namespace: genmedia}
+spec:
+  scaleTargetRef: {name: video-worker-720p}        # one replica = one 8-GPU node
+  minReplicaCount: 8                               # warm floor: a cold node pulls 54 GB + warmup before taking work
+  maxReplicaCount: 48
+  cooldownPeriod: 1800
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        # backlog in node-seconds of work / seconds per replica you want to clear it in (300 s)
+        query: sum(genmedia_jobs_queued{class="video-720p"}) * 155 / 300 + sum(genmedia_jobs_running{class="video-720p"})
+        threshold: "1"
+```
+
+### Provenance signing (what the signer tier runs, c2patool 0.27.23)
+
+```json
+{
+  "claim_generator_info": [{"name": "genmedia-platform", "version": "79.0"}],
+  "alg": "es256",
+  "ta_url": "http://timestamp.digicert.com",
+  "assertions": [
+    {"label": "c2pa.actions.v2", "data": {"actions": [
+      {"action": "c2pa.created",
+       "digitalSourceType": "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+       "softwareAgent": {"name": "example-dit-video", "version": "2026.12"}},
+      {"action": "c2pa.watermarked.unbound"}]}}
+  ]
+}
+```
+
+```bash
+c2patool out.jpg -m manifest.json -o signed.jpg -f      # in production the key lives in a KMS/HSM-backed signer, not a file
+c2patool signed.jpg | jq '.validation_state'           # lab: "Valid" with signingCredential.untrusted (sample test cert)
+```
+
+Use `c2pa.watermarked.bound` when the watermark is registered as a soft binding to the manifest. C2PA 2.3+ then requires a `c2pa.soft-binding` assertion, or validation fails with `assertion.action.softBindingMissing`.
+
+## Failures & fixes
+
+| Symptom | Likely cause | Check | Fix |
+|---|---|---|---|
+| Video queue wait explodes after a launch or marketing push; GPUs were "only" at 80% | Burst arithmetic: excess work ÷ spare capacity, plus a node lead time of many minutes | backlog node-seconds per class; arrivals vs completions; `vllm_omni:stage_waiting_requests` | Backlog-based autoscaling with a warm floor; per-tenant concurrency caps; a "relaxed" tier that can wait; shed new jobs with a clear ETA instead of accepting what you can't finish |
+| Image p95 rises when video traffic rises | One shared queue / pool: 5 s images wait behind 155 s clips | queue wait by class | Separate queues and pools per class; never let video and image share a FIFO |
+| Batching enabled, throughput unchanged | Free-form resolutions or mixed LoRAs: the compatibility key never matches; FIFO head-of-line | batch-size histogram (`sglang:diffusion_generation_batch_size`); requests per shape | Fixed resolution buckets, queue per bucket, small collection window; skip batching for video |
+| Jobs vanish after a pod restart; users poll 404s | vLLM-Omni `VIDEO_STORE` is in-process; the TTL sweeper also deletes records | job-service vs engine state; restart timestamps | Durable job service owns state; engine is a worker; copy outputs to the bucket on completion |
+| Tenant A downloads tenant B's video | Engine `/v1/videos` exposed behind the gateway; no owner field | gateway routes; access logs on `/v1/videos` list/content | Never expose engine ports; owner-checked signed URLs from the job service |
+| 4K or 2K-long-video requests OOM a node, and retry, and OOM again | No pixel/frame caps; vLLM-Omni's default image cap is 8K; retries on deterministic failures | `vllm_omni:peak_memory_mb`; failure reason; retries per job | Per-class caps at the gateway and `--max-generated-image-size`; VAE tiling/patch parallel; no retry on OOM, reject with a reason |
+| Adding GPUs to SP makes jobs slower | SP over PCIe or across nodes; degree doesn't divide heads (Wan 40 heads, Ulysses 16); short sequences | `nvidia-smi topo -m`; per-step time vs degree; NCCL traffic | SP inside the NVLink domain; Ring or UAA when heads don't divide; no SP for small images |
+| Cost knob shipped, complaints about "smeared" faces or flicker | Cache threshold or distillation changed quality; no gate | golden-prompt LPIPS/PSNR, human review by class | Quality tiers exposed in the API; release gates per knob; roll back the threshold like a model |
+| Distilled model is 20× faster on the DiT but jobs only 5–9× faster | Amdahl: VAE decode, text encoder and mux now dominate | `vllm_omni:vae_decode_s`, `diffusion_exec_s`, `diffusion_postprocess_s` | VAE fast path / patch parallel / light VAE; encode prompts once; overlap muxing |
+| Long-video jobs finish but SLO dashboards show nothing | Engine histogram buckets stop at 300 s (`SECONDS_BUCKETS`), so long jobs land in `+Inf` | `vllm_omni:e2e_request_latency_s_bucket{le="+Inf"}` vs `le="300"` | Job-service histogram with buckets to 3,600 s; SLO thresholds on bucket boundaries |
+| Safety classifier outage, outputs still flowing | Fail-open wiring or a "temporary bypass" flag | released jobs without a safety verdict | Fail closed: hold outputs, page; classifier SLO; no bypass flag in prod |
+| Re-uploaded takedown target reappears | Exact-hash (SHA-256) blocklist; any re-encode changes it | pHash distance of reported items vs new outputs | Perceptual hashing (lab: re-encode and resize gave distance 0 of 64); share hashes (StopNCII, NCMEC Take It Down) |
+| "Our images carry C2PA" but platforms show nothing | Manifest stripped by re-encode, resize or a CDN optimizer | `c2patool` on the delivered file (lab: "No claim found" after one re-encode) | Watermark soft binding + manifest repository; deliver originals; keep CDN transforms C2PA-aware |
+| Cold video nodes take 10+ minutes before accepting work | 54 GB bundle pull, compile, warmup | creation→Ready (`kube_pod_status_ready_time - kube_pod_created`); first-job latency | Image volumes with node-local cache ([L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate)), warm floor, predictive scale-up before known peaks |
+
+## Security & hardening
+
+A generation platform has the usual inference attack surface (weights, images, keys, endpoints; [L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening)) plus one that LLM text platforms mostly don't: **the output itself can be the harm**. Non-consensual intimate imagery (NCII), child sexual abuse material (CSAM) and impersonation of real people are concrete legal obligations with deadlines. Provenance labeling is now required by law in the EU and California. Treat the output pipeline as a security boundary with the same rigor as the weight registry.
+
+### Threat table
+
+| Threat | Example | Control |
+|---|---|---|
+| Malicious pipeline code in weights | A Hub repo whose `model_index.json` points at custom code; Diffusers' `trust_remote_code` gate bypassed via `custom_pipeline` and local components (CVE-2026-44513, CVE-2026-45804, fixed in 0.38.0) | Diffusers ≥ 0.38.0 (latest 0.43.0); never `--trust-remote-code`; safetensors only; offline load from a signed bundle |
+| Swapped or poisoned components | A VAE, text encoder or LoRA swapped inside an otherwise-signed DiT release | One signed bundle: DiT + VAE + text encoder + scheduler config + LoRAs + **classifier weights**, digest-pinned image volume |
+| Tenant LoRAs as abuse tools | A LoRA trained on one real person's face, used for NCII or impersonation | LoRA upload review (training-data attestation, likeness consent), classifier eval on the LoRA, per-tenant namespaces, signed adapters bound to the base digest ([L74](/lessons/74-multi-lora-adapter-serving-platform)) |
+| Cross-tenant output access | Engine `GET /v1/videos` lists every job; guessable job ids | Engines never tenant-facing; owner on every job; short-lived signed URLs; per-tenant bucket + KMS key |
+| Hostile reference inputs | 512 MiB uploads per role, decoder bugs, URL fetch to internal services | Gateway size and type caps; sandboxed decode; uploads via the job service, no server-side URL fetch ([L77](/lessons/77-multimodal-serving-platform)) |
+| Compute abuse | 8K, 20 s, 100-step requests from a free account | Per-class caps (pixels, frames, steps, n), cost estimate charged at admission, per-tenant concurrency |
+| NCII and "nudify" | Image-to-video of an uploaded photo of a real person; prompt evasion | Prompt + reference classifiers before GPU, output classifiers after; fail closed; account-level abuse scoring; 48 h takedown + hash sharing |
+| CSAM | Generated or edited sexual content involving minors | Block on any minor signal; hash match for known material; classifiers for novel material; NCMEC report, 1-year preservation; restricted reviewer access |
+| Provenance key misuse | A stolen C2PA signing key used to label fakes as yours, or real photos as AI-made | Key in KMS/HSM; only the signer tier can call it; per-product certificate; audit every signature; revocation plan |
+| Provenance stripping | Re-encode, crop or screenshot drops the manifest | Watermark as soft binding + manifest repository lookup; robust in-generation watermarks; don't overclaim |
+
+### 1. Weights, checkpoints and bundles
+
+A diffusion "model" is several artifacts: the DiT (often two experts), the VAE, one or two text encoders (umT5, CLIP, an LLM), a scheduler config, optional LoRAs and distilled variants, plus the **safety classifier models** that gate the output. Sign them as **one bundle** with provenance back to the upstream release (sigstore model-transparency v1.1.1 or cosign over an OCI artifact; [L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L73](/lessons/73-quantized-speculative-serving-platform)). Ship it as a digest-pinned, read-only image volume. A swapped classifier is as dangerous as a swapped DiT, because it silently turns off the output gate. Store weights in buckets with per-pool read-only IAM, KMS encryption and no public ACLs. Load **safetensors only**, with `HF_HUB_OFFLINE=1`. The Diffusers advisories are a reminder that `trust_remote_code=False` was not a real boundary before 0.38.0. The gate lived in `download()`, so `custom_pipeline` and local-component paths skipped it.
+
+### 2. Container images, registries and signing
+
+Same as any GPU serving image ([L12](/lessons/12-node-container-hardening-supply-chain)): a private registry, cosign-signed images (cosign v3.1.6) verified at admission (Kyverno v1.20.0 `verifyImages` or the platform's verifier), SBOMs, and digest pins rather than tags. Diffusion images carry ffmpeg and image codecs for muxing and decoding uploads. Those are classic CVE magnets, so scan them and keep the decode path in a separate, sandboxed container when you accept uploads.
+
+### 3. Secrets, including the provenance signing key
+
+Engine API keys come from `secretKeyRef` and never reach clients. The C2PA signing key is the platform's most sensitive *output* credential. Whoever holds it can make any file say "made by your product, unmodified", or make a real photo claim to be AI-generated. Keep it in a KMS or HSM. Give exactly one tier (the signer) permission to call it, and keep that tier off the GPU workers. Get the certificate from a CA on the C2PA Trust List (otherwise validators report `signingCredential.untrusted`, as my lab's sample cert did), add RFC 3161 timestamps so signatures stay valid after the cert expires, and audit every signature against a job id.
+
+### 4. Network isolation
+
+Workers have no internet, no object-store credentials and no metadata-service access. They take jobs from the scheduler and hand frames to the safety tier, nothing else (the NetworkPolicy above). Finished media leaves the cell only through **safety → signer → bucket**. SP and NCCL traffic stays inside the node or the NVLink domain ([L46](/lessons/46-gpu-cluster-networking-fleet-scale)).
+
+### 5. Admission and RBAC (tested on kube-apiserver v1.37.3)
+
+The `genmedia-pool-guardrails` ValidatingAdmissionPolicy has 12 rules, bound to namespaces labeled `genmedia.platform/enforce=true`. In a server-side dry run, all 4 good pods (a video worker, an image worker, a safety classifier, a signer) were admitted and **13/13 bad pods were denied**:
+
+| Bad pod | Denied by | Rule |
+|---|---|---|
+| no tier label | VAP | `genmedia.platform/tier` must be gateway, scheduler, worker-image, worker-video, safety or signer |
+| weights volume `:latest` | VAP | images **and model image volumes** pinned by `@sha256`; no hostPath |
+| `hostIPC: true` "for NCCL" | PSS restricted (and VAP in a namespace without PSS) | no hostNetwork/hostIPC/hostPID; `/dev/shm` via `emptyDir` Memory |
+| `runAsNonRoot: false` | PSS restricted (and VAP without PSS) | non-root, read-only root FS, no privilege escalation |
+| worker mounts SA token | VAP | GPU workers and classifiers don't mount ServiceAccount tokens |
+| literal `VLLM_API_KEY` | VAP | keys from `secretKeyRef` |
+| `--trust-remote-code` | VAP | offline load, no remote code (cites the Diffusers CVEs) |
+| `HF_HUB_OFFLINE` missing | VAP | same |
+| worker mounts `c2pa-signing-chain` | VAP | only the signer tier mounts `c2pa-*` secrets |
+| worker without the egress label | VAP | workers carry `genmedia.platform/egress=scheduler-and-safety-only` (the NetworkPolicy selector) |
+| video worker without `FILE_TTL` | VAP | `VLLM_OMNI_SERVER_STORAGE__FILE_TTL` ≤ 86,400 |
+| `max-pixels` 33,177,600 (8K) | VAP | workers declare a pixel cap ≤ 8,294,400 (4K UHD) |
+| safety pod `fail-mode: open` | VAP | classifiers declare `fail-mode=closed` |
+
+Two of the bad pods were caught by Pod Security `restricted` before the VAP ran. That's defense in depth working, and I re-ran them in a namespace without PSS to confirm the VAP catches them too. Labels and annotations only *declare* intent, so they need enforcement behind them: the NetworkPolicy keys off the egress label, and the gateway reads the same envelope registry that sets `max-pixels`. For RBAC, `pods/exec` and `attach` in `genmedia` give access to unreleased outputs and the engine key, so restrict them to break-glass. The human review queue for flagged content is its own RBAC domain, audited, with access limited to trained reviewers.
+
+### 6. The job API is a multi-tenant data store
+
+Every job record carries an owner, a tenant, a class, the prompt (treat it as PII), a cost and a safety verdict. Results are fetched only through short-lived signed URLs minted after an owner check, from a per-tenant bucket with a per-tenant KMS key and a lifecycle TTL. Uploads (reference images and videos) get the same TTL. Log fetches. Prompts and outputs must not end up in shared eval sets or traces without the same controls, and blocked content must never end up there at all.
+
+### 7. Prompt and input safety (before GPU time)
+
+Classify the prompt **and** any reference media before scheduling. Text alone misses "animate this photo". The high-risk pattern is **a real person's likeness plus sexual or degrading content**, which usually arrives as image-to-image or image-to-video of an uploaded photo. Detect faces in references, check for minors, and block sexual edits of real people unless there is verified consent. Rate-limit and score accounts: abuse is often a few accounts iterating on evasions. Checking before the GPU also saves money, since a blocked 720p job would have cost ~1,241 GPU-seconds.
+
+### 8. Output safety: classifiers, hash matching, reporting
+
+- **Classifiers on outputs**, on sampled frames for video, for nudity/sexual content, minors, violence and likeness to known public figures. They run after generation and before signing and delivery, and they **fail closed**: no verdict means no release.
+- **Hash matching** catches *known* material only. Use industry known-CSAM hash lists (NCMEC and PhotoDNA-class services) and StopNCII hashes for adult NCII. Generated material is novel, so hashes alone are never enough. They do power **re-upload blocking**.
+- **CSAM**: hold the output, report to NCMEC's CyberTipline as 18 U.S.C. 2258A requires (NCMEC asks providers to use its "Generative AI" annotation for AI-generated or altered material), and preserve the report and related content for **one year** (the REPORT Act's preservation period). Store it in a locked-down, access-logged location, never in normal buckets, logs or eval sets.
+- **NCII**: the TAKE IT DOWN Act requires covered platforms to remove reported NCII, *including AI "digital forgeries"*, and known identical copies within **48 hours** of a valid request. The FTC has enforced it since 19 May 2026. Keep a **takedown index** (perceptual hash → job id → account) so you can find "known identical copies" of your own outputs and ban the source account. My lab shows why it has to be perceptual: SHA-256 matched **0 of 5** edited copies, while a 64-bit DCT pHash gave Hamming distance **0** for JPEG q75 and a 50% resize, **2** for +20% brightness, **14** for an 80% center crop, **30** for a mirror flip, and **36** for an unrelated image. Thresholds and multiple hash types (including flip-invariant ones) matter.
+
+### 9. Provenance: C2PA plus watermarking, and what each survives
+
+What `provenance_lab.py` measured (1024² image; c2patool 0.27.23 with its bundled sample ES256 test cert; invisible-watermark 0.2.0 with a 48-bit payload):
+
+| Test | C2PA manifest | dwtDct watermark | dwtDctSvd watermark |
+|---|---|---|---|
+| Fresh output (signed / embedded) | `Valid`, `c2pa.created` + `trainedAlgorithmicMedia`; +88 KB file size; sign took 64 ms on CPU | **0.54** of bits (fails even unedited on this image) | **1.00**; PSNR 37.6 dB; ~270 ms embed / ~195 ms decode per 1 MP on CPU |
+| One byte flipped in the pixel data | `Invalid`: `assertion.dataHash.mismatch` | — | — |
+| Re-encode through PIL (JPEG q90) | **"No claim found"** | — | **0.98** after the strip |
+| JPEG q75 / q50 | (gone after any re-encode) | 0.48 / 0.48 | **0.94** / 0.65 |
+| Resize 50% and back | (gone) | 0.54 | 1.00 |
+| 80% center crop / rotate 5° | (gone) | 0.52 / 0.52 | **0.48 / 0.48** (chance) |
+| Brightness +20% | (gone) | 0.92 | 0.19 (bits inverted) |
+
+Lessons: **C2PA proves integrity and origin when present, and its absence proves nothing.** A classical post-hoc watermark survives benign re-encoding but not simple geometric edits, and the SDXL-era `dwtDct` method didn't even survive *no* edit on this image. Production systems use stronger **in-generation** watermarks (for example, fine-tuning the VAE decoder so every output carries the mark) or learned watermarks. They register the watermark as a C2PA **soft binding** (`c2pa.watermarked.bound` plus a `c2pa.soft-binding` assertion) so a stripped file can be resolved back to its manifest through a repository. C2PA 2.4 (April 2026) added a `c2pa.ai-disclosure` assertion for machine-readable AI transparency and `c2pa.repository-receipt` (proof that a manifest reached a repository). 2.5 (October 2026) added Soft Binding Resolution API discovery endpoints, ML-DSA post-quantum signatures, and embedding for **SafeTensors and ONNX**, so the same credential format can now cover your weights as well as your outputs. The law now asks for this: **EU AI Act Art. 50(2)** requires machine-readable marking of synthetic output ([L78](/lessons/78-realtime-speech-voice-serving-platform) has the dates). **California's AI Transparency Act** (Bus. & Prof. Code 22757 et seq., operative 2 Aug 2026) requires a free verification tool and, "to the extent it is technically feasible", a latent disclosure in generated image, video and audio. That disclosure carries the provider name, system name and version, creation time and a unique identifier, and must be "permanent or extraordinarily difficult to remove". The original text applied only to systems with over 1,000,000 monthly users. A December 2026 secondary summary reports that SB 1000 (approved 30 Sep 2026) deleted that threshold and added a created-vs-altered field. I couldn't load leginfo to confirm this, so check the current text before quoting it. Hosting-platform duties begin 1 Jan 2027. Engineers should read that as manifest + watermark + repository, not manifest alone. (Summaries for engineers, not legal advice.)
+
+### 10. Patch floors (as of 2026-12-17)
+
+Diffusers **≥ 0.38.0** (latest 0.43.0) for CVE-2026-44513 and CVE-2026-45804. vLLM-Omni v0.34.0 (no published repository advisories) on top of vLLM, so track vLLM's advisory feed as well ([L77](/lessons/77-multimodal-serving-platform) and [L78](/lessons/78-realtime-speech-voice-serving-platform) list the media-path ones). c2patool / c2pa-rs current (0.27.23 / 0.92.8). ffmpeg and image codecs in the worker and decode images at distro-patched versions, rebuilt on CVE.
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Async generation breaks two habits from synchronous serving. First, a request-latency histogram on the engine doesn't describe the product. Users experience **time from submit to start** (queue wait, which capacity owns) and **time from submit to a deliverable** (completion, which steps, resolution and the safety/sign path own), per class, with optional previews in between. Second, **HTTP 202 means nothing**: the job can still fail, be cancelled, time out or be blocked by safety hours later. So the SLIs live in the **job service**, not the engine. Engine metrics explain *why* a job was slow; they don't define the SLO ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache) for engine-level SLIs, [L50](/lessons/50-slo-error-budget-alerting-fleet-scale) for burn-rate mechanics, and the [SRE hub](/sre-slis-slos-slas)).
+
+**What to watch:** queue depth and **backlog in node-seconds** per class, against ready nodes. Queue wait and completion per class. Per-step latency and steps per job (a cache threshold or step-count change shows up here first). VAE decode and postprocess share. Peak memory vs the node's headroom. Job outcomes by reason, and safety verdicts by category. Signer latency and errors. Webhook delivery lag. GPU availability (allocatable vs requested, XID errors). Creation→Ready time for new nodes.
+
+**SLIs an SRE owns here:**
+- **Queue wait (submit → first denoise step), per class:** custom job-service histogram `genmedia_job_queue_wait_seconds{class}`, with buckets that include your SLO thresholds (5, 120 s) and go out to 3,600 s. Engine views: `vllm_omni:request_queue_wait_s` and `vllm_omni:stage_in_queue_s{stage}`, `sglang:diffusion_queue_time_seconds`. These only see the engine's own queue, not the job service's.
+- **Completion latency (submit → delivered, signed URL ready), per class, resolution and step tier:** `genmedia_job_completion_seconds{class,steps_tier}` (custom). Engine views: `vllm_omni:e2e_request_latency_s`, `sglang:diffusion_request_latency_seconds`. vLLM-Omni's `SECONDS_BUCKETS` top out at **300 s**, so every 720p 1-GPU or long-video job falls into `+Inf` there. That's why the SLO histogram belongs to the job service.
+- **Time to first preview (video tiers that stream previews):** `genmedia_job_first_preview_seconds` (custom; submit → first decoded preview frame). Only models with `--step-execution` support can emit mid-run previews in vLLM-Omni, and Wan2.2 is not one of them at v0.34.0. `vllm_omni:image_ttfp_s` is a **stage-level** "time to first output" for single images (it excludes API queueing), not a preview SLI.
+- **Job success:** `genmedia_jobs_finished_total{class,outcome}` (custom; `outcome` = `delivered`, `failed`, `timeout`, `cancelled_by_user`, `blocked_safety`). Error = `failed` + `timeout` ÷ (all − `cancelled_by_user` − `blocked_safety`). Engine views: `vllm_omni:requests_failed{reason}` (`stage_error`, `client_abort`, `client_disconnect`, `unknown`), `vllm_omni:requests_success{finished_reason}`, `sglang:diffusion_requests_total{status}` (exclude `is_warmup="true"`).
+- **Safety block rate (its own SLI, never an error):** `blocked_safety ÷ finished`, per category and tenant. A sudden rise means abuse or a classifier regression. A drop to zero means the classifier may be bypassed. Track classifier availability and latency too (`genmedia_safety_verdict_seconds`, custom), because a fail-closed classifier outage becomes a job-success outage.
+- **Goodput:** `genmedia_gpu_seconds_total{outcome}` (custom, node-seconds × GPUs per job) → delivered GPU-seconds ÷ all GPU-seconds. Cancelled-but-drained jobs (Wan in request mode), failures, retries and safety-blocked outputs count against it.
+- **Per-step and stage costs (diagnostic):** `vllm_omni:denoise_step_latency_s`, `diffusion_exec_per_step_s`, `num_inference_steps`, `vae_decode_s`, `diffusion_postprocess_s`, `peak_memory_mb`, `image_pixels`. On SGLang: `sglang:diffusion_stage_host_latency_seconds{stage}` and `diffusion_generation_batch_size`.
+- **GPU availability and cold start:** `kube_node_status_allocatable{resource="nvidia_com_gpu"}` vs requested, `DCGM_FI_DEV_XID_ERRORS`, and creation→Ready (`kube_pod_status_ready_time - kube_pod_created`) for workers.
+
+```promql
+# Queue wait p95 per class (job-service histogram)
+histogram_quantile(0.95, sum by (le, class) (rate(genmedia_job_queue_wait_seconds_bucket[10m])))
+
+# SLO error ratio: video-720p jobs that waited more than 120 s to start
+1 - (sum(rate(genmedia_job_queue_wait_seconds_bucket{class="video-720p",le="120"}[30m]))
+     / sum(rate(genmedia_job_queue_wait_seconds_count{class="video-720p"}[30m])))
+
+# Completion p95 per class and step tier
+histogram_quantile(0.95, sum by (le, class, steps_tier) (rate(genmedia_job_completion_seconds_bucket[30m])))
+
+# Engine-side: share of vLLM-Omni requests beyond the 300 s top bucket (a bucket-layout smell)
+1 - (sum(rate(vllm_omni:e2e_request_latency_s_bucket{le="300"}[1h])) / sum(rate(vllm_omni:e2e_request_latency_s_count[1h])))
+
+# Backlog in minutes of fleet time per class (capacity page when > 10)
+sum by (class) (genmedia_backlog_node_seconds) / 60
+  / sum by (class) (genmedia_ready_nodes)
+
+# Job error ratio (excludes user cancels and safety blocks)
+sum(rate(genmedia_jobs_finished_total{outcome=~"failed|timeout"}[30m]))
+  / sum(rate(genmedia_jobs_finished_total{outcome!~"cancelled_by_user|blocked_safety"}[30m]))
+
+# Safety block rate per category (alert on sudden change in either direction)
+sum by (category) (rate(genmedia_jobs_finished_total{outcome="blocked_safety"}[1h]))
+  / ignoring(category) group_left sum(rate(genmedia_jobs_finished_total[1h]))
+
+# Goodput: delivered GPU-seconds over all GPU-seconds
+sum(rate(genmedia_gpu_seconds_total{outcome="delivered"}[1h])) / sum(rate(genmedia_gpu_seconds_total[1h]))
+
+# Per-step latency p50 by model (cache-threshold or kernel regressions show here first)
+histogram_quantile(0.5, sum by (le, model_name) (rate(vllm_omni:denoise_step_latency_s_bucket[15m])))
+
+# Engine failures by reason; SGLang queue depth (opt-in --enable-metrics)
+sum by (reason) (rate(vllm_omni:requests_failed[15m]))
+sum by (replica) (sglang:diffusion_num_queue_reqs)
+
+# GPU availability: allocatable GPUs in the genmedia pools, and XID errors
+sum(kube_node_status_allocatable{resource="nvidia_com_gpu", node=~"genmedia-.*"})
+sum by (Hostname) (increase(DCGM_FI_DEV_XID_ERRORS[10m])) > 0
+```
+
+**Example SLOs (examples, not recommendations):**
+
+| SLI (30 d) | Image 1 MP (standard) | Video 480p 5 s | Video 720p 5 s | Relaxed / batch tier |
+|---|---|---|---|---|
+| Queue wait (submit → first step) | 95% ≤ 5 s | 95% ≤ 120 s | 95% ≤ 120 s | 99% ≤ 30 min |
+| Completion (submit → delivered) | 95% ≤ 15 s | 95% ≤ 3 min | 95% ≤ 6 min | 99% ≤ 1 h |
+| Time to first preview (preview-capable models only) | — | 95% ≤ 30 s after start | 95% ≤ 30 s after start | — |
+| Job success (excl. user cancels, safety blocks) | 99.5% | 99.5% | 99.5% | 99.5% |
+| Job API acceptance (POST → 202 within 1 s) | 99.9% | 99.9% | 99.9% | 99.9% |
+| Safety verdict available (fail-closed classifiers) | 99.95% | 99.95% | 99.95% | 99.9% |
+
+Why these are plausible on the earlier math: 720p takes 155 s on 8 GPUs, so 120 s of wait plus 155 s plus ~20 s of safety, signing and upload fits under 6 minutes with room for a retry-free tail. The queue simulation gave a p95 wait of 11 s at 80% load on 32 nodes and 53 s at 90%. A launch-day burst (p95 419 s, 41 minutes to drain) blows the budget, which is why the capacity page exists.
+
+**SLA vs SLO:** an SLA is a contract with credits. For an async product, sell **acceptance availability** (the job API takes jobs), **job success** inside a published envelope, and a **completion window per class** that is looser than the internal SLO (for example, "95% of 720p 5 s jobs delivered within 15 minutes, monthly"). Measure it at the job service from submit to delivered. The envelope lists models, resolutions, durations, step tiers, `n` per request, per-tenant concurrency and the relaxed tier's longer window. Exclusions: requests outside the envelope, **safety-blocked** content (a block is the product working), user-cancelled jobs, customer webhook endpoints that fail or are slow (we promise delivery *attempts* within N seconds, at least once), and output *quality*. Never put per-frame quality, prompt adherence or "time to first preview" in an SLA. Keep internal SLOs tighter than the contract, and generate both from the same telemetry ([SRE hub](/sre-slis-slos-slas)).
+
+**Alerting (multi-window burn rate; separate budgets per SLI and class):**
+
+| Severity | Long / short window | Burn rate | Applies to |
+|---|---|---|---|
+| Page | 1 h / 5 m | 14.4 | job success (99.5%: page when >7.2% of jobs fail over 1 h), API acceptance, safety-verdict availability |
+| Page | 6 h / 30 m | 6 | queue wait and completion per class (95% objectives: 6 × 5% = 30% of jobs late over 6 h; a 14.4 burn would need 72% late, so it fires too late) |
+| Page (capacity) | — | backlog > 10 min of fleet time for 10 m in any class | add nodes, shed or defer to the relaxed tier; node lead time makes this the real early warning |
+| Ticket | 1 d / 2 h | 3 | per-step latency drift, goodput below target, VAE share rising, safety block-rate shifts |
+| Ticket | 3 d / 6 h | 1 | weekly budget review; quality-canary drift (golden prompts per class) |
+
+```yaml
+# Sloth spec excerpt: video-720p queue-wait SLO
+version: "prometheus/v1"
+service: "genmedia"
+slos:
+  - name: "queue-wait-video-720p"
+    objective: 95
+    sli:
+      events:
+        error_query: sum(rate(genmedia_job_queue_wait_seconds_count{class="video-720p"}[{{.window}}])) - sum(rate(genmedia_job_queue_wait_seconds_bucket{class="video-720p",le="120"}[{{.window}}]))
+        total_query: sum(rate(genmedia_job_queue_wait_seconds_count{class="video-720p"}[{{.window}}]))
+    alerting:
+      name: GenmediaVideoQueueWaitBudgetBurn
+      page_alert: {labels: {severity: page}}
+      ticket_alert: {labels: {severity: ticket}}
+```
+
+**Toil & on-call signals:**
+- *Page* on job-success burn, queue-wait burn per class, backlog > 10 min of fleet time, safety-classifier unavailability (fail-closed means it's an outage), and signer errors (nothing ships unsigned).
+- *Route to security / trust & safety, not SRE:* spikes in safety blocks from one account or tenant, NCII takedown requests (48-hour clock), any CSAM hit (NCMEC report and preservation workflow), C2PA signing outside the signer identity, access to output buckets outside the job service, `pods/exec` or `attach` in `genmedia`, and new tenant LoRAs pending review.
+- *Ticket:* goodput falling (cancels draining, retries), per-step latency drift after an engine upgrade, rising `+Inf` share on engine histograms, webhook failures concentrated on one tenant.
+- *Kill the toil:* one **class envelope registry** (resolution, frames, steps, cache/distill tier, GPUs per job, service time, queue SLOs, caps) that generates gateway limits, KEDA queries, VAP values, Sloth specs and load tests; a durable job service so restarts and rollouts don't lose work; drain-aware rollouts that let running jobs finish (a 155 s job is a short drain; a 30-minute 1-GPU job isn't); and automatic golden-prompt runs for every knob change.
+
+**Failure signals:**
+- Queue wait up, per-step latency flat: capacity or burst. Look at backlog vs ready nodes and node lead time.
+- Per-step latency up at flat traffic: a kernel or engine regression, a thermal or XID-degraded node, or SP placed across NVLink domains.
+- Completion up, queue and DiT steady: VAE, safety or signer path (check `vae_decode_s`, safety verdict latency, signer latency).
+- Success fine, goodput down: users cancelling after waiting, or blocked jobs costing full GPU time. Move safety earlier and cancel cooperatively.
+- Safety block rate to zero: suspect a bypass or a broken classifier, not suddenly better users.
+- Engine dashboards calm while users complain about long videos: the 300 s bucket ceiling. Read the job-service histogram.
+
+## Interview soundbites
+
+- "Diffusion is compute-bound, not memory-bound. A 720p Wan2.2 clip is 75,600 tokens per forward, 80 forwards with CFG, about 522 PFLOP. On one H100 that's 17 minutes; on 8 it's 155 s. Batching is how LLMs make money; for video the money is in fewer steps, cheaper steps and parallelism inside the NVLink domain."
+- "It's an async product. POST returns 202 with a job id; a durable job service owns state, owner checks and signed URLs. vLLM-Omni's video store is in-process and lists every job without an owner, so the engine is a worker, never the API."
+- "Capacity is a queue, not a utilization curve. One video job pins a node at 100% SM utilization, so I scale on backlog in node-seconds: queued × 155 s ÷ 300 s target plus running. At 80% on 32 nodes the p95 wait was 11 s; a launch burst gave 419 s and 41 minutes to drain."
+- "More GPUs per job cost GPU-seconds: 1,042 on one GPU vs 1,241 on eight for a 720p clip, about 20% more fleet, bought for 2.6-minute latency instead of 17. That's a product decision, priced per class."
+- "Caching and distillation are quality tiers, not free speed. TeaCache 1.5× and Cache-DiT 2× on the DiT, a 4-step distilled model 20×, but Amdahl makes it 9× end to end, and then the VAE is 58% of the job. Every knob ships behind golden-prompt gates."
+- "Keep Ulysses inside NVLink: 1.08 TB per rank per clip is 2.4 s over NVLink and about 22 s over a 400 Gb NIC. And the degree must divide the heads: Wan's 40 heads don't divide by 16."
+- "The output is the harm surface. Prompt and reference checks before GPU time, NCII/CSAM classifiers and hash matching after, all fail-closed. CSAM goes to NCMEC with one-year preservation; NCII comes down within 48 hours under TAKE IT DOWN, plus known copies, which means perceptual hashes because SHA-256 matched none of my edited copies."
+- "C2PA proves origin when present; absence proves nothing. In my lab one re-encode stripped the manifest, the watermark survived JPEG but not a crop or a 5° rotation, and the old dwtDct method failed with no edit at all. So: manifest, robust watermark as a soft binding, and a repository. The signing key lives in an HSM behind a single signer tier."
+- "SLIs live in the job service: queue wait and completion per class, job success excluding cancels and safety blocks, and goodput. Engine histograms stop at 300 seconds, and a 95% objective needs a 6× burn page, not 14.4×."
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/gHs5ZiY80PM" title="You Might Not Need 50 Diffusion Steps — Ziv Ilan, Nvidia" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=gHs5ZiY80PM). Why watch: Ziv Ilan (NVIDIA) at AI Engineer (April 2026) on step caching as a serving knob. Covers how TeaCache decides to reuse a step, chunk-level reuse, why the threshold is a quality decision rather than a performance setting, and how TensorRT-LLM VisualGen exposes it in `cache_config`. It's the cost-knob section of this lesson from the person tuning it.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/GPTqJzNcEWs" title="How vLLM-Omni Unifies Multimodal Inference" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=GPTqJzNcEWs). Why watch: a walkthrough of vLLM-Omni's design. Covers why autoregressive and diffusion stages have different "physics", the cache backends, the parallelism flags (Ulysses/Ring SP, CFG parallel, HSDP), and the practical catch that TeaCache needs per-model coefficients recent video models don't ship. Useful context before reading the `vllm serve` flags in this lesson.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/tQDTvzjr5CQ" title="Introduction to content credentials" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=tQDTvzjr5CQ). Why watch: a W3C introduction to C2PA content credentials: manifests, assertions, the claim signature, the generative-AI digital source type and region-level assertions. Watch it before the provenance lab so `c2pa.created` + `trainedAlgorithmicMedia`, hard vs soft binding, and what validation actually proves are concrete.
+
+## References
+
+- vLLM-Omni v0.34.0: https://github.com/vllm-project/vllm-omni/tree/v0.34.0 ; videos API (async jobs, storage, TTL): https://github.com/vllm-project/vllm-omni/blob/v0.34.0/docs/serving/videos_api.md ; diffusion execution modes and batching: https://github.com/vllm-project/vllm-omni/blob/v0.34.0/docs/design/feature/diffusion_continuous_batching.md ; sequence parallel: https://github.com/vllm-project/vllm-omni/blob/v0.34.0/docs/user_guide/diffusion/parallelism/sequence_parallel.md ; metrics: https://github.com/vllm-project/vllm-omni/blob/v0.34.0/vllm_omni/metrics/definitions.py
+- SGLang Diffusion (v1.0.0): production metrics https://github.com/sgl-project/sglang/blob/v1.0.0/docs/docs/sglang-diffusion/production_metrics.mdx ; dynamic batching https://github.com/sgl-project/sglang/blob/v1.0.0/docs/docs/sglang-diffusion/dynamic_batching.mdx ; source https://github.com/sgl-project/sglang/tree/v1.0.0/python/sglang/multimodal_gen
+- TensorRT-LLM (VisualGen docs on `main`): https://github.com/NVIDIA/TensorRT-LLM
+- xDiT (USP, PipeFusion, CFG parallel): https://github.com/xdit-project/xDiT ; cache-dit: https://github.com/vipshop/cache-dit ; Diffusers: https://github.com/huggingface/diffusers
+- Wan2.2 (configs, efficiency table): https://github.com/Wan-Video/Wan2.2
+- ScaleFusion, MLSys 2025: https://proceedings.mlsys.org/paper_files/paper/2025/hash/a2fe4bb50fc6f3564cee1551d6309fea-Abstract-Conference.html
+- Latent Space, "A Technical History of Generative Media" (fal.ai founders): https://www.youtube.com/watch?v=hviDWXchDx0
+- Diffusers advisories: https://github.com/advisories/GHSA-98h9-4798-4q5v (CVE-2026-44513) ; https://github.com/advisories/GHSA-7wx4-6vff-v64p (CVE-2026-45804)
+- C2PA specification 2.5 (version history, soft binding, AI disclosure, repository receipt): https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification.html ; 2.4: https://spec.c2pa.org/specifications/specifications/2.4/specs/C2PA_Specification.html ; conformance and trust list: https://c2pa.org/conformance/ ; c2pa-rs and c2patool: https://github.com/contentauth/c2pa-rs
+- invisible-watermark (dwtDct, dwtDctSvd): https://github.com/ShieldMnt/invisible-watermark
+- FTC, Complying with the TAKE IT DOWN Act: https://www.ftc.gov/business-guidance/resources/complying-take-it-down-act
+- 18 U.S.C. 2258A (provider reporting to NCMEC, preservation): https://www.law.cornell.edu/uscode/text/18/2258A ; NCMEC on generative AI: https://www.missingkids.org/theissues/generative-ai ; NCMEC Take It Down (hashing for minors): https://takeitdown.ncmec.org/ ; StopNCII: https://stopncii.org/
+- EU AI Act Article 50 FAQ: https://digital-strategy.ec.europa.eu/en/faqs/transparency-obligations-under-article-50-ai-act ; California AI Transparency Act, Bus. & Prof. Code 22757.3: https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?lawCode=BPC&sectionNum=22757.3.
+- Kubernetes ValidatingAdmissionPolicy: https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/ ; KEDA Prometheus scaler: https://keda.sh/docs/latest/scalers/prometheus/ ; Sloth: https://sloth.dev/ ; Google SRE workbook, alerting on SLOs: https://sre.google/workbook/alerting-on-slos/ ; sigstore model-transparency: https://github.com/sigstore/model-transparency
+- GPU perf engineering resources (Roofline, FlashAttention 1–4, Ring Attention, NCCL; curriculum fuel): https://github.com/wafer-ai/gpu-perf-engineering-resources
+- Related lessons: [L78 realtime speech & voice](/lessons/78-realtime-speech-voice-serving-platform), [L77 multimodal serving](/lessons/77-multimodal-serving-platform), [L74 multi-LoRA serving](/lessons/74-multi-lora-adapter-serving-platform), [L73 quantized & speculative serving](/lessons/73-quantized-speculative-serving-platform), [L72 KV-cache tiering & prefix-aware routing](/lessons/72-kv-cache-tiering-prefix-aware-routing), [L70 NVL72 operations](/lessons/70-rack-scale-gpu-nvl72-operations), [L50 SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L46 GPU cluster networking](/lessons/46-gpu-cluster-networking-fleet-scale), [L31 release gating](/lessons/31-evaluation-release-gating-canary-weights), [L27 weight registry & hydrate](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L23 DCGM & roofline](/lessons/23-gpu-observability-dcgm-nccl-roofline), [L21 serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L19 GPU topology & NCCL](/lessons/19-gpu-topology-nvlink-rdma-nccl), [L13 weights hardening](/lessons/13-ml-weights-checkpoint-hardening), [L12 node & container supply chain](/lessons/12-node-container-hardening-supply-chain), [SRE hub](/sre-slis-slos-slas).
+
+> **Not verified (treat as open questions):** no GPU, diffusion model, vLLM-Omni or SGLang server, TensorRT-LLM VisualGen, safety classifier, CSAM/NCII hash list or production watermark ran here. Wan2.2 latencies and memory come from its README (H100); FLOP counts, MFU, SP traffic and the capacity, queue and cost-knob tables are arithmetic over those numbers plus **labeled assumptions** (traffic mix, 70–80% target busy, 10 s non-DiT time, TeaCache 1.5× and Cache-DiT 2× as single points, node lead times). Engine behavior (batching keys, cancellation, job store, metrics) comes from reading v0.34.0 / v1.0.0 source and docs, not from running them. The C2PA lab used c2patool's **sample test certificate** (hence `signingCredential.untrusted`), and the watermark results are for one 1024² image and a 48-bit classical watermark, not an in-generation production scheme. The California threshold change (SB 1000) comes from a secondary summary because the leginfo fetch failed. Legal points are engineering summaries, not legal advice. The `genmedia_*` metrics are custom names for a job service you would build.
+
+## Quick self-check
+
+1. Why does diffusion serving gain little from big batches when LLM decode gains so much? What did the Wan2.2 720p FLOP and MFU math show?
+2. vLLM-Omni has request-batch and step-batch execution. What has to match for requests to share a batch, and why do free-form resolutions defeat it?
+3. Design the async job API. What does the job service own that the engine's `/v1/videos` store doesn't, and what goes wrong if you expose the engine?
+4. Compute GPU-seconds per 720p clip on 1 vs 8 GPUs. When is the 20% fleet premium worth paying?
+5. Why scale video pools on backlog node-seconds rather than GPU utilization? Write the KEDA query and explain each term.
+6. In the queue simulation, what happened at 90% load and during a launch burst, and which levers fix each?
+7. Why must the Ulysses SP group stay inside the NVLink domain? Do the 1.08 TB-per-rank arithmetic, and say what to do when the degree doesn't divide the heads.
+8. TeaCache, Cache-DiT and distillation each speed up the DiT. Why is the end-to-end gain smaller, and what becomes the bottleneck?
+9. How do you ship a cache threshold or a distilled model safely, and how do you expose it to customers?
+10. What did the Diffusers CVEs show about `trust_remote_code`, and what is in your signed bundle?
+11. Walk through the safety pipeline before and after GPU time. Which obligations have deadlines, and what must fail closed?
+12. Why did SHA-256 matching fail for re-uploads, and what pHash distances did the lab see for crop and mirror?
+13. What does a valid C2PA manifest prove, what does its absence prove, and why pair it with a watermark and a repository? Who holds the signing key?
+14. Which SLIs define this product, why do they live in the job service, and why does a 95% queue-wait objective page at a 6× burn rather than 14.4×? What goes in the SLA and what's excluded?
+
+## Next
+
+**Lesson 80:** not yet scheduled. The planned AI/ML platform track topics through Lesson 79 are complete. The standing maintenance item continues in the queue: the next quarterly fact refresh in February 2027, after Kubernetes 1.38 (rerun `fact_audit.py` and `feeds.sh`, then update the errata and the refresh flashcards), and the next lesson topic will be picked from current hyperscale interview themes.
