@@ -1,0 +1,468 @@
+# Lesson 80 — Post-training and RL infrastructure at scale (GRPO, verifiable-rewards and agentic RL fleets): colocated sleep/wake vs disaggregated async topologies, online NCCL/NIXL weight sync, long-tail rollout stragglers and partial-rollout preemption, train/inference numerical mismatch and MoE routing replay, zero-trust verifier sandbox fleets, and RL platform SLIs/SLOs
+
+> **TL;DR**: Reinforcement learning post-training (GRPO, verifiable-rewards RLVR, multi-turn agentic RL) breaks both pretraining and online-serving assumptions by coupling **inference rollout fleets** (vLLM / SGLang), **untrusted verifier/tool sandboxes**, and **distributed training engines** (FSDP2 / Megatron-Core) into one closed loop. On a 128-GPU H100 synchronous GRPO step (512 prompts × G=8 = 4,096 log-normal CoT trajectories up to 16,384 tokens), the single longest rollout pins the barrier at **310.1 s** against **69.1 s** of ideal compute — **22.3% effective GPU goodput**. Fixing it requires **disaggregated async rollouts** with bounded policy staleness (`staleness <= 1–2` steps), **partial-rollout preemption** at p95, **sub-3 s NCCL/NIXL weight broadcast** (70B FP8 = **0.23 s**, 671B MoE FP8 = **2.24 s** over 8×400G RDMA vs **167.8 s** from object storage), **token-level IS clipping + MoE routing replay** for train/inference kernel drift, and **zero-trust gVisor/Kata/Firecracker verifiers** with deny-all egress so model-generated code cannot escape or spoof rewards.
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI Platform or SRE interviewer asks *"Design a post-training / RL platform for reasoning and coding agents on 1,024–8,192 GPUs"*, they are testing whether you understand why RL is **not** "pretraining with a different loss":
+
+- **Do you know where the GPU-hours actually go?** In reasoning and agentic RL, **70–85% of wall-clock time is autoregressive rollout generation and verifier execution**, not trainer backprop. Optimizing FSDP2 all-gather by 10% barely moves step time when a single 16K-token straggler leaves 127 GPUs idle.
+- **Can you reason about colocated sleep/wake vs disaggregated async topologies?** Colocated hybrid mode (`verl` naive backend) flips 100% of GPUs between vLLM/SGLang and FSDP2 via `CuMemAllocator` sleep/wake — simple and balanced, but pays a hard sync barrier and wipes KV caches every step. Disaggregated async mode overlaps rollout and training and eliminates the straggler wall, but introduces policy staleness, partial-rollout state, rollout:trainer pool sizing, and fast cross-pool weight broadcast.
+- **Do you catch the silent correctness killers?** Forgetting `reset_prefix_cache()` after weight sync mixes stale KV blocks with new weights; FP8 rollout vs BF16 trainer kernel differences flip MoE top-k router decisions and blow up importance-sampling ratios (KL explosion); and loose verifier sandboxes let the policy literally **hack its own reward** (mutating pytest fixtures, reading env vars, or hitting the reward endpoint).
+- **Can you separate platform SLOs from ML research outcomes?** Platform SRE owns step completion, weight-sync latency, rollout goodput, staleness bounds, and verifier availability — **never** benchmark reward curves in an SLA.
+
+---
+
+## Core diagram
+
+![Post-training and RL infrastructure at scale. Top row, the closed RL loop: 1. Hybrid Controller and Prompt Queue (verl/Ray single-controller fan-out B=512 prompts times G=8 equals 4,096 trajectories per step; async staleness gate max policy lag 1 to 2 steps; partial rollout buffer preempting at p95; private Ray GCS and Dashboard with no public bind). 2. Rollout Inference Fleet (vLLM or SGLang in colocated CuMemAllocator sleep level 2 mode or disaggregated TP/EP pool fed by NCCL/NIXL CheckpointEngine broadcast; emits tokens, rollout log-probs and MoE router top-k indices for routing replay; mandatory reset_prefix_cache on every weight sync). 3. Verifier and Agent Sandbox Fleet (zero-trust gVisor, Kata or Firecracker RuntimeClass; egress deny-all NetworkPolicy; read-only rootfs; 2 vCPU, 2 GiB, 20 s cap; Little's Law sizing 92 steady slots vs 410 burst vs 738 at 20 percent timeout rate; signed reward response and immutable read-only test suite). 4. Trainer and Weight Sync (FSDP2 or Megatron-Core; GRPO/CISPO/token-level IS clipping and MoE routing replay; per-tensor reshard and NCCL/NIXL broadcast via update_weights_from_distributed; signed checkpoint lineage to versioned KMS bucket). Feedback weight-sync arrow from Trainer to Rollout Fleet: 70B FP8 0.23 s and 671B FP8 2.24 s over 8x400G RDMA. Middle row left: wire-time physics table (70B BF16 140 GB 0.47 s RDMA vs 3.7 s 1x400G vs 35.0 s object store; 70B FP8 70 GB 0.23 s vs 1.8 s vs 17.5 s; 671B MoE FP8 671 GB 2.24 s vs 17.7 s vs 167.8 s) and colocated vs disaggregated tradeoffs. Middle row right: synchronous GRPO straggler bubble bar chart for 4,096 trajectories on 128 H100s showing ideal compute 69.1 s, async partial rollout 120.0 s (over 2.5x faster), sync mean replica finish 238.3 s, and sync barrier slowest replica 310.1 s (22.3 percent goodput). Bottom row left: Security and hardening (sandbox escape and reward hacking, private control-plane and ZMQ/NCCL fabric, Dec 2026 patch floors Ray 2.52.0, vLLM 0.34.0, SGLang 0.5.23, signed SLSA checkpoint lineage, separate bucket IAM, ValidatingAdmissionPolicy). Bottom row right: SRE focus SLIs, example SLOs, multi-window burn-rate alerts, and SLA boundary.](/post-training-rl-platform.png)
+
+```mermaid
+flowchart LR
+  C["1. Hybrid Controller<br/>verl / Ray Driver<br/>B=512 x G=8 = 4,096 seqs<br/>staleness <= 1-2 steps"]
+  R["2. Rollout Fleet<br/>vLLM / SGLang<br/>Colocated sleep/wake OR<br/>Disaggregated TP/EP"]
+  V["3. Verifier Sandboxes<br/>gVisor / Kata / Firecracker<br/>egress: DENY-ALL<br/>RO test harness + signed score"]
+  T["4. Trainer + CheckpointEngine<br/>FSDP2 / Megatron-Core<br/>GRPO + TIS + MoE replay<br/>NCCL / NIXL reshard"]
+  B["Signed Checkpoint Bucket<br/>Versioned + KMS + SLSA<br/>(Trainer write-only)"]
+
+  C -->|"Prompts + seeds"| R
+  R -->|"Tokens + logprobs + code"| V
+  V -->|"Signed rewards"| T
+  R -->|"MoE router indices"| T
+  T -->|"NCCL / NIXL weight sync<br/>+ reset_prefix_cache()"| R
+  T -->|"Async durable ckpt"| B
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Colocated hybrid (sleep/wake) vs disaggregated async topologies
+
+Every production RL fleet chooses between two GPU-allocation models — and most mature platforms support both depending on model size and rollout length:
+
+| Dimension | Colocated Hybrid (`verl` `naive` backend) | Disaggregated Async (`verl` `fully_async`, StreamRL, AReaL) |
+|---|---|---|
+| **GPU placement** | Same GPUs run rollout, then sleep, then run FSDP2/Megatron training | Separate rollout pool (e.g. 60–75% GPUs) and trainer pool (25–40% GPUs) |
+| **Memory handoff** | `CuMemAllocator` `sleep(level=2)` releases weights + KV cache (`level=1` keeps base weights for LoRA/MTP); `set_expandable_segments(False)` required! | Dedicated HBM per pool; no sleep/wake fragmentation or allocator churn |
+| **Weight sync path** | Intra-node FSDP gather -> per-tensor copy into vLLM/SGLang workers | Cross-pool NCCL/NIXL broadcast (`CheckpointEngine` / `update_weights_from_distributed`) |
+| **Straggler impact** | **Severe** — every GPU waits on the single longest trajectory or hung tool call | **Eliminated** — partial-rollout preemption + continuous stream into trainer queue |
+| **Policy staleness** | Strictly on-policy (0 steps lag) | Bounded off-policy (`max_head_offpolicyness <= 1–2`, `staleness_threshold`) |
+| **Failure blast radius** | One bad GPU stalls the entire hybrid worker group | Rollout replica crash drops only its in-flight trajectories; trainer continues |
+
+**Critical colocated gotcha**: PyTorch's `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` conflicts with vLLM's `CuMemAllocator` virtual-address-preserving sleep/wake in `verl`. That is why `ActorRolloutRefWorker.update_weights` explicitly calls `set_expandable_segments(False)` and `aggressive_empty_cache()` before waking weight memory (`wake_up(tags=["weights"])`), streaming FSDP shards per-tensor, and only then waking KV cache (`wake_up(tags=["kv_cache"])`) followed by `reset_prefix_cache()`. If you wake KV cache *before* streaming weights, peak HBM spikes and OOMs mid-step.
+
+### 2. Online weight-sync wire-time math (never reload from object storage!)
+
+In GRPO/RLVR, policy weights change every **1–3 minutes**. Writing a checkpoint to S3/GCS and reloading it into rollout workers destroys utilization. Compute the exact wire time from model bytes divided by effective fabric bandwidth ([L19](/lessons/19-gpu-topology-nvlink-rdma-nccl), [L40](/lessons/40-infiniband-roce-fabric-operations)):
+
+| Model & rollout dtype | Weight size | 8×400G IB/RoCE (~300 GB/s eff/node) | 1×400G NIC (~38 GB/s eff) | Object store reload (4 GB/s/node) |
+|---|---:|---:|---:|---:|
+| **70B dense (BF16)** | 140 GB | **0.47 s** | 3.7 s | 35.0 s |
+| **70B dense (FP8 rollout)** | 70 GB | **0.23 s** | 1.8 s | 17.5 s |
+| **671B MoE (FP8)** | 671 GB | **2.24 s** | 17.7 s | **167.8 s** (2.8 min!) |
+
+Two operator traps in weight sync:
+1. **Resharding mismatch**: Trainer uses FSDP2 or Megatron `TP=8, PP=4, EP=8`; rollout uses vLLM/SGLang `TP=4` or `EP=16`. Never gather the full 671B model onto rank 0 — stream **per-tensor or per-layer buckets** (e.g. 256–512 MiB) directly from the owning FSDP/TP rank over a dedicated NCCL weight-update communicator (`init_weights_update_group`) or NIXL RDMA buffer.
+2. **Stale KV prefix cache**: If prefix caching is enabled on rollout workers (hugely valuable for GRPO where `G=8` or `G=16` trajectories share the exact same system prompt + problem statement!), you **must** invalidate KV blocks on every weight update (`reset_prefix_cache()` + encoder/MM cache reset). Otherwise the first tokens of step `t+1` attend to KV states computed by step `t` weights — a silent accuracy killer.
+
+### 3. The synchronous straggler bubble & async partial-rollout math
+
+In reasoning and multi-turn coding RL, completion lengths are heavily right-skewed (log-normal). Modeling a realistic GRPO step (**512 prompts × G=8 = 4,096 trajectories**, log-normal lengths: median **1,492**, mean **2,160**, p95 **6,299**, p99 **10,242**, max **16,384** tokens; **8.85M total tokens**) across **32 × TP=4 = 128 H100 GPUs** (4,000 tok/s steady per replica, 60 tok/s per sequence):
+
+- **Ideal compute time**: `8,849,079 / (32 × 4,000) = 69.1 s`
+- **Mean replica finish time**: `238.3 s` (batch shrinks as short trajectories finish, dropping GPU arithmetic intensity)
+- **Synchronous barrier wall time (slowest replica)**: **`310.1 s`**
+- **Effective GPU goodput**: `69.1 / 310.1 = ` **`22.3%`** — nearly **78% of rollout GPU-seconds are wasted** waiting for the tail!
+
+How production async RL systems break the wall:
+- **StreamRL** (arXiv:2504.15930): disaggregated stream generation + skewness-aware length scheduler — up to **2.66×** throughput gain.
+- **AReaL**: interruptible rollouts (pause/resume in-flight trajectories across policy updates) bounded by `max_head_offpolicyness` with a decoupled importance-sampling loss.
+- **`verl` `fully_async`**: separate rollouter and trainer worker groups, `staleness_threshold` controlling the fraction of stale samples, and **partial-rollout preemption** (preempting at p95 = 6,299 tokens / ~105 s cuts our simulated barrier from **310.1 s** to **~120 s**, **>2.5× faster**, carrying unfinished trajectories to the next step with `staleness <= 1`).
+- **StaleFlow** (arXiv:2601.12784, Jan 2026): jointly coordinates staleness bounds and length-skewness scheduling (1.42–2.68× over single-axis baselines).
+
+### 4. Train/inference numerical mismatch & MoE routing replay
+
+Even when rollout and trainer hold **bit-identical weights**, their log-probabilities diverge:
+- Rollout runs **FP8** FlashInfer/vLLM paged-attention kernels with continuous batching; trainer runs **BF16** FlashAttention-3/FSDP2 kernels with packed sequences.
+- On **Mixture-of-Experts (MoE)** models (e.g. DeepSeek-V3 / Qwen3-MoE), a `1e-3` logit difference at the router gate flips which top-k experts fire. Once an expert flips, the rollout log-prob and trainer log-prob diverge sharply, importance-sampling ratios `exp(logp_train - logp_rollout)` explode, and GRPO suffers **KL blow-up / policy collapse**.
+- **Production mitigations** (used in SGLang Miles and `verl`):
+  1. **Token-level IS clipping (TIS / decoupled PPO-clip)** so outlier tokens cannot hijack gradients.
+  2. **MoE routing replay**: record the exact top-k expert indices selected during rollout and replay them during the trainer forward/backward pass.
+  3. **Canary KL check**: log `mean(|logp_train - logp_rollout|)` and `is_clip_fraction` every step — a sudden jump after an engine or kernel upgrade catches numerical drift before it ruins a 5-day run.
+
+### 5. Verifier & agent sandbox fleet sizing (Little's Law)
+
+For verifiable-rewards RL (unit tests, compilers, SQL, formal proof checkers, browser/coding sandboxes — see [L54](/lessons/54-sandboxed-agent-execution-scale)), the CPU verifier fleet can silently become the bottleneck. Applying Little's Law (`L = lambda * W`) to our **4,096 code rollouts per 180 s step** (2 vCPU, 2 GiB RAM per sandbox, 4 s mean runtime, 20 s timeout cap):
+
+| Arrival & failure regime | Arrival rate `lambda` | Mean time `W` | Concurrent sandboxes `L` | Total vCPUs (2/box) |
+|---|---:|---:|---:|---:|
+| **Async streaming (steady)** | 22.8 / s | 4.0 s | **92** | 184 vCPU |
+| **Sync end-of-step burst (40 s window)** | 102.4 / s | 4.0 s | **410** | 820 vCPU |
+| **20% infinite-loop / timeout rate** | 102.4 / s | 7.2 s | **738** | 1,476 vCPU |
+| **Full timeout storm (bad policy / broken image)** | 102.4 / s | 20.0 s | **2,048** | **4,096 vCPU** |
+
+Async RL doesn't just save GPU bubbles — it cuts peak verifier CPU provisioning by **4.5×** (92 vs 410 slots) by smoothing arrivals!
+
+---
+
+## Concrete commands & config
+
+### 1. `verl` GRPO launch: colocated hybrid vs disaggregated `fully_async`
+
+```bash
+# A) Colocated hybrid GRPO (vLLM sleep/wake on shared GPUs)
+# Note: disable expandable_segments so CuMemAllocator sleep/wake preserves VA ranges.
+PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512 \
+python3 -m verl.trainer.main_ppo \
+  algorithm.adv_estimator=grpo \
+  data.train_batch_size=512 \
+  actor_rollout_ref.rollout.n=8 \
+  actor_rollout_ref.rollout.name=vllm \
+  actor_rollout_ref.rollout.tensor_model_parallel_size=4 \
+  actor_rollout_ref.rollout.gpu_memory_utilization=0.75 \
+  actor_rollout_ref.rollout.enable_prefix_caching=true \
+  actor_rollout_ref.rollout.free_cache_engine=true \
+  actor_rollout_ref.rollout.checkpoint_engine.backend=naive \
+  actor_rollout_ref.actor.use_kl_loss=true \
+  actor_rollout_ref.actor.kl_loss_coef=0.001 \
+  trainer.nnodes=16 trainer.n_gpus_per_node=8
+
+# B) Disaggregated async GRPO (separate rollout & trainer pools, NCCL weight sync, partial rollout)
+python3 -m verl.experimental.fully_async_policy.fully_async_main \
+  algorithm.adv_estimator=grpo \
+  async_training.staleness_threshold=0.25 \
+  async_training.partial_rollout=true \
+  async_training.trigger_parameter_sync_step=1 \
+  actor_rollout_ref.rollout.name=sglang \
+  actor_rollout_ref.rollout.checkpoint_engine.backend=nccl \
+  trainer.nnodes=6 rollout.nnodes=10
+```
+
+### 2. SGLang RL memory-occupation & NCCL weight-sync API (disaggregated)
+
+```bash
+# 1. One-time: join trainer rank 0 + rollout workers into a private NCCL weight-update group
+curl -sS -X POST http://10.42.8.15:30000/init_weights_update_group \
+  -H "Authorization: Bearer ${RL_INTERNAL_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"master_address":"10.42.8.10","master_port":29555,"rank_offset":1,"world_size":33,"group_name":"rl_weight_sync","backend":"nccl"}'
+
+# 2. Colocated sleep/wake equivalent on SGLang (release KV first, then weights; resume in reverse)
+curl -sS -X POST http://10.42.8.15:30000/release_memory_occupation \
+  -H "Authorization: Bearer ${RL_INTERNAL_TOKEN}" \
+  -d '{"tags":["kv_cache","weights"]}'
+
+# 3. Disaggregated per-tensor NCCL broadcast (trainer calls ncclBroadcast simultaneously)
+curl -sS -X POST http://10.42.8.15:30000/update_weights_from_distributed \
+  -H "Authorization: Bearer ${RL_INTERNAL_TOKEN}" \
+  -d '{"names":["model.layers.0.self_attn.q_proj.weight"],"dtypes":["bfloat16"],"shapes":[[8192,8192]],"group_name":"rl_weight_sync","flush_cache":true}'
+# CRITICAL: flush_cache=true resets the radix/prefix KV cache so step t+1 never attends to step t KV!
+```
+
+### 3. Zero-trust RL verifier sandbox pod + deny-all egress `NetworkPolicy`
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rl-verifier-worker
+  namespace: rl-verifiers
+  labels:
+    app.kubernetes.io/name: rl-verifier
+    rl.platform/tier: verifier
+spec:
+  runtimeClassName: gvisor          # or kata-fc / firecracker (L54)
+  automountServiceAccountToken: false
+  hostNetwork: false
+  hostPID: false
+  hostIPC: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: grader
+      image: registry.internal/rl/code-verifier@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+      resources:
+        requests: { cpu: "2", memory: "2Gi", ephemeral-storage: "1Gi" }
+        limits:   { cpu: "2", memory: "2Gi", ephemeral-storage: "1Gi" }
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: ["ALL"] }
+      volumeMounts:
+        - name: test-suite
+          mountPath: /tests
+          readOnly: true            # immutable test harness: policy code cannot edit pytest files
+        - name: scratch
+          mountPath: /tmp
+  volumes:
+    - name: test-suite
+      image:                        # Kubernetes ImageVolume (L68): digest-pinned, read-only
+        reference: registry.internal/rl/swe-bench-tests@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a
+        pullPolicy: IfNotPresent
+    - name: scratch
+      emptyDir: { sizeLimit: 512Mi }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rl-verifier-deny-all-egress
+  namespace: rl-verifiers
+spec:
+  podSelector:
+    matchLabels:
+      rl.platform/tier: verifier
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: rl-control }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: reward-dispatcher }
+      ports:
+        - protocol: TCP
+          port: 8443
+  egress: []   # ZERO egress: no internet, no DNS, no 169.254.169.254, no Ray GCS, no S3/GCS, no trainer!
+```
+
+### 4. Isolate Ray GCS / Dashboard & vLLM/SGLang ZMQ/NCCL ports (private RL fabric)
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rl-control-plane-isolate
+  namespace: rl-training
+spec:
+  podSelector:
+    matchLabels:
+      rl.platform/tier: gpu-worker
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only trainer, rollout, and hybrid driver pods in this namespace may reach Ray GCS (6379),
+    # Ray Dashboard (8265), SGLang/vLLM weight-sync HTTP (30000), ZMQ broker, or PyNccl ports.
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: rl.platform/tier
+                operator: In
+                values: ["gpu-worker", "rl-driver"]
+```
+
+### 5. ValidatingAdmissionPolicy for RL verifier & rollout pools
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: rl-fleet-guardrails
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        object.metadata.namespace != 'rl-verifiers' ||
+        (has(object.spec.runtimeClassName) && object.spec.runtimeClassName in ['gvisor', 'kata-fc', 'firecracker'])
+      message: "RL verifier pods must run in an isolated microVM/gVisor RuntimeClass."
+    - expression: >-
+        object.metadata.namespace != 'rl-verifiers' ||
+        (object.spec.?automountServiceAccountToken.orValue(true) == false &&
+         object.spec.?hostNetwork.orValue(false) == false)
+      message: "RL verifier pods cannot mount service account tokens or use hostNetwork."
+    - expression: >-
+        !(object.metadata.namespace in ['rl-verifiers', 'rl-training']) ||
+        object.spec.containers.all(c, c.image.contains('@sha256:'))
+      message: "All RL training, rollout, and verifier images must be digest-pinned."
+```
+
+---
+
+## Failures & fixes
+
+| Symptom | Root cause | Exact check | Concrete fix |
+|---|---|---|---|
+| **GPU utilization drops to 15–25% during rollout; 1–2 replicas still running** | Synchronous GRPO straggler bubble (one 16K-token CoT or stuck tool call pins the barrier) | `histogram_quantile(0.99, rl_rollout_traj_duration_seconds) / histogram_quantile(0.50, ...)` > 3× | Switch to disaggregated `fully_async` with `partial_rollout=true` (preempt at p95) and `staleness_threshold` cap; enforce hard per-turn tool timeout |
+| **OOM on `wake_up` in colocated `verl` mode after 5–20 steps** | `expandable_segments:True` conflicts with `CuMemAllocator`, or KV cache resumed before weights streamed | Check `PYTORCH_CUDA_ALLOC_CONF` and worker logs for `CuMemAllocator` / `wake_up` order | Set `set_expandable_segments(False)`, call `aggressive_empty_cache()`, wake `["weights"]` -> stream FSDP tensors -> wake `["kv_cache"]` |
+| **Reward plateaus or KL explodes right after an engine/kernel bump** | Train/inference numerical mismatch (FP8 rollout vs BF16 trainer flipping MoE top-k experts) or stale KV prefix cache | Plot `rl_train_infer_kl_div`, `rl_is_ratio_clip_fraction`, and verify `flush_cache=true` / `reset_prefix_cache()` calls | Enforce `reset_prefix_cache()` on every sync; enable token-level IS clipping (TIS) and MoE routing replay; gate engine bumps on KL canary |
+| **Weight sync hangs indefinitely across nodes** | NCCL weight-update communicator rank mismatch after a rollout pod restarted, or firewall/NetworkPolicy dropped `master_port` | Check `NCCL_DEBUG=INFO` + `rl_weight_sync_duration_seconds` + pod restart count in rollout pool | Rebuild `rl_weight_sync` group on membership change with bounded `NCCL_TIMEOUT` (30 s); evict dead rollout replica from group instead of stalling trainer |
+| **Verifier queue explodes and stalls trainer** | Policy discovered an infinite-loop / fork-bomb pattern hitting the 20 s sandbox timeout (Little's Law `L` jumps 5×) | `sum(rate(rl_verifier_outcomes_total{result="timeout"}[5m])) / sum(rate(rl_verifier_outcomes_total[5m]))` > 0.10 | Cap PIDs (`pids.max=64`) and wall-clock timeout per test; add negative reward penalty for timeouts; autoscale verifiers via KEDA on queue depth with a hard ceiling |
+| **Training reward spikes to 1.0 suspiciously fast, offline eval collapses** | **Reward hacking**: model-generated code mutated `/tests`, read answer keys from env vars, or mocked `pytest` exit code | Inspect top-rewarded rollouts; audit sandbox mounts and reward-dispatcher logs | Mount `/tests` read-only via `ImageVolume`; strip all env vars; grade stdout/artifacts in a separate trusted grader container outside the execution sandbox |
+
+---
+
+## Security & hardening
+
+RL post-training combines the **highest-privilege assets** (base + proprietary RL weights, checkpoint buckets, RDMA GPU fabrics) with the **most adversarial untrusted workload** (model-generated code and agent actions running at thousands of executions per second). Treat it as a strict multi-tier trust boundary ([L12](/lessons/12-node-container-hardening-supply-chain), [L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening), [L34](/lessons/34-agent-tool-sandboxing-egress-policy), [L54](/lessons/54-sandboxed-agent-execution-scale)).
+
+### Threat table
+
+| Attack vector | Concrete impact | Primary control |
+|---|---|---|
+| **Verifier sandbox escape** (malicious/emergent generated code exploits kernel or container runtime) | Host compromise, lateral movement to Ray GCS or GPU nodes | `gVisor` / `Kata` / `Firecracker` `RuntimeClass`, `egress: []`, RO rootfs, `automountServiceAccountToken: false`, dedicated CPU node pool (never co-schedule on GPU nodes!) |
+| **Reward hacking / reward-server spoofing** | Policy optimizes fake rewards, poisons RL checkpoint silently | Read-only `ImageVolume` test harness, separate trusted grader outside sandbox, mTLS + HMAC-signed reward payloads from dispatcher |
+| **Ray / vLLM / SGLang control-plane RCE** (unauthenticated Ray Dashboard/GCS, ZMQ/PyNccl pickle deserialization) | Arbitrary code execution on GPU training/rollout fleet, weight exfiltration | Private `NetworkPolicy` isolating ports 6379/8265/30000/ZMQ/NCCL; bind PyNccl to private NIC; enforce Dec 2026 patch floors |
+| **Poisoned prompt / verifier / checkpoint lineage** | Backdoored post-trained weights promoted to production serving | Sign every RL checkpoint with SLSA provenance binding **base weight digest + reward-suite digest + prompt dataset digest + trainer image digest** ([L73](/lessons/73-quantized-speculative-serving-platform)) |
+| **Bucket IAM over-privilege** | Compromised verifier or rollout worker reads/overwrites production checkpoints | Tier-scoped workload identity ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)): verifiers = **zero** bucket IAM; rollout = **read-only** base weights; trainer = **append-only** versioned KMS-encrypted checkpoint bucket |
+
+### 1. Model weights, checkpoints & provenance lineage
+
+- **Derived-artifact signing**: An RL checkpoint is a derived artifact of four inputs — base weights, prompt/task dataset, verifier/reward suite, and training code/hyperparameters. Sign the output checkpoint with Cosign / `model_signing` + SLSA provenance recording all four digests. Never promote an RL checkpoint to production serving without passing offline eval gates ([L31](/lessons/31-evaluation-release-gating-canary-weights)) and verifying its provenance chain back to a signed base model ([L13](/lessons/13-ml-weights-checkpoint-hardening), [L73](/lessons/73-quantized-speculative-serving-platform)).
+- **Immutable checkpoint storage**: Enable object versioning + Object Lock / retention policy + customer-managed KMS encryption on the RL checkpoint bucket. Trainer pods get `s3:PutObject` on the run prefix only — **never** `s3:DeleteObject` or bucket-policy admin. Rollout pods receive weights over private RDMA/NCCL or read-only `ImageVolume` ([L68](/lessons/68-k8s-136-138-gpu-ai-platforms)), never write access.
+
+### 2. Container images, registries & secrets
+
+- Digest-pin (`@sha256:...`) every trainer, rollout engine, verifier, and test-harness image in a private signed registry; verify signatures at admission.
+- Never inject cloud credentials, Hugging Face tokens, or WandB/MLflow API keys into verifier sandboxes or rollout workers. Keep secrets scoped to the driver/trainer via short-lived SPIFFE/workload-identity tokens ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)).
+
+### 3. Network isolation & verified patch floors (as of Dec 2026)
+
+- **Never expose Ray Dashboard (`8265`), Ray GCS (`6379`), or vLLM/SGLang ZMQ/weight-update ports** outside the `rl-training` namespace. Bind vLLM PyNccl and SGLang distributed weight-sync stores explicitly to the private pod/RDMA interface.
+- **Verified patch floors (Dec 2026)**:
+  - **Ray `>= 2.52.0`** — fixes `GHSA-q279-jhrf-cc6v` (CVSS 9.4 DNS-rebinding RCE) and `CVE-2026-41486` / `GHSA-mw35-8rx3-xf9r` (Parquet Arrow deserialization RCE).
+  - **vLLM `>= 0.34.0`** — covers PyNccl/ZMQ pickle fixes (`CVE-2025-32444`, `CVE-2025-30165`, `CVE-2025-47277`) and late-2026 DoS/parser floors ([L75](/lessons/75-structured-outputs-tool-calling-platform), [L79](/lessons/79-image-video-diffusion-serving-platform)).
+  - **SGLang `>= 0.5.23`** — covers ZMQ broker pickle RCE (`CVE-2026-3059`, `CVE-2026-3060`), scheduler socket RCE (`CVE-2026-7301`, CVSS 9.8), and dill RCE (`CVE-2026-7304`); still enforce strict NetworkPolicy on all ZMQ/HTTP control ports.
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+An RL post-training platform is an **internal high-value batch-and-streaming GPU service** shared by research and product teams. Unlike online serving ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache)), you do not measure single-user TTFT — you measure **step throughput, straggler efficiency, weight-sync reliability, policy staleness, numerical integrity, and verifier fleet health**. See [Lesson 21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [Lesson 50](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE SLIs/SLOs/SLAs hub](/sre-slis-slos-slas) for the shared error-budget and burn-rate framework.
+
+### Concrete SLIs & PromQL
+
+```promql
+# 1. RL step wall-clock p95 (per job/model class)
+histogram_quantile(0.95, sum by (le, run_class) (rate(rl_step_duration_seconds_bucket[30m])))
+
+# 2. Rollout straggler ratio (p99 / p50 trajectory duration; > 3.0x signals a sync bubble)
+histogram_quantile(0.99, sum by (le, pool) (rate(rl_rollout_traj_duration_seconds_bucket[15m])))
+  /
+histogram_quantile(0.50, sum by (le, pool) (rate(rl_rollout_traj_duration_seconds_bucket[15m])))
+
+# 3. Weight-sync duration p99 (RDMA broadcast + prefix-cache flush)
+histogram_quantile(0.99, sum by (le, model_class) (rate(rl_weight_sync_duration_seconds_bucket[30m])))
+
+# 4. Rollout goodput: verified, non-discarded tokens per GPU-second
+sum(rate(rl_rollout_verified_tokens_total{discarded="false"}[10m]))
+  /
+sum(rl_rollout_allocated_gpus)
+
+# 5. Policy staleness: share of trainer-consumed trajectories exceeding max allowed lag (e.g. > 2 steps)
+sum(rate(rl_trainer_trajectories_total{staleness_steps_gt_cap="true"}[15m]))
+  /
+sum(rate(rl_trainer_trajectories_total[15m]))
+
+# 6. Train/inference numerical health: token-level IS clip fraction & KL divergence
+avg by (run_id) (rl_train_infer_kl_divergence)
+avg by (run_id) (rl_token_is_clip_fraction)
+
+# 7. Verifier sandbox availability, queue wait p95 & timeout ratio
+1 - (sum(rate(rl_verifier_outcomes_total{result="infra_error"}[10m])) / sum(rate(rl_verifier_outcomes_total[10m])))
+histogram_quantile(0.95, sum by (le) (rate(rl_verifier_queue_wait_seconds_bucket[10m])))
+sum(rate(rl_verifier_outcomes_total{result="timeout"}[10m])) / sum(rate(rl_verifier_outcomes_total[10m]))
+
+# 8. GPU availability & XID/NVLink health across rollout + trainer pools (DCGM)
+count(DCGM_FI_DEV_XID_ERRORS{namespace="rl-training"} == 0) / count(DCGM_FI_DEV_XID_ERRORS{namespace="rl-training"})
+```
+
+### Example SLOs (labeled as examples) vs SLA boundary
+
+| SLI | Example SLO target *(example only — tune per model size)* | Measurement source |
+|---|---|---|
+| **Step infrastructure success rate** (excl. user cancel / research NaN) | **99.0%** over 30 d | Hybrid driver / controller |
+| **Weight-sync p99 latency** (70B–671B on 8×400G RDMA) | **under 5.0 s** (99% of syncs) | `CheckpointEngine` / SGLang/vLLM |
+| **Verifier sandbox availability** (excl. user-code syntax/test fail) | **99.5%** over 30 d | Reward dispatcher |
+| **Verifier queue wait p95** | **under 5.0 s** | Reward dispatcher |
+| **Rollout goodput floor** (vs baseline benchmark for model class) | **>= 70%** of async benchmark goodput | Controller + DCGM |
+| **Policy staleness compliance** (`lag <= 2` steps) | **99.5%** of consumed trajectories | Trainer ingest queue |
+
+- **How SLAs differ (what is safe vs unsafe to promise)**: An SLA is a contractual, customer-facing commitment with remedies/credits (relevant if you offer managed RL fine-tuning / RFT as a cloud product). Safe to put in an SLA: **control-plane API availability, verifier sandbox infrastructure availability, and durable checkpoint persistence** within a published envelope (max context length, max sandbox runtime, supported image). **Never put model reward gain, convergence speed, or benchmark accuracy in an SLA** — those depend on customer prompts, reward design, and stochastic exploration.
+
+### Error-budget & burn-rate alerting (Sloth)
+
+```yaml
+apiVersion: sloth.slok.dev/v1
+kind: PrometheusServiceLevel
+metadata:
+  name: rl-verifier-availability
+  namespace: rl-verifiers
+spec:
+  service: "rl-verifier-fleet"
+  labels: { team: "ai-platform-sre" }
+  slos:
+    - name: "verifier-infra-success"
+      objective: 99.5
+      description: "RL verifier sandbox executions complete without infrastructure errors."
+      sli:
+        events:
+          errorQuery: sum(rate(rl_verifier_outcomes_total{result="infra_error"}[{{.window}}]))
+          totalQuery: sum(rate(rl_verifier_outcomes_total[{{.window}}]))
+      alerting:
+        name: RLVerifierAvailabilityBurn
+        pageAlert:   { labels: { severity: page } }    # 14.4x (1h/5m) & 6x (6h/30m)
+        ticketAlert: { labels: { severity: ticket } }  # 3x (1d/2h) & 1x (3d/6h)
+```
+
+### Toil & on-call signals
+
+- **Page on**: weight-sync hang > 30 s, verifier `infra_error` fast burn (14.4×/6×), NCCL communicator collapse, XID/NVLink fault stalling a trainer gang ([L29](/lessons/29-training-reliability-checkpoint-elastic), [L39](/lessons/39-gpu-fleet-lifecycle-acceptance-rma)).
+- **Ticket / Slack research on**: `rl_train_infer_kl_divergence` jump, verifier `timeout` ratio > 10% (policy infinite-looping), straggler ratio > 3× (tune partial-rollout cutoff), or rollout:trainer pool utilization skew > 20%.
+- **Automate away the top toil**: auto-evict dead rollout replicas from the NCCL weight-sync group without restarting the trainer, auto-quarantine bad GPU nodes on XID 79/94/95, and auto-reap stuck verifier microVMs via hard cgroup + wall-clock watchdogs.
+
+---
+
+## Interview soundbites
+
+- *"In reasoning and coding RL, 70–85% of wall-clock time is rollout and verification, not backprop. A single 16K-token straggler in a 4,096-trajectory synchronous GRPO step drops 128-GPU rollout goodput to ~22% — which is why production fleets move to disaggregated async rollouts with partial-rollout preemption and a hard staleness bound of 1–2 steps."*
+- *"Never sync RL policy weights through object storage: 671B FP8 weights take ~2.2 s over 8×400G RDMA via per-tensor NCCL/NIXL broadcast versus nearly 3 minutes from S3 — and you must call `reset_prefix_cache()` on every sync so step t+1 never attends to stale KV blocks."*
+- *"In MoE RL, identical weights still produce different log-probs between FP8 rollout kernels and BF16 trainer kernels because router top-k flips; token-level IS clipping and MoE routing replay are infrastructure requirements, not just ML tweaks."*
+- *"Treat RL verifiers as hostile multi-tenant code execution: gVisor/Kata/Firecracker on dedicated CPU pools, deny-all egress, read-only `ImageVolume` test harnesses, zero cloud-bucket IAM, and mTLS-signed reward responses — otherwise the policy will hack its own reward or pivot to Ray GCS."*
+- *"An RL platform SLA covers infrastructure availability, verifier sandbox reliability, and checkpoint durability — never reward curves or benchmark convergence."*
+
+---
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/rkuwoKt357c" title="Meet verl: An RL Framework for LLM Reasoning & Tool Use | Ray Summit 2025" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=rkuwoKt357c). **Why watch**: Deep walkthrough of `verl`'s hybrid-controller architecture (single-controller flexibility + multi-controller GPU efficiency), how it orchestrates GRPO/PPO across Ray worker groups, and how colocated vs disaggregated rollout and weight resharding work in practice.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/3lr4ohRy5dQ" title="Optimizing Large-Scale LLM RL Training with SGLang" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=3lr4ohRy5dQ). **Why watch**: Operator-level look at SGLang's RL stack — `release_memory_occupation` / `resume_memory_occupation`, distributed NCCL weight updates, radix-cache flushing, and handling train/inference numerical mismatch and MoE routing stability at scale.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/Vd79NmmqY3Q" title="verl: Flexible and Scalable Reinforcement Learning Library for LLM Reasoning and Tool-Calling" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=Vd79NmmqY3Q). **Why watch**: Covers multi-turn agentic RL and tool-calling rollouts with `verl`, showing why long-tail tool interactions force async execution, partial rollouts, and isolated verifier fleets.
+
+---
+
+## References
+
+- **verl (Volcano Engine Reinforcement Learning)** — HybridFlow architecture & `fully_async` docs: https://github.com/volcengine/verl/blob/main/docs/advance/fully_async.md
+- **SGLang for RL Systems** — memory occupation & distributed weight update endpoints: https://docs.sglang.io/docs/advanced_features/sglang_for_rl
+- **StreamRL** — *Scalable, Heterogeneous, and Elastic RL for LLMs with Disaggregated Stream Generation* (arXiv:2504.15930): https://arxiv.org/html/2504.15930
+- **StaleFlow** — *Unleashing Efficient Asynchronous RL Post-Training via Staleness-Constrained Rollout Coordination* (arXiv:2601.12784, Jan 2026): https://arxiv.org/html/2601.12784v1
+- **Wafer AI — GPU Performance Engineering Resources** (Inference engines & distributed systems): https://github.com/wafer-ai/gpu-perf-engineering-resources
+- **Ray Security Advisories** (`GHSA-q279-jhrf-cc6v`, `CVE-2026-41486`): https://github.com/ray-project/ray/security/advisories
+- **vLLM Security Advisories**: https://github.com/vllm-project/vllm/security/advisories
+- **Prior lessons**: [L13 (weight & checkpoint hardening)](/lessons/13-ml-weights-checkpoint-hardening), [L19 (NVLink/RDMA/NCCL)](/lessons/19-gpu-topology-nvlink-rdma-nccl), [L21 (inference SLOs)](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L29 (training reliability)](/lessons/29-training-reliability-checkpoint-elastic), [L50 (SLO burn-rate alerting)](/lessons/50-slo-error-budget-alerting-fleet-scale), [L54 (sandboxed agent execution)](/lessons/54-sandboxed-agent-execution-scale), [L68 (K8s 1.36–1.38 ImageVolume)](/lessons/68-k8s-136-138-gpu-ai-platforms), [L73 (derived-artifact signing)](/lessons/73-quantized-speculative-serving-platform), [SRE hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+1. Why does a synchronous 4,096-trajectory GRPO step on 128 H100s fall to ~22% goodput, and what two knobs fix it without breaking convergence?
+2. In colocated `verl` hybrid mode, why must you disable `expandable_segments` and wake `["weights"]` before `["kv_cache"]`, and what breaks silently if you forget `reset_prefix_cache()`?
+3. How long does a 671B FP8 weight sync take over 8×400G RDMA vs reloading from S3 at 4 GB/s, and why must you stream per-tensor rather than gathering on rank 0?
+4. Why can identical weights still trigger KL blow-up in MoE RL, and what are the two production mitigations?
+5. Name four concrete controls that stop a coding-agent RL policy from escaping its verifier sandbox, hacking its own reward, or exfiltrating training checkpoints.
