@@ -1,0 +1,424 @@
+# Lesson 81 — Batch & offline inference platforms at scale (Batch APIs, synthetic data generation & diurnal trough harvesting): throughput-first engine tuning, length-sorted & prefix-clustered micro-batches, Kueue cohort borrowing & graceful preemption, Ray Data LLM vs IndexedJob trade-offs, 24h SLA capacity math, poison-pill quarantine, multi-tenant batch hardening & deadline-based SLIs/SLOs
+
+> **TL;DR**: Batch and offline inference (24-hour Batch APIs at 50% off online pricing, trillion-token synthetic data generation, LLM-as-judge backfills) is **not** "online serving with a bigger queue." Online serving runs latency-first at **~288 output tok/s/GPU** ($2.89 / 1M output tokens on 4×H100 TP=4 70B FP8) to hold TTFT under 400 ms and TPOT under 25 ms. Throughput-first batch workers crank `max_num_seqs=256`, `max_num_batched_tokens=32768`, disable speculative decoding at high batch sizes, and pre-sort/cluster prompts by `(tenant_salt, prefix_hash, length)` to reach **~850 output tok/s/GPU** ($0.98 / 1M dedicated — **2.95× cheaper**). Harvesting the **31.3% diurnal trough** of a 256-H100 online cell yields **1,924 GPU-hours/day** and **5.53B output tokens/day** at **$0.12 / 1M marginal output tokens** (after 6% preemption waste) — provided you enforce Kueue cohort reclaim, 30–45 s micro-batch checkpoints, poison-pill DLQs, and strict per-tenant `cache_salt` + prefix-scoped bucket IAM.
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI Platform or SRE interviewer asks *"Design a 24-hour Batch API and internal synthetic-data inference platform on our 10,000-GPU fleet that sells at 50% off online pricing without degrading online SLOs"*, they are testing five operator truths:
+
+- **Do you know why batch is 3×–24× cheaper per token?** Not because GPUs magically get faster — because you trade **TTFT/TPOT latency** for **HBM-bandwidth & tensor-core saturation**, eliminate prefix-cache misses via offline clustering, and harvest **diurnal off-peak online capacity** you already paid for ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L26](/lessons/26-gpu-cost-attribution-reclaim-spot-economics)).
+- **Can you harvest online troughs without causing an online incident?** Borrowing idle GPUs via Kueue `Cohort` borrowing/reclaim is only safe if eviction latency (graceful drain vs fast abort), online-SLO auto-shedding, and cold-start weight hydration are engineered together ([L20](/lessons/20-training-inference-scheduling-kueue-volcano), [L27](/lessons/27-gpu-supply-chain-weight-registries-cold-start), [L28](/lessons/28-inference-autoscaling-scale-to-zero)).
+- **Do you understand offline data-plane failure modes?** One degenerate prompt that loops to `max_tokens=32768` or triggers a CUDA OOM can stall an entire shard or poison sibling requests unless you isolate poison pills, checkpoint per micro-batch, and dedupe on `(batch_id, custom_id)`.
+- **Can you choose between Ray Data LLM and Kubernetes `IndexedJob`?** Ray Data shines for streaming multi-stage pipelines (tokenize -> infer -> judge -> Parquet) with built-in backpressure, but adds Ray GCS/plasma `/dev/shm` blast radius; K8s `IndexedJob` + Kueue + object-store manifests is simpler, stateless, and cleaner for hard multi-tenant isolation.
+- **Do you design deadline-based SLIs/SLOs and multi-tenant isolation?** Online inference pages on TTFT/TPOT; batch inference pages on **predicted deadline miss** (`remaining_tokens / fleet_throughput > remaining_window`), **preemption waste**, and **online-SLO interference** — while ensuring Tenant A's batch prompts never leak through KV prefix caches or shared object stores into Tenant B.
+
+---
+
+## Core diagram
+
+![Batch and offline inference platform architecture](/batch-offline-inference-platform.png)
+
+**How to read this diagram top-down:**
+1. **Top row (Control & Pre-processing Plane)**: Tenants upload JSONL batches via `POST /v1/batches` with strict ingress limits and per-tenant KMS keys. A CPU pre-processor tokenizes, clusters by `(tenant_salt, prefix_hash)`, and sorts by length into immutable shards before Kueue admits work against the 24-hour deadline.
+2. **Middle row (Shared GPU Cell & Output Sink)**: The Online Serving Pool holds high priority and lends idle diurnal GPUs to the Batch Worker Pool via Kueue cohort borrowing. Batch workers run vLLM/SGLang in throughput-first mode, checkpointing micro-batches every 30–45 s to tenant-scoped object storage and quarantining degenerate prompts to a DLQ.
+3. **Bottom row (SRE & Zero-Trust Boundaries)**: Continuous telemetry tracks 24h deadline attainment, goodput, preemption waste, and online TTFT interference (auto-pausing batch borrow if online burns budget), while tenant `cache_salt`, prefix-scoped IAM, deny-all egress, and signed weights enforce zero-trust isolation.
+
+<details>
+<summary>Mermaid source (v10-safe)</summary>
+
+```mermaid
+flowchart TB
+  A["1. Batch API & Ingress Gate<br/>JSONL validation, quota, 24h deadline, KMS CMK"]
+  B["2. CPU Sharder & Sorter<br/>Tokenize, cluster (tenant_salt, prefix_hash), length-sort"]
+  C["3. Kueue Cohort & Deadline Scheduler<br/>Borrow idle GPUs, reclaim on online spike, rate=rem_tok/rem_s"]
+  D["4. Signed Weights & Registry<br/>model_signing + SLSA v1 + VAP digest pin"]
+
+  subgraph CELL["Shared GPU Cell (256 x H100 = 64 TP=4 Replicas)"]
+    direction LR
+    O["Online Pool (High Prio)<br/>conc=32, spec=ON<br/>~288 out tok/s/GPU"]
+    W["Batch Pool (Borrowed + Spot)<br/>max_num_seqs=256, spec=OFF<br/>~850 out tok/s/GPU (799 eff)"]
+    Q["Poison-Pill Quarantine<br/>max_tokens cap, watchdog<br/>retry x2 -> DLQ JSONL"]
+  end
+
+  S["5. Tenant-Scoped Object Store<br/>s3://batch/tenant/in & out<br/>micro-batch ckpts + custom_id dedupe + TTL"]
+  M["6. SRE & Online Guardrail<br/>24h deadline SLI, goodput, waste<br/>auto-shed if online TTFT burns"]
+
+  A --> B
+  B --> C
+  B -->|"Sorted shards"| W
+  C -->|"Admit / Preempt"| W
+  D -->|"Verified weights"| W
+  O -.->|"Lends diurnal trough"| W
+  W -->|"OOM / loop / NaN"| Q
+  W -->|"Ckpt + outputs"| S
+  O --> M
+  W --> M
+  S --> M
+```
+
+</details>
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Throughput-first vs latency-first engine tuning (why batch is ~3× faster per GPU)
+
+Running online vLLM/SGLang flags on a batch job leaves **60–70% of GPU throughput on the table**. Every major knob flips direction when you drop TTFT/TPOT constraints:
+
+| Engine knob (vLLM / SGLang) | Online serving (latency-first) | Batch inference (throughput-first) | Why it matters |
+|---|---|---|---|
+| `--max-num-seqs` | 32–64 | **256–512** (up to KV cache ceiling) | Pushes decode GEMMs from memory-bandwidth-bound toward compute-bound arithmetic intensity |
+| `--max-num-batched-tokens` | 2,048–8,192 | **16,384–65,536** | Maximizes prefill tensor-core utilization; no interactive user waiting on chunked prefill ITL jitter |
+| `--gpu-memory-utilization` | 0.85–0.90 | **0.92–0.95** | Larger KV pool = higher concurrent sequences before preemption/recompute stalls |
+| `--kv-cache-dtype` | `auto` or `fp8` (eval-gated) | **`fp8`** (with calibrated scales, [L73](/lessons/73-quantized-speculative-serving-platform)) | Doubles KV block capacity -> ~1.6–1.9× higher max batch size on long contexts |
+| Speculative decoding (EAGLE-3 / MTP) | **ON** (cuts ITL at low batch size) | **OFF** at high concurrency (`batch >= 64`) | Speculative verify wastes FLOPs when the GPU is already compute-bound at large batch sizes ([L73](/lessons/73-quantized-speculative-serving-platform)) |
+| `--enable-prefix-caching` | Opportunistic (router affinity) | **Deterministic** via offline prefix clustering | Sorting requests by shared system prompt/rubric turns 0% hit rate into 65–85% hit rate ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)) |
+
+**Operator gotcha — KV cache thrashing under unsorted batches**: If you feed unsorted requests (mixing 200-token and 64K-token prompts) into `max_num_seqs=512`, a burst of 64K prompts exhausts KV blocks mid-decode and triggers vLLM's `PreemptionMode.RECOMPUTE` storm — dropping goodput by 30–50%. Pre-bucketing shards by prompt length (`<=2K`, `2K–8K`, `8K–32K`, `>32K`) with bucket-specific `max_num_seqs` eliminates KV thrashing completely.
+
+### 2. Offline prefix clustering & length sorting (free 1.5–3× prefill speedup)
+
+Online routers have to guess prefix affinity in real time ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)). In batch inference, **you already have the entire dataset on disk**:
+
+1. **Cluster by `(tenant_id, prefix_hash_first_256_tokens)`**: Synthetic data generation, RAG evaluation, and classification backfills share massive system prompts, few-shot examples, or rubrics (1K–16K tokens). Feeding all requests with the same prefix sequentially into one worker keeps the prefix hot in HBM KV cache — slashing prefill compute by 50–85%.
+2. **Sort within each cluster by descending prompt length** (or bucket by length): Prevents KV fragmentation and aligns micro-batch completion times so one 16K outlier doesn't leave 255 decode slots idle at the end of a shard.
+3. **Never cross-cluster tenants**: Always include `tenant_id` (and pass per-tenant `cache_salt`) in the clustering key so Tenant A and Tenant B never share KV blocks.
+
+### 3. Diurnal trough harvesting & capacity math (256-H100 cell worked example)
+
+Why can frontier labs price Batch APIs at **50% off online** and still make higher margin? Run the exact math on a **256-H100 online cell** serving a 70B FP8 model (`TP=4` -> **64 replicas**, **6,144 GPU-hours/day**):
+
+| Time window (local) | Hours | Online load fraction (incl. 15% headroom) | Online replicas kept warm | Harvestable batch replicas | Harvested GPU-hours |
+|---|---:|---:|---:|---:|---:|
+| 00:00–07:00 (overnight trough) | 7 h | 40% | 26 | **38** | 1,064 |
+| 07:00–09:00 (morning ramp) | 2 h | 65% | 42 | **22** | 176 |
+| 09:00–18:00 (business peak) | 9 h | 95% | 61 | **3** | 108 |
+| 18:00–21:00 (evening taper) | 3 h | 75% | 48 | **16** | 192 |
+| 21:00–24:00 (late trough) | 3 h | 50% | 32 | **32** | 384 |
+| **Total (24 h)** | **24 h** | — | — | **3–38 replicas** | **1,924 GPU-hrs (31.3%)** |
+
+Now apply real throughput and cost numbers (70B FP8, 2K prompt / 512 output, $3.00/H100-hr reserved, $0.35/GPU-hr marginal trough power + storage + CPU overhead):
+
+- **Online latency-first** (`conc=32`, TTFT under 400 ms, TPOT under 25 ms): **288 output tok/s/GPU** -> **$2.89 / 1M output tokens**.
+- **Dedicated batch pool** (`max_num_seqs=256`, length-sorted + 65% prefix hit): **850 output tok/s/GPU** -> **$0.98 / 1M output tokens** (**2.95× cheaper**).
+- **Harvested diurnal trough** (6% preemption/drain/rehydrate waste -> **799.0 effective output tok/s/GPU**): **5.53B output tokens/day** from idle GPUs at **$0.12 / 1M marginal output tokens** (**23.8× cheaper** than online dedicated).
+
+**Key architectural lesson**: Keep a small **baseline dedicated/spot batch floor** (e.g., 10–15% of capacity) so daytime urgent batches and deadline cliffs never stall during the 9-hour business peak when only 3 trough replicas are free, while letting diurnal borrowing absorb 75–85% of total volume overnight.
+
+### 4. Graceful preemption & micro-batch checkpointing
+
+When online traffic spikes at 08:55 AM, Kueue's `reclaimWithinCohort` sends `SIGTERM` to borrowed batch pods. Two catastrophic anti-patterns happen here:
+
+- **Anti-pattern A (30-minute shard with no intermediate flush)**: Preemption at minute 28 throws away 28 minutes of GPU compute -> preemption waste spikes to 35%+.
+- **Anti-pattern B (10-minute `terminationGracePeriodSeconds`)**: Online pods sit `Pending` waiting for GPUs while TTFT p99 blows its SLO by 10×.
+
+**The production pattern**:
+- Set `terminationGracePeriodSeconds: 60` on borrowed batch pods.
+- Flush completed micro-batches (e.g., every 256–512 completed requests, ~30–45 s of work) to object storage as immutable part files (`part-0001.jsonl.zst`) + atomic checkpoint manifest (`shard-042.ckpt.json`).
+- On `SIGTERM`, the worker stops pulling new prompts, drains in-flight decode tokens that can finish within 35 s, flushes the final part file, and exits cleanly — bounding preemption compute loss to **under 4–6%** while handing GPUs back to online serving in **under 60 s** (and keeping base weights warm on node-local NVMe so the online pod hydrates in under 20 s, [L27](/lessons/27-gpu-supply-chain-weight-registries-cold-start)).
+
+### 5. Ray Data LLM vs Kubernetes `IndexedJob` + Kueue
+
+| Dimension | Ray Data LLM (`vLLMEngineProcessorConfig`) | K8s `IndexedJob` + Kueue + Object-Store Shards |
+|---|---|---|
+| **Best fit** | Internal synthetic-data & multi-stage ETL (tokenize -> generate -> LLM-judge -> Parquet) | Multi-tenant external Batch API (`/v1/batches`), strict per-tenant isolation |
+| **Backpressure & streaming** | Built-in streaming execution + operator fusion; avoids materializing full intermediate datasets | Explicit shard queue (Redis/Postgres/SQS) + worker pull loop |
+| **Blast radius** | Shared Ray GCS & plasma object store (`/dev/shm` spilling OOMs can wedge a whole RayCluster) | Per-replica pod isolation; one OOM/XID kills only 1 replica |
+| **Preemption behavior** | Actor restart + lineage reconstruction (can trigger duplicate work if checkpointing isn't explicit) | Clean `SIGTERM` -> flush micro-batch -> Kueue re-queues remaining shards |
+| **Multi-tenant security** | Weak default isolation across tenants inside one Ray cluster (dedicated RayCluster per tenant needed) | Strong pod/namespace/IAM isolation per tenant or strict `cache_salt` + short-lived creds |
+
+---
+
+## Concrete commands & config
+
+### 1. Kueue Cohort borrowing & preemption (online lends diurnal trough to batch)
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: online-inference-cq
+spec:
+  cohort: "cell-us-east-h100"
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu"]
+      flavors:
+        - name: "h100-80gb"
+          resources:
+            - name: "nvidia.com/gpu"
+              nominalQuota: "256"
+              lendingLimit: "192"      # Always keep >= 64 GPUs (16 TP=4 replicas) floor for online
+              borrowingLimit: "0"
+  preemption:
+    reclaimWithinCohort: Any           # Immediately reclaim borrowed GPUs on online spike
+    withinClusterQueue: Never
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: batch-inference-cq
+spec:
+  cohort: "cell-us-east-h100"
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu"]
+      flavors:
+        - name: "h100-80gb"
+          resources:
+            - name: "nvidia.com/gpu"
+              nominalQuota: "16"       # Dedicated daytime floor (4 TP=4 replicas)
+              borrowingLimit: "192"    # Harvest up to 192 GPUs from online diurnal trough
+  preemption:
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: LowerPriority
+      maxPriorityThreshold: 100        # Never preempt online-serving PriorityClass (1000)
+```
+
+### 2. Throughput-first vLLM batch worker + graceful `SIGTERM` checkpointing
+
+```bash
+# Throughput-first vLLM worker (4x H100 TP=4, 70B FP8)
+python3 -m vllm.entrypoints.openai.api_server   --model /mnt/nvme-weights/llama-3.3-70b-fp8@sha256:9f84c2...   --tensor-parallel-size 4   --quantization fp8   --kv-cache-dtype fp8   --max-num-seqs 256   --max-num-batched-tokens 32768   --gpu-memory-utilization 0.94   --enable-prefix-caching   --prefix-caching-hash-algo sha256_cbor   --disable-log-requests   --port 8000
+# Note: speculative decoding deliberately OFF at batch=256; per-request cache_salt passed by shard runner.
+```
+
+### 3. Ray Data LLM batch pipeline (for internal synthetic data generation)
+
+```python
+import ray
+from ray.data.llm import build_llm_processor, vLLMEngineProcessorConfig
+
+config = vLLMEngineProcessorConfig(
+    model_source="/mnt/nvme-weights/qwen3-32b-fp8",
+    engine_kwargs={
+        "tensor_parallel_size": 2,
+        "kv_cache_dtype": "fp8",
+        "max_num_seqs": 256,
+        "max_num_batched_tokens": 32768,
+        "gpu_memory_utilization": 0.94,
+        "enable_prefix_caching": True,
+    },
+    concurrency=16,          # 16 replicas x 2 GPUs = 32 GPUs
+    batch_size=256,          # Micro-batch size for checkpoint flush & backpressure
+    accelerator_type="H100",
+)
+
+processor = build_llm_processor(
+    config,
+    preprocess=lambda row: {
+        "messages": [{"role": "system", "content": row["system_prompt"]},
+                     {"role": "user", "content": row["prompt"]}],
+        "sampling_params": {"temperature": 0.7, "max_tokens": 1024},
+    },
+    postprocess=lambda row: {
+        "custom_id": row["custom_id"],
+        "output": row["generated_text"],
+        "usage": row["num_generated_tokens"],
+    },
+)
+
+# Pre-sorted Parquet by (prefix_hash, prompt_tokens) -> high prefix hit & low KV fragmentation
+ds = ray.data.read_parquet("s3://synth-data/curated/sorted_shards/")
+ds = processor(ds)
+ds.write_parquet("s3://synth-data/outputs/run-2026-12-19/")
+```
+
+### 4. Deadline-aware autoscaler formula (backlog -> required GPUs)
+
+```bash
+# Compute required batch GPUs to beat the 24h deadline with 1.25x safety margin:
+#   required_gpus = ceil( (remaining_output_tokens / max(deadline_remaining_s, 1800)) / eff_tok_per_s_per_gpu * 1.25 )
+# Inspect live Kueue borrowed vs nominal GPUs across the cohort:
+kubectl get clusterqueues -o custom-columns=NAME:.metadata.name,NOMINAL:.spec.resourceGroups[0].flavors[0].resources[0].nominalQuota,ADMITTED:.status.admittedWorkloads,PENDING:.status.pendingWorkloads
+```
+
+---
+
+## Failures & fixes
+
+| Symptom | Root cause | Diagnostic command / signal | Fix |
+|---|---|---|---|
+| **Online TTFT p99 spikes 4× at 09:00 AM** during morning ramp | Batch pods have `terminationGracePeriodSeconds: 600` or hold GPU NVMe cache dirty; online pods stall `Pending` waiting for Kueue reclaim | `kubectl get events --field-selector reason=Preempted`; `kube_pod_status_phase{phase="Pending",pool="online"}` | Cap batch `terminationGracePeriodSeconds: 60`; pre-trigger batch shed when online utilization crosses 75% (predictive ramp) or online TTFT burns > 2× budget |
+| **Preemption waste > 25% of batch GPU-hours** | Workers checkpoint only at full shard completion (30–60 min shards); frequent spot/trough evictions replay completed prompts | `sum(rate(batch_preempted_compute_seconds_total[1h])) / sum(rate(batch_gpu_seconds_total[1h]))` | Shrink micro-batch flush interval to 30–45 s (256–512 reqs); persist `part-*.jsonl.zst` + manifest on `SIGTERM`; dedupe on `(batch_id, custom_id)` |
+| **Goodput collapses 40% mid-job with high `vllm:num_preemptions_total`** | Unsorted prompts mix 64K-context requests into `max_num_seqs=256`, exhausting KV cache and causing recompute thrash | `rate(vllm:num_preemptions_total[5m]) > 0.5`; `vllm:gpu_cache_usage_perc > 0.98` | Pre-bucket shards by prompt length (`<=2K`, `2K-8K`, `8K-32K`, `>32K`) with per-bucket `max_num_seqs` caps |
+| **One shard stuck at 99% for 4 hours (24h SLA cliff)** | Poison-pill prompt loops repetitively to `max_tokens` or triggers worker CUDA OOM -> infinite Kubernetes crash-retry loop on the same shard | `batch_shard_age_seconds > 3600`; `batch_request_retries_total` climbing on one `custom_id` | Enforce per-request wall-clock watchdog + `max_tokens` ceiling; after 2 retries, isolate failing `custom_id` into tenant `error.jsonl` DLQ and continue shard |
+| **Ray Data batch job OOMs nodes or spills 500 GB to disk** | `/dev/shm` plasma object store fills because CPU reader outruns GPU inference workers (missing backpressure / huge `read_parquet` blocks) | `ray status`; `ray_object_store_memory` > 80%; high `spilled_bytes` | Cap `DataContext.get_current().execution_options.resource_limits.object_store_memory`, set explicit `override_num_blocks`, and match `concurrency` to GPU pool |
+| **Duplicate or missing lines in final `output.jsonl`** | At-least-once shard retries write overlapping part files without idempotent merge | `wc -l output.jsonl` != input line count | Require deterministic `custom_id` per line; run idempotent merge/dedupe pass keyed on `(batch_id, custom_id)` before marking batch `completed` and firing webhook |
+
+---
+
+## Security & hardening
+
+Batch inference is a **high-volume multi-tenant data pipeline** touching raw customer PII, proprietary datasets, and high-value model weights ([L12](/lessons/12-node-container-hardening-supply-chain), [L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening), [L48](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)).
+
+### Threat table
+
+| Attack vector | Concrete impact | Primary control |
+|---|---|---|
+| **Cross-tenant KV prefix cache / Ray object-store leakage** | Timing side-channel or shared KV block reveals Tenant A's proprietary system prompt/data to Tenant B | Mandatory per-tenant HMAC `cache_salt` on every request (or single-tenant worker pools for regulated tiers); never share one Ray cluster across untrusted tenants |
+| **Bucket IAM over-privilege / cross-tenant object read** | Compromised batch worker reads another tenant's input JSONL or overwrites outputs | Short-lived workload identity ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)) with session policy scoped strictly to `s3://batch/<tenant>/in/<batch_id>/*` (RO) and `s3://batch/<tenant>/out/<batch_id>/*` (RW); zero bucket-wide IAM |
+| **Malicious JSONL ingress (zip bomb, 100 MB line, SSRF URL)** | OOMs CPU pre-processor/workers, exhausts disk, or pivots into cloud metadata / internal services | Stream-parse JSONL with hard limits (e.g., max 200 MB file, max 1 MB/line, valid UTF-8, max JSON depth 16); **forbid arbitrary remote URL fetches** inside batch payloads; enforce deny-all pod egress |
+| **Data retention / PII exposure in object storage & logs** | Sensitive batch inputs/outputs linger indefinitely or leak into centralized log pipelines | Per-tenant KMS CMK encryption at rest, `--disable-log-requests` on vLLM/SGLang, automatic S3/GCS lifecycle TTL (e.g., 7 d default, 0 d zero-retention immediate delete after download) |
+| **Tampered weights, serving image, or priority escalation** | Malicious container exfiltrates tenant batches or claims `online-serving` PriorityClass to DoS production | Digest-pinned images + `model_signing` / SLSA v1 weight verification ([L13](/lessons/13-ml-weights-checkpoint-hardening), [L73](/lessons/73-quantized-speculative-serving-platform)); Kubernetes `ValidatingAdmissionPolicy` blocking elevated PriorityClass, `hostPath`, and non-digest images in `batch-inference` namespace |
+
+### Concrete admission guardrail (`ValidatingAdmissionPolicy`)
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: batch-inference-guardrails
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: only-batch-ns
+      expression: "object.metadata.namespace == 'batch-inference'"
+  validations:
+    - expression: "object.spec.priorityClassName in ['batch-borrowed', 'batch-spot']"
+      message: "Batch pods may only use batch-borrowed or batch-spot PriorityClass (never online-serving)."
+    - expression: "has(object.spec.terminationGracePeriodSeconds) && object.spec.terminationGracePeriodSeconds <= 60"
+      message: "Batch pods must set terminationGracePeriodSeconds <= 60 so Kueue reclaim protects online SLOs."
+    - expression: "object.spec.containers.all(c, c.image.contains('@sha256:'))"
+      message: "All batch worker images must be digest-pinned."
+    - expression: "object.spec.automountServiceAccountToken == false || has(object.spec.volumes) && object.spec.volumes.exists(v, has(v.projected))"
+      message: "Use short-lived projected workload identity tokens, never long-lived default SA tokens."
+```
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Batch inference is judged on **deadline attainment, GPU goodput, preemption waste, and zero interference with online serving** — never on per-request TTFT. Apply the [SRE hub](/sre-slis-slos-slas), [Lesson 21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), and [Lesson 50](/lessons/50-slo-error-budget-alerting-fleet-scale).
+
+### Core SLIs & PromQL
+
+```promql
+# 1. 24-hour deadline attainment SLI (primary customer-facing batch SLI)
+sum(rate(batch_jobs_completed_total{within_deadline="true"}[1d]))
+  /
+sum(rate(batch_jobs_completed_total{status!="cancelled"}[1d]))
+
+# 2. Batch GPU goodput (useful output tokens per GPU-second, excl. wasted/preempted work)
+sum(rate(batch_useful_output_tokens_total[15m]))
+  /
+sum(rate(batch_worker_gpu_seconds_total[15m]))
+
+# 3. Preemption & retry waste ratio (target < 8%)
+sum(rate(batch_preempted_compute_seconds_total[1h]) + rate(batch_retry_compute_seconds_total[1h]))
+  /
+sum(rate(batch_worker_gpu_seconds_total[1h]))
+
+# 4. Predictive deadline-cliff ratio (> 0.85 means backlog will miss 24h SLA at current throughput)
+(sum(batch_backlog_remaining_output_tokens) / clamp_min(sum(rate(batch_useful_output_tokens_total[30m])), 1))
+  /
+min(batch_oldest_active_job_deadline_remaining_seconds)
+
+# 5. Poison-pill / DLQ quarantine rate (distinguish infra error from user-input error)
+sum(rate(batch_requests_total{outcome="infra_dlq"}[15m]))
+  /
+sum(rate(batch_requests_total[15m]))
+
+# 6. Online-SLO interference guardrail (auto-shed batch borrowing when > 1)
+(
+  sum(rate(router_ttft_seconds_bucket{pool="online",le="0.4"}[5m]))
+  / sum(rate(router_ttft_seconds_count{pool="online"}[5m]))
+) < 0.99
+```
+
+### Example SLOs (labeled as examples) vs SLA boundary
+
+| SLI | Example SLO target *(example only — tune per tier)* | Measurement source |
+|---|---|---|
+| **24h batch deadline attainment** (within published token/file envelope) | **99.5%** of submitted batches over 30 d | Batch control plane |
+| **Per-request infra completion rate** (excl. tenant schema/context errors) | **99.9%** of requests over 30 d | Shard merger / DLQ counter |
+| **Batch GPU goodput floor** (vs offline benchmark for model class) | **≥ 75%** of benchmark tok/s/GPU | Worker metrics + DCGM |
+| **Preemption compute waste ratio** | **≤ 8%** of total batch GPU-seconds | Worker `SIGTERM` + retry metrics |
+| **Online-reclaim handoff latency** (`SIGTERM` -> GPU allocatable for online) | **p99 ≤ 60 s** | Kueue + kubelet events |
+
+- **How SLAs differ (what is safe vs unsafe to promise)**: An SLA is contractual with fee credits (e.g., **99.0% of eligible batches completed within 24 hours**, looser than the **99.5% internal SLO** so you see error-budget burn before owing credits). Safe to include: **24-hour completion window inside published per-tenant token-per-day and file-size quotas**, durable output retention for the published window, and explicit exclusion of malformed tenant JSONL lines. **Never promise sub-minute TTFT, fixed per-hour completion rates during peak business hours, or output quality/determinism** in a Batch API SLA.
+
+### Error-budget & burn-rate alerting (Sloth)
+
+```yaml
+apiVersion: sloth.slok.dev/v1
+kind: PrometheusServiceLevel
+metadata:
+  name: batch-api-deadline
+  namespace: batch-inference
+spec:
+  service: "batch-inference-api"
+  labels: { team: "ai-platform-sre" }
+  slos:
+    - name: "batch-24h-deadline-attainment"
+      objective: 99.5
+      description: "Eligible batches complete within their 24-hour SLA window."
+      sli:
+        events:
+          errorQuery: sum(rate(batch_jobs_completed_total{within_deadline="false",status!="cancelled"}[{{.window}}]))
+          totalQuery: sum(rate(batch_jobs_completed_total{status!="cancelled"}[{{.window}}]))
+      alerting:
+        name: BatchDeadlineSLOBurn
+        pageAlert:   { labels: { severity: page } }    # 14.4x (1h/5m) & 6x (6h/30m)
+        ticketAlert: { labels: { severity: ticket } }  # 3x (1d/2h) & 1x (3d/6h)
+```
+
+### Toil & on-call signals
+
+- **Page on**: Predictive deadline-cliff ratio > 0.85 for 15 m (add spot capacity or throttle new intake before 24h breaches hit), `BatchDeadlineSLOBurn` fast burn, `infra_dlq` spike > 0.5%, or Kueue reclaim latency > 90 s threatening online TTFT.
+- **Ticket on**: Preemption waste > 10% (shrink micro-batch interval), KV cache preemption rate rising (re-tune length buckets), or prefix-cache hit rate dropping below 40% (check sharder clustering).
+- **Automate away the top toil**: Automated online-SLO feedback controller that scales down `batch-borrowed` replicas 10 minutes before predictable morning traffic ramps, automated poison-pill DLQ quarantine, and automated S3/GCS lifecycle TTL purges.
+
+---
+
+## Interview soundbites
+
+- *"Batch inference isn't online serving with a bigger queue: cranking `max_num_seqs=256`, turning off speculative decoding at high batch sizes, and pre-clustering prompts by `(tenant_salt, prefix_hash, length)` lifts 70B FP8 output throughput from ~288 to ~850 tok/s/GPU — nearly 3× cheaper even on dedicated GPUs."*
+- *"Harvesting the 31% diurnal trough of a 256-H100 online cell yields ~1,924 GPU-hours and 5.5B output tokens per day at ~$0.12/1M marginal output tokens — that's how 24-hour Batch APIs sell at 50% off online pricing with higher gross margin."*
+- *"Safe trough harvesting requires three coupled controls: Kueue cohort `reclaimWithinCohort: Any`, a hard `terminationGracePeriodSeconds: 60` enforced by admission policy, and 30–45 s micro-batch checkpoints so preemption waste stays under 6%."*
+- *"Never mix tenants in a shared batch prefix cache or shared Ray object store without per-tenant cryptographic `cache_salt` and prefix-scoped short-lived bucket IAM — one timing side-channel or over-privileged worker turns a batch job into a cross-tenant data breach."*
+- *"For Batch APIs, don't page on TTFT — page on the predictive deadline-cliff ratio (`remaining_tokens / fleet_throughput / remaining_window`) and on online-reclaim latency, keeping the contractual 24h SLA looser than the internal SLO."*
+
+---
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/FQwTqUmcbRg" title="Lessons from Generating 12 Trillion Synthetic Tokens — Bogdan Gaza, DatologyAI" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=FQwTqUmcbRg). **Why watch**: Concrete production lessons from generating 12 trillion synthetic tokens — throughput-first engine tuning (batch size, speculative decoding trade-offs), cost-per-token optimization, and pipeline bottlenecks at massive offline scale.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/BN1CVDZjQRE" title="How Roblox Scaled Machine Learning by Leveraging Ray for Efficient Batch Inference | Ray Summit 2024" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=BN1CVDZjQRE). **Why watch**: Real-world architecture of a 10B+ token/job Batch API built on Ray Data + vLLM, showing how offline prefix caching and streaming actor pools dramatically cut GPU cost per million tokens.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/GYiuTQCvTx8" title="Multitenancy and Fairness at Scale with Kueue: A Case Study — Aldo Culquicondor & Rajat Phull" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=GYiuTQCvTx8). **Why watch**: Deep dive into Kueue `Cohort` borrowing, fair sharing, and `reclaimWithinCohort` preemption — the exact scheduling mechanics that let batch inference safely harvest online serving's idle GPUs.
+
+---
+
+## References
+
+- **Ray Data LLM (`vLLMEngineProcessorConfig`)** — official docs & batch inference guide: https://docs.ray.io/en/latest/data/working-with-llms.html
+- **Kueue Cohort Borrowing & Preemption** — Kubernetes SIG-Scheduling docs: https://kueue.sigs.k8s.io/docs/concepts/preemption/
+- **vLLM Prefix Caching & Engine Tuning**: https://docs.vllm.ai/en/latest/features/automatic_prefix_caching.html
+- **Wafer AI — GPU Performance Engineering Resources**: https://github.com/wafer-ai/gpu-perf-engineering-resources
+- **Prior lessons**: [L13 (weight & checkpoint hardening)](/lessons/13-ml-weights-checkpoint-hardening), [L20 (Kueue/Volcano scheduling)](/lessons/20-training-inference-scheduling-kueue-volcano), [L21 (inference SLOs)](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L26 (GPU cost & spot economics)](/lessons/26-gpu-cost-attribution-reclaim-spot-economics), [L27 (weight registries & cold start)](/lessons/27-gpu-supply-chain-weight-registries-cold-start), [L48 (workload identity)](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L50 (SLO burn-rate alerting)](/lessons/50-slo-error-budget-alerting-fleet-scale), [L72 (KV-cache tiering & prefix routing)](/lessons/72-kv-cache-tiering-prefix-aware-routing), [L73 (quantized & speculative serving)](/lessons/73-quantized-speculative-serving-platform), [L80 (post-training & RL infra)](/lessons/80-post-training-rl-infrastructure-scale), [SRE hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+1. Why do you turn **off** speculative decoding and crank `--max-num-seqs` and `--max-num-batched-tokens` on a batch inference pool, and why does pre-bucketing by prompt length prevent KV recompute storms?
+2. On a 256-H100 online cell with a 31.3% diurnal trough, roughly how many GPU-hours/day can you harvest, and why do you still keep a small dedicated/spot batch floor?
+3. What two numbers must stay coupled so Kueue's `reclaimWithinCohort` never causes an online TTFT outage *and* never wastes > 8% of batch compute?
+4. When would you choose Kubernetes `IndexedJob` + Kueue over Ray Data LLM for a batch inference platform?
+5. Name four concrete controls that stop a malicious or sensitive tenant batch upload from leaking across tenants, OOMing the pre-processor, or escalating above online serving priority.
