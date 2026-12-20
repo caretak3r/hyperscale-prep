@@ -1,0 +1,468 @@
+# Lesson 82 — Heterogeneous accelerator fleets at scale (NVIDIA, AMD ROCm, Google TPU & AWS Trainium as one platform)
+
+*Track: AI/ML platform (advanced — multi-silicon fleet operations)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 6: NVIDIA, AMD, Google TPU, AWS Trainium + Section 4/5: Inference & Distributed Serving)*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal platform interviewer asks *"How do you add AMD MI300X/MI355X, Google TPUs, or AWS Trainium to an existing NVIDIA fleet without quadrupling operational toil?"*, they are testing five things:
+
+- **Do you understand why hyperscalers go multi-silicon — and where fungibility actually stops?** You don't run heterogeneous fleets just for procurement leverage; you match **workload roofline** to silicon (e.g., 192–256 GB HBM3/E on MI300X/MI325X for memory-bandwidth-bound decode and long-context serving, GB200 NVL72 for wide-EP MoE, TPU v6e/Ironwood or Trainium2/3 for cost-per-token prefill and large-batch workloads). You also know where fungibility *breaks*: KV-cache layout, FP8 formats, and AOT compiled binaries are **not portable** across vendors ([L18](/lessons/18-gpu-node-pools-mig-timeslicing), [L22](/lessons/22-prefill-decode-disagg-moe-serving), [L70](/lessons/70-rack-scale-gpu-systems-nvl72)).
+- **Can you catch the silent numerical and artifact traps before they reach production?** Dropping an NVIDIA H100 FP8 (`E4M3FN`) quantized checkpoint onto an AMD MI300X (`E4M3FNUZ`) without recalibration silently degrades accuracy; autoscaling TPU or Trainium without a pre-warmed XLA/NEFF compilation cache turns a 30-second scale-out into a 15-minute compile storm ([L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L73](/lessons/73-quantized-speculative-serving-platform)).
+- **Can you abstract scheduling without lying to the scheduler?** Using Kubernetes **DRA** (`resource.k8s.io/v1`) + **Kueue** `ResourceFlavor` cohorts lets teams request *intent* (`70b-serve-tier-a`) while the platform binds topology-accurate slices (NVL72 ComputeDomain, AMD SPX/CPX, TPU `2x4` slice, Trainium2 NeuronLink domain) and only falls back to secondary silicon when the model is certified on both ([L20](/lessons/20-training-inference-scheduling-kueue-volcano), [L68](/lessons/68-k8s-1-36-1-38-gpu-ai-platforms)).
+- **Can you normalize observability, security, and tenant isolation across four vendor stacks?** SREs cannot maintain four separate dashboards or alerting schemas for DCGM, AMD Device Metrics Exporter, `libtpu`, and `neuron-monitor`, nor can multi-tenant isolation silently drop from hardware MIG on NVIDIA to unisolated time-slicing on another vendor ([L14](/lessons/14-ml-inference-training-deploy-hardening), [L23](/lessons/23-gpu-observability-dcgm-nccl-roofline), [L25](/lessons/25-multi-tenant-gpu-isolation-quota)).
+- **Can you define cross-silicon SLOs and honest SLAs?** You measure per-silicon TTFT/TPOT parity, cross-vendor eval drift (golden-prompt logprob / tool-call delta), and AOT compile-cache hit rate — and you never promise bit-exact identical outputs across heterogeneous accelerators ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50](/lessons/50-slo-error-budget-alerting-fleet-scale)).
+
+---
+
+## Core diagram
+
+![Heterogeneous accelerator fleet platform architecture](/heterogeneous-accelerator-fleets.png)
+
+**How to read this diagram top-down:**
+1. **Top row (Unified Control, Routing & Supply-Chain Plane)**: Tenants target a logical model + SLO class, never raw vendor flags. The Inference Gateway (`llm-d` / Envoy) pins prefix-affinity inside a single silicon pool, Kueue + DRA admit workloads onto certified `ResourceFlavor` / `DeviceClass` pools, and the Multi-Silicon Artifact Registry maps one base weight digest to silicon-specific quantized weights and pre-warmed AOT compile caches (XLA HLO / NEFF).
+2. **Middle row (Silicon-Specific Execution Pools)**: Four distinct data-plane pools — NVIDIA (CUDA/NCCL/MIG), AMD Instinct (ROCm/RCCL/SPX-CPX), Google TPU (XLA/ICI slices), and AWS Trainium (NeuronX/NeuronLink/EFA) — each matched to its optimal roofline. Hard invariants enforce no cross-vendor KV transfer, no uncalibrated `E4M3FN`-to-`E4M3FNUZ` weight reuse, and no uncached AOT autoscaling.
+3. **Bottom row (Zero-Trust Security & Fleet SRE Normalization Layer)**: Signed kernel drivers, SLSA provenance binding `base_digest + target_sku + quant_format + compiler_ver`, admission guardrails, and vendor-normalized Prometheus metrics (`accel_*`) feed one unified SLO and burn-rate alerting plane.
+
+<details>
+<summary>Mermaid source (v10-safe)</summary>
+
+```mermaid
+flowchart TB
+  GW["1. Inference Gateway & Parity Router<br/>llm-d / Envoy: model + SLO + silicon_pool<br/>Prefix affinity stays inside one silicon pool"]
+  SCH["2. Kueue Cohort + K8s DRA<br/>ResourceFlavor & DeviceClass per SKU<br/>Certified fallback only + topology placement"]
+  REG["3. Multi-Silicon Artifact Registry<br/>1 base digest -> per-SKU bundles<br/>SLSA v1 + FP8 scales + XLA/NEFF AOT cache"]
+
+  subgraph POOLS["Silicon-Specific Execution Pools (No Cross-Vendor KV Transfer)"]
+    direction LR
+    NV["NVIDIA H100/B200/NVL72<br/>CUDA / NCCL / MIG<br/>E4M3FN & NVFP4, DCGM"]
+    AMD["AMD MI300X/MI325X/MI355X<br/>ROCm / RCCL / SPX-CPX<br/>E4M3FNUZ (CDNA3) vs E4M3FN/MXFP4 (CDNA4)"]
+    TPU["Google TPU v6e / Ironwood<br/>XLA / ICI 3D Torus<br/>Static-shape buckets + GCS XLA cache"]
+    TRN["AWS Trainium2 / Trainium3<br/>NeuronX / NeuronLink + EFA<br/>FSx/S3 AOT .neff cache + neuron-monitor"]
+  end
+
+  SEC["4. Security & Isolation Parity<br/>Signed drivers (nvidia/amdgpu/neuron)<br/>VAP SKU-artifact lock + MIG/SPX/slice isolation"]
+  SRE["5. Normalized Fleet SRE Layer<br/>accel_* Prometheus schema + Sloth<br/>Per-SKU TTFT/TPOT, eval drift, AOT cache hit"]
+
+  GW -->|"Silicon-pinned traffic"| NV
+  GW -->|"Silicon-pinned traffic"| AMD
+  GW -->|"Silicon-pinned traffic"| TPU
+  GW -->|"Silicon-pinned traffic"| TRN
+  SCH -->|"DRA + Flavor admit"| POOLS
+  REG -->|"Verified digest + AOT cache"| POOLS
+  POOLS --> SEC
+  POOLS --> SRE
+```
+
+</details>
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Silicon roofline & HBM economics (worked capacity math)
+
+Do not treat accelerators as interchangeable FLOPS boxes. Match the **serving regime** (decode memory bandwidth vs prefill compute vs HBM capacity) to the silicon:
+
+| Accelerator SKU | HBM per chip | HBM BW (peak) | Native low-precision | Intra-node fabric | Where it wins operationally |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **NVIDIA H100 SXM** | 80 GB HBM3 | 3.35 TB/s | FP8 `E4M3FN` | NVLink 4 (900 GB/s) | Baseline general-purpose serving, mature TRT-LLM/vLLM/FlashInfer |
+| **NVIDIA B200 / GB200 NVL72** | 180–192 GB HBM3e | 8.0 TB/s | FP8 `E4M3FN`, `NVFP4` | NVLink 5 (1.8 TB/s, 72-GPU domain) | Giant MoE wide-EP (DeepSeek/Llama-4 class), latency-critical decode ([L70](/lessons/70-rack-scale-gpu-systems-nvl72), [L71](/lessons/71-rack-scale-inference-serving-nvl72)) |
+| **AMD MI300X / MI325X (CDNA 3)** | 192 / 256 GB HBM3/E | 5.3 / 6.0 TB/s | FP8 **`E4M3FNUZ`** | Infinity Fabric (896 GB/s) | Memory-capacity-bound decode & long-context (fewer TP ranks = less all-reduce overhead) |
+| **AMD MI355X (CDNA 4)** | 288 GB HBM3e | 8.0 TB/s | OCP `E4M3FN`, `MXFP4` | Infinity Fabric | High-density FP8/FP4 serving with standard OCP FP8 parity |
+| **Google TPU v6e / Ironwood** | 32 GB / 192 GB HBM | 1.6 / 7.4 TB/s | BF16, FP8, INT8 | 2D/3D ICI Torus | High-throughput prefill, large-batch serving, pod-scale training via `vllm-tpu` / `llm-d` |
+| **AWS Trainium2 / Trainium3** | 96 GB / 144 GB HBM3/E | 2.9+ TB/s | BF16, FP8, MXFP8/4 | NeuronLink + EFA | Cost-per-token EKS serving & post-training when AOT shapes are stable |
+
+**Worked HBM placement math (70B dense model, FP8 weights ~70 GB + 20% runtime/activation headroom = ~84 GB before KV cache):**
+- On **H100 (80 GB)**: cannot fit on 1 GPU; requires **TP=2** (160 GB total, ~76 GB left for KV cache, paying NVLink all-reduce latency on every layer).
+- On **MI300X (192 GB)**: fits on **TP=1** with **~108 GB left for KV cache** — zero cross-GPU all-reduce per decode step, simplifying failure domains from 2-GPU replicas to 1-GPU replicas (8 independent replicas per node instead of 4).
+- **Platform takeaway**: Running TP=1 on MI300X/MI325X for 70B models eliminates TP communication overhead and doubles replica independence per host, *provided* your FP8 calibration and ROCm kernel stack pass parity gates.
+
+### 2. The FP8 format trap: `E4M3FN` vs `E4M3FNUZ` (and `MXFP4`)
+
+The single most common cross-vendor production incident in 2025–2026:
+- **NVIDIA Hopper/Blackwell and AMD CDNA 4 (MI355X)** use OCP-standard **FP8 `E4M3FN`** (dynamic range `[-448, +448]`, bias 7).
+- **AMD CDNA 3 (MI300X / MI325X, `gfx942`)** uses **FP8 `E4M3FNUZ`** (dynamic range `[-240, +240]`, bias 8, no negative zero).
+- If your CI/CD pipeline quantizes a model with static activation/KV scales calibrated on H100 (`E4M3FN`) and deploys that exact checkpoint onto MI300X (`E4M3FNUZ`), values in `(240, 448]` saturate/clamp or require runtime rescaling overhead, causing **silent perplexity spikes, JSON tool-call failures, or NaN logits** ([L73](/lessons/73-quantized-speculative-serving-platform), [L75](/lessons/75-structured-outputs-tool-calling-platform)).
+- **Rule**: One immutable base BF16 weight digest in your registry must fan out into **per-target-SKU derived artifacts** (`fp8-e4m3fn-nv`, `fp8-e4m3fnuz-mi300x`, `mxfp4-mi355x`, `fp8-trn2`), each independently gated by `lm-eval` + golden-prompt parity tests.
+
+### 3. AOT compilation caches & static-shape bucketing (TPU XLA & AWS Trainium NEFF)
+
+CUDA/ROCm engines (`vLLM`, `SGLang`) tolerate dynamic batch sizes and variable sequence lengths via eager kernels + CUDA/HIP Graphs for a small set of batch sizes. **Google TPU (XLA)** and **AWS Trainium (`neuronx-cc` -> `.neff`)** are ahead-of-time graph compilers:
+- **Compile storms on autoscale**: An uncached 70B model compile on Trainium2 (`neuronx-cc`) or TPU (XLA) takes **8–25 minutes** per unique `(model, tp_degree, batch_bucket, seq_len_bucket, compiler_version)` tuple. If HPA/KEDA scales out 20 pods into a cold cache, all 20 pods burn CPU/RAM compiling identical graphs while p99 TTFT breaches your SLA ([L28](/lessons/28-inference-autoscaling-scale-to-zero)).
+- **Shape bucketing discipline**: You must pin explicit context/batch buckets (e.g., `seq_len in [512, 2048, 8192, 32768]`, `batch in [1, 4, 16, 64]`) and **pre-compile in CI** into a read-only shared cache (`NEURON_COMPILE_CACHE_URL` on FSx for Lustre / S3 for Trainium; `XLA_COMPILATION_CACHE_DIR` on GCS / Filestore for TPU).
+- **Production guardrail**: Serving pods mount the compile cache **read-only** and set fail-fast mode on cache miss during online serving (or route cache-miss builds strictly to an offline compiler job), so a surprise prompt length never triggers an online compile stall.
+
+### 4. AMD SPX / CPX partitioning vs NVIDIA MIG vs TPU slices
+
+Multi-tenant and fractional GPU semantics diverge sharply across vendors:
+- **NVIDIA MIG**: Hardware-enforced SM + L2 + HBM bandwidth partitioning; dynamically reconfigurable via NVIDIA GPU Operator MIG Manager without rebooting the host (only draining the GPU).
+- **AMD Instinct (MI300X / MI355X)**: Compute/memory partitioning modes (**SPX**: 1 logical GPU = 8 XCDs, NPS1; **CPX**: 8 logical GPUs = 1 XCD each, NPS4 on MI300X / NPS2 on MI355X) are configured via AMD GPU Operator's **Device Config Manager** (`amd-smi`). Treat SPX and CPX as **separate static node pools / `ResourceFlavor`s** — never flip partitioning dynamically on live serving nodes.
+- **Google TPU**: Scheduled at **slice granularity** (`2x4`, `4x4`, etc.) over dedicated ICI links; slice = failure & isolation domain.
+- **AWS Trainium**: Exposes `aws.amazon.com/neuron` (full devices) or `aws.amazon.com/neuroncore` (individual cores); for multi-tenant serving, pin whole devices or dedicated NeuronCore groups with strict pod anti-affinity so one tenant's HBM/DMA traffic cannot starve another.
+
+### 5. Cross-silicon routing, KV-cache boundaries & numerical parity
+
+- **KV cache is non-portable across vendors**: PagedAttention block layouts, FP8 KV scale formats, and RDMA transports (NIXL/InfiniBand vs MoRI/RCCL/RoCEv2 vs ICI vs EFA) differ by vendor. Your inference gateway (`llm-d` / Envoy) must scope **prefix-aware routing strictly within a single `silicon_pool`** ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)). Never try to run Prefill on TPU and Decode on H100 unless you have an explicit, benchmarked cross-fabric bridge — keep P/D pairs homogeneous inside each pool.
+- **Numerical nondeterminism & parity gates**: Even at `temperature=0`, floating-point non-associativity across cuBLAS, rocBLAS/hipBLASLt, XLA, and NeuronX produces divergent token choices on borderline logits (see Thinking Machines' *"Defeating Nondeterminism in LLM Inference"*). Before enabling fungible traffic spillover from Pool A (NVIDIA) to Pool B (AMD/Trainium/TPU), run a **golden-set parity gate**: measure mean KL divergence on top-k logprobs, JSON schema parse rate, and tool-call exact match. Block spillover automatically if delta exceeds your threshold ([L31](/lessons/31-evaluation-release-gating-canary-weights)).
+
+### 6. Normalized fleet observability
+
+If your SRE dashboards query `DCGM_FI_DEV_GPU_UTIL` directly, adding AMD, TPU, and Trainium breaks every alert, autoscaler, and cost-attribution pipeline. Normalize at the Prometheus/OTel layer using recording rules into a single vendor-agnostic contract:
+- **NVIDIA**: `dcgm-exporter` -> `DCGM_FI_DEV_GPU_UTIL`, `DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_XID_ERRORS`
+- **AMD**: AMD GPU Operator `device-metrics-exporter` -> `gpu_gfx_activity`, `gpu_used_vram`, `gpu_ras_umc_uncorrectable_count`
+- **TPU**: GKE TPU exporter / `libtpu` -> `kubernetes.io/container/accelerator/duty_cycle`, `memory_used`
+- **Trainium**: `neuron-monitor` -> `neuroncore_utilization_ratio`, `neuron_runtime_memory_used_bytes`, `neuron_hardware_ecc_events_total`
+
+---
+
+## Concrete commands & config
+
+### 1. Kueue `ResourceFlavor` + fungible `ClusterQueue` (primary NVIDIA -> certified AMD fallback)
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: sku-nv-h100-sxm
+spec:
+  nodeLabels:
+    accel.platform.io/vendor: nvidia
+    accel.platform.io/sku: h100-sxm-80g
+  nodeTaints:
+    - key: accel.platform.io/vendor
+      value: nvidia
+      effect: NoSchedule
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: sku-amd-mi300x-spx
+spec:
+  nodeLabels:
+    accel.platform.io/vendor: amd
+    accel.platform.io/sku: mi300x-192g-spx
+  nodeTaints:
+    - key: accel.platform.io/vendor
+      value: amd
+      effect: NoSchedule
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: serve-70b-fungible-cq
+spec:
+  cohort: online-serving-cohort
+  flavorFungibility:
+    whenCanBorrow: Borrow
+    whenCanPreempt: TryNextFlavor
+  resourceGroups:
+    - coveredResources: ["accel.platform.io/gpu"]
+      flavors:
+        - name: sku-nv-h100-sxm
+          resources:
+            - name: accel.platform.io/gpu
+              nominalQuota: 128
+        - name: sku-amd-mi300x-spx
+          resources:
+            - name: accel.platform.io/gpu
+              nominalQuota: 64
+```
+
+### 2. Kubernetes DRA `DeviceClass` for topology-accurate accelerator claims (`resource.k8s.io/v1`)
+
+```yaml
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: amd-mi300x-spx.platform.io
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == "gpu.amd.com" &&
+          device.attributes["gpu.amd.com"].productName == "Instinct MI300X" &&
+          device.attributes["gpu.amd.com"].computePartition == "SPX"
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: aws-trn2-full.platform.io
+spec:
+  selectors:
+    - cel:
+        expression: >-
+          device.driver == "neuron.aws.amazon.com" &&
+          device.attributes["neuron.aws.amazon.com"].instanceFamily == "trn2"
+```
+
+### 3. Silicon-specific serving launch patterns (ROCm MI300X vs Trainium NEFF AOT cache vs TPU XLA cache)
+
+```bash
+# A) AMD MI300X (ROCm 7 + vLLM): TP=1 on 192 GB HBM, E4M3FNUZ-calibrated artifact, prefix cache enabled
+VLLM_USE_TRITON_FLASH_ATTN=0 \
+HIP_VISIBLE_DEVICES=0 \
+vllm serve /models/llama-3.3-70b-fp8-e4m3fnuz-mi300x \
+  --tensor-parallel-size 1 \
+  --quantization fp8 \
+  --kv-cache-dtype fp8_e4m3 \
+  --enable-prefix-caching \
+  --max-model-len 32768
+
+# B) AWS Trainium2 (vLLM Neuron): read-only pre-warmed FSx/S3 NEFF compile cache + pinned buckets
+NEURON_COMPILE_CACHE_URL="s3://ml-aot-cache-prod/trn2/neuronx-2.25/llama-70b/" \
+NEURON_CC_FLAGS="--model-type=transformer --auto-cast=none" \
+vllm serve /models/llama-3.3-70b-bf16 \
+  --device neuron \
+  --tensor-parallel-size 8 \
+  --max-num-seqs 32 \
+  --max-model-len 8192 \
+  --override-neuron-config '{"enable_bucketing":true,"context_encoding_buckets":[512,2048,8192],"token_generation_buckets":[512,2048,8192]}'
+
+# C) Google TPU v6e / Ironwood (vLLM TPU): persistent GCS XLA compile cache + static shape padding
+XLA_COMPILATION_CACHE_DIR="gs://ml-xla-cache-prod/tpu-v6e/vllm-0.34/llama-70b" \
+XLA_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=1 \
+vllm serve /models/llama-3.3-70b-fp8 \
+  --tensor-parallel-size 8 \
+  --max-num-seqs 64 \
+  --max-model-len 8192
+```
+
+### 4. Prometheus recording rules normalizing all 4 vendors into one fleet schema
+
+```yaml
+groups:
+  - name: accelerator_normalization
+    interval: 15s
+    rules:
+      # Unified accelerator duty cycle (0..1)
+      - record: accel_duty_cycle_ratio
+        expr: |
+          label_replace(DCGM_FI_DEV_GPU_UTIL / 100, "vendor", "nvidia", "", "")
+          or label_replace(gpu_gfx_activity / 100, "vendor", "amd", "", "")
+          or label_replace(neuroncore_utilization_ratio, "vendor", "aws-neuron", "", "")
+          or label_replace(tpu_duty_cycle_percent / 100, "vendor", "google-tpu", "", "")
+
+      # Unified HBM memory utilization (bytes)
+      - record: accel_hbm_used_bytes
+        expr: |
+          label_replace(DCGM_FI_DEV_FB_USED * 1048576, "vendor", "nvidia", "", "")
+          or label_replace(gpu_used_vram * 1048576, "vendor", "amd", "", "")
+          or label_replace(neuron_runtime_memory_used_bytes, "vendor", "aws-neuron", "", "")
+          or label_replace(tpu_hbm_memory_used_bytes, "vendor", "google-tpu", "", "")
+
+      # Unified uncorrectable / fatal hardware fault counter
+      - record: accel_fatal_fault_total
+        expr: |
+          label_replace(DCGM_FI_DEV_XID_ERRORS{err_severity="fatal"}, "vendor", "nvidia", "", "")
+          or label_replace(gpu_ras_umc_uncorrectable_count, "vendor", "amd", "", "")
+          or label_replace(neuron_hardware_ecc_events_total{type="uncorrectable"}, "vendor", "aws-neuron", "", "")
+          or label_replace(tpu_chip_uncorrectable_errors_total, "vendor", "google-tpu", "", "")
+```
+
+---
+
+## Failures & fixes
+
+| Failure mode | Root cause | Fast diagnostic | Permanent fix |
+| :--- | :--- | :--- | :--- |
+| **Silent accuracy / JSON tool-call drop after failing over to AMD MI300X** | Deployed H100 `E4M3FN` FP8 checkpoint onto CDNA 3 MI300X (`E4M3FNUZ` native range `±240`) without recalibration | Compare golden-prompt KL divergence and JSON parse rate split by `silicon_pool`; inspect `quantize_config.json` | Maintain per-SKU derived artifacts bound via SLSA provenance; enforce `ValidatingAdmissionPolicy` blocking `e4m3fn` artifacts on `gfx942` pools |
+| **15-minute p99 TTFT cliff during Trainium2 / TPU autoscale** | New pods missed AOT compile cache (compiler patch bump or unseen sequence bucket) and triggered live `neuronx-cc` / XLA recompilation | Check `aot_compile_cache_hit_ratio` and pod startup phase logs (`Compiling NEFF` / `XLA HLO compilation`) | Pre-compile all pinned buckets in CI into immutable versioned FSx/S3/GCS cache prefixes; mount read-only in serving pods and gate rollouts on 100% cache warm |
+| **Prefix-cache hit rate collapses from 75% to 20% under multi-silicon routing** | Gateway round-robined follow-up turns across NVIDIA and AMD pools; KV cache cannot transfer across vendors | Plot `vllm:prefix_cache_hit_rate` by `silicon_pool` and gateway backend distribution | Pin session / tenant-prefix affinity strictly inside one `silicon_pool`; treat cross-silicon failover as a coarse pool-level weight shift, never per-request round-robin |
+| **RCCL all-reduce 4× slower than NCCL on 8-node AMD RoCEv2 cluster** | Missing PFC/ECN DSCP markings or wrong `NCCL_IB_GID_INDEX` / `RCCL_MSCCLPP` / NIC-to-GPU PCIe affinity on AMD nodes | Run `rccl-tests` (`all_reduce_perf`) and inspect `ethtool -S` for PFC pauses / ECN drops ([L40](/lessons/40-infiniband-roce-fabric-operations)) | Enforce host-level RoCEv2 tuning DaemonSet + PCIe-affinity topology checks in node burn-in ([L39](/lessons/39-gpu-fleet-lifecycle-acceptance-burnin-rma)) before Kueue uncordons the node |
+| **AMD node pool stuck in `NotReady` loop after GPU Operator upgrade** | Device Config Manager tried to flip SPX ↔ CPX partition mode live while pods held `/dev/kfd` open | Inspect `amd-gpu-device-config-manager` logs and `amd-smi partition --current` | Separate SPX and CPX into distinct immutable node pools; drain + cordon before any partition or ROCm driver rollout ([L45](/lessons/45-fleet-wide-k8s-upgrades-gpu-clusters)) |
+
+---
+
+## Security & hardening
+
+Heterogeneous fleets multiply your attack surface: **4 kernel drivers, 4 firmware chains, 4 artifact formats (including executable AOT binaries!), and 4 hardware isolation models**. Every silicon pool must meet the *same* zero-trust bar ([L12](/lessons/12-node-container-hardening-supply-chain), [L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening)).
+
+### Threat table
+
+| Surface | Attack / failure vector | Mandatory control |
+| :--- | :--- | :--- |
+| **Model weights, FP8 scales & AOT binaries (`.neff` / XLA)** | A poisoned or tampered `.neff` / XLA compiled binary executes arbitrary device instructions on Trainium/TPU; mismatched FP8 scales silently break safety/tool-calling alignment | Sign **every** derived artifact (weights + FP8 scales + AOT `.neff`/XLA bundle) with `model_signing` + SLSA v1 provenance binding `(base_weight_digest, target_sku, quant_format, compiler_version)`; mount AOT cache buckets **read-only** in serving pods |
+| **Kernel drivers & firmware (`nvidia.ko`, `amdgpu.ko`, `neuron.ko`)** | Unsigned out-of-tree DKMS module or unpinned GPU Operator pulls a compromised driver/firmware image onto bare-metal hosts | Enforce UEFI Secure Boot with signed kernel modules only; mirror & digest-pin NVIDIA GPU Operator, AMD GPU Operator, and AWS Neuron DaemonSet images in your internal registry |
+| **Multi-tenant accelerator isolation** | Tenant A shares an AMD MI300X or Trainium host with Tenant B without hardware memory/compute isolation, enabling side-channel timing or VRAM/HBM exhaustion DoS | Enforce **isolation parity** by policy: hardware MIG on NVIDIA, dedicated single-tenant SPX/CPX node pools on AMD, dedicated slice per tenant on TPU, dedicated whole devices/NeuronCore groups with anti-affinity on Trainium — forbid multi-tenant time-slicing |
+| **Bucket IAM & compile-cache poisoning** | A compromised serving pod with write access to the shared S3/GCS AOT compile cache overwrites a `.neff` or XLA cache entry, poisoning every future pod that loads it | Split IAM roles: **only the offline CI compiler identity** has `s3:PutObject` / `storage.objects.create` on the AOT cache bucket; serving pod Workload Identity / IRSA gets strictly `GetObject` + `ListBucket` on pinned immutable version prefixes |
+| **East-west collective & telemetry ports** | Exposed NCCL/RCCL, EFA, DCGM (:9400), AMD Metrics Exporter (:5000), or `neuron-monitor` ports allow lateral movement or fabric disruption | Default-deny `NetworkPolicy` on all serving namespaces; restrict metrics scraping strictly to the Prometheus namespace identity; isolate RDMA/ICI traffic on private fabric VRFs |
+
+### Concrete admission guardrail (`ValidatingAdmissionPolicy`)
+
+Block any serving pod that (1) uses an unpinned container image tag, (2) requests an AMD MI300X (`gfx942`) pool with an `e4m3fn` artifact label instead of `e4m3fnuz`, or (3) mounts a writable AOT compile cache on TPU/Trainium:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: heterogeneous-accelerator-guardrails
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    # 1. All serving images must be pinned by sha256 digest
+    - expression: >-
+        object.spec.containers.all(c, c.image.contains("@sha256:"))
+      message: "All accelerator serving containers must be pinned by immutable @sha256 digest."
+    # 2. Prevent H100 E4M3FN artifacts from landing on CDNA 3 MI300X (E4M3FNUZ) pools
+    - expression: >-
+        !(has(object.spec.nodeSelector) &&
+          object.spec.nodeSelector["accel.platform.io/sku"] == "mi300x-192g-spx" &&
+          object.metadata.labels["model.platform.io/quant-format"] == "fp8-e4m3fn")
+      message: "Cannot schedule fp8-e4m3fn artifact on MI300X (gfx942); use a certified fp8-e4m3fnuz bundle."
+    # 3. AOT compile cache volumes on TPU/Trainium serving pods must be read-only
+    - expression: >-
+        object.spec.containers.all(c,
+          !has(c.volumeMounts) ||
+          c.volumeMounts.filter(m, m.name == "aot-compile-cache").all(m, has(m.readOnly) && m.readOnly == true)
+        )
+      message: "Serving pods must mount aot-compile-cache readOnly: true to prevent compile-cache poisoning."
+```
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+A heterogeneous fleet succeeds only when **the customer cannot tell which silicon served their request** — except through better price/availability. Apply the [SRE hub](/sre-slis-slos-slas), [Lesson 21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), and [Lesson 50](/lessons/50-slo-error-budget-alerting-fleet-scale).
+
+### Core SLIs & PromQL
+
+```promql
+# 1. Per-silicon TTFT parity SLI (fraction of requests meeting TTFT target, broken down by vendor/sku)
+sum by (vendor, sku) (
+  rate(vllm_time_to_first_token_seconds_bucket{le="0.5"}[5m])
+)
+/
+sum by (vendor, sku) (
+  rate(vllm_time_to_first_token_seconds_count[5m])
+)
+
+# 2. Per-silicon TPOT / ITL parity SLI (fraction of output tokens under 35 ms ITL)
+sum by (vendor, sku) (
+  rate(vllm_time_per_output_token_seconds_bucket{le="0.035"}[5m])
+)
+/
+sum by (vendor, sku) (
+  rate(vllm_time_per_output_token_seconds_count[5m])
+)
+
+# 3. Cross-vendor eval-drift SLI (continuous shadow/canary golden-set pass-rate delta vs primary silicon)
+abs(
+  avg by (model, vendor, sku) (eval_golden_pass_ratio{silicon_role="secondary"})
+  - on(model) group_left()
+  avg by (model) (eval_golden_pass_ratio{silicon_role="primary"})
+)
+
+# 4. AOT compile-cache hit ratio (TPU XLA & AWS Trainium NEFF — prevents autoscale compile storms)
+sum by (vendor, sku) (rate(aot_compile_cache_hits_total[15m]))
+/
+clamp_min(sum by (vendor, sku) (rate(aot_compile_cache_lookups_total[15m])), 1)
+
+# 5. Normalized fatal hardware fault rate per 1,000 accelerator-hours
+(
+  sum by (vendor, sku) (increase(accel_fatal_fault_total[1h]))
+  /
+  clamp_min(count by (vendor, sku) (accel_duty_cycle_ratio), 1)
+) * 1000
+
+# 6. Fungible failover success ratio (requests shifted to secondary silicon without 5xx or SLO breach)
+sum(rate(gateway_requests_total{failover_pool="true",status=~"2..",ttft_slo_met="true"}[5m]))
+/
+clamp_min(sum(rate(gateway_requests_total{failover_pool="true"}[5m])), 1)
+```
+
+### Example SLOs (labeled as examples) vs SLA boundary
+
+| Metric | Example Internal SLO (30d) | Customer-Facing SLA? | Why / Contractual Boundary |
+| :--- | :--- | :--- | :--- |
+| **API Availability (aggregate across pools)** | **99.95%** (example) | **Yes — 99.9% SLA** with service credits | Multi-silicon fungibility *improves* availability by surviving single-vendor capacity/supply shocks |
+| **Per-Silicon TTFT / TPOT Parity** | **99.0% within target** per active `(vendor, sku)` pool (example) | **No (internal)** | If a secondary pool slows down, the router sheds weight away from that pool before customer-visible latency degrades |
+| **Cross-Vendor Eval Drift (golden set)** | **< 0.5% pass-rate delta** vs primary silicon (example) | **Never promise bit-exact outputs** | Contractual SLA must state *statistical quality equivalence*, not bit-identical logits across CUDA/ROCm/XLA/NeuronX |
+| **AOT Compile-Cache Hit Rate (TPU/Trainium)** | **≥ 99.5%** on online serving pools (example) | **No (internal)** | Leading indicator of autoscale cold-start cliff; any drop < 99% blocks rollout and pages before traffic peaks |
+| **Normalized Fatal Hardware Fault Rate** | **< 0.2 fatal faults / 1,000 accel-hours** per SKU (example) | **No (internal)** | Drives automated node cordon/drain and vendor RMA escalation ([L39](/lessons/39-gpu-fleet-lifecycle-acceptance-burnin-rma)) |
+
+### Error-budget & burn-rate alerting (Sloth)
+
+```yaml
+version: "prometheus/v1"
+service: "heterogeneous-inference-fleet"
+labels:
+  team: "ai-platform-sre"
+slos:
+  - name: "per-silicon-ttft-parity"
+    objective: 99.0
+    description: "Each active silicon pool must meet 500ms TTFT on >=99% of requests"
+    sli:
+      events:
+        error_query: |
+          sum(rate(vllm_time_to_first_token_seconds_count[{{.window}}]))
+          - sum(rate(vllm_time_to_first_token_seconds_bucket{le="0.5"}[{{.window}}]))
+        total_query: |
+          sum(rate(vllm_time_to_first_token_seconds_count[{{.window}}]))
+    alerting:
+      name: HeterogeneousTTFTParityBurn
+      page_alert:
+        labels: { severity: page }
+      ticket_alert:
+        labels: { severity: ticket }
+```
+
+### Toil & on-call signals
+
+- **Top toil source**: Maintaining four divergent CI/CD build matrices (CUDA, ROCm, TPU XLA, Trainium NeuronX) and four driver/operator upgrade calendars. Kill toil by standardizing on **one declarative model-release manifest** that fans out per-SKU quantization + AOT compile + golden-set parity tests automatically in CI.
+- **High-signal pages (wake a human)**: (1) Cross-vendor eval-drift gate trips after a driver/compiler/weight rollout; (2) AOT compile-cache miss storm on TPU/Trainium during peak autoscale; (3) Correlated fatal fault spike (`XID 79/95`, AMD RAS UMC, or Neuron ECC) across > 2% of a silicon pool.
+- **Never page on**: Single-chip ECC/RAS replacement (auto-cordoned by Node Problem Detector + RMA ticket) or normal Kueue flavor fallback when primary NVIDIA quota is 100% utilized and secondary AMD/Trainium pool is meeting SLOs.
+
+---
+
+## Interview soundbites
+
+- *"Heterogeneous fleets aren't about pretending every chip is identical — they're about **one control plane and silicon-specific data planes**, where Kueue and DRA abstract scheduling intent while strict artifact provenance and pool-scoped routing respect physical boundaries."*
+- *"Never share static FP8 scales between H100 (`E4M3FN`) and MI300X (`E4M3FNUZ`), never route KV-cache handoff across vendor pools, and never autoscale TPU or Trainium without a read-only, pre-warmed AOT compile cache."*
+- *"You can promise higher availability from multi-silicon fungibility, but you can **never** promise bit-exact identical outputs across CUDA, ROCm, XLA, and NeuronX — your SLA is statistical quality equivalence backed by continuous cross-vendor golden-set parity gates."*
+- *"If your Prometheus alerts query `DCGM_FI_DEV_*` directly, your SRE team doesn't have a fleet platform — it has an NVIDIA-only script. Normalize into `accel_*` recording rules on day one."*
+- *"In multi-tenant serving, security is only as strong as your weakest silicon pool: hardware MIG on NVIDIA doesn't protect you if failover drops tenants onto unisolated time-sliced GPUs on another vendor."*
+
+---
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/g8_snJA_ESU" title="llm-d: Multi-Accelerator LLM Inference on Kubernetes — Erwan Gallen, Red Hat" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=g8_snJA_ESU). **Why watch**: Concrete Kubernetes-native architecture for running `llm-d` + vLLM hardware plugins across NVIDIA GPUs, AMD Instinct, Google TPUs, and AWS Trainium with unified routing and scheduling.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/cVSkL3dI2b8" title="MoRI + vLLM: Wide Expert Parallelism and RDMA KV-Cache Transfer for Disaggregated MoE Serving on AMD — PyTorchCon" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=cVSkL3dI2b8). **Why watch**: Deep operator look at running disaggregated MoE serving with RDMA KV-cache transfer and wide Expert Parallelism on AMD Instinct / ROCm — showing what changes (and what stays the same) off the NVIDIA stack.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/WQlKo0D3Ofg" title="The GKE inference playbook: Optimize cost and performance" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=WQlKo0D3Ofg). **Why watch**: Real-world GKE inference playbook pairing Google TPUs (Ironwood/Trillium) with vLLM and `llm-d` for cost-per-token optimization, static-shape tuning, and fleet-level serving economics.
+
+---
+
+## References
+
+- **wafer-ai/gpu-perf-engineering-resources (Section 6: NVIDIA, AMD, TPU, Trainium)** — https://github.com/wafer-ai/gpu-perf-engineering-resources
+- **AMD ROCm Matrix Cores (CDNA 3 `E4M3FNUZ` vs CDNA 4 `E4M3FN` / `MXFP4`) & GPU Partitioning (SPX/CPX)** — https://rocm.blogs.amd.com/software-tools-optimization/matrix-cores-cdna/README.html and https://rocm.docs.amd.com/projects/amdsmi/en/develop/conceptual/partition.html
+- **AWS Neuron vLLM Compilation Cache (`.neff`) & Production `llm-d` on EKS** — https://awsdocs-neuron.readthedocs-hosted.com/en/latest/vllm-neuron/docs/design/compilation/compilation_cache.html
+- **Thinking Machines — *Defeating Nondeterminism in LLM Inference*** — https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/
+- **Kubernetes Dynamic Resource Allocation (DRA `resource.k8s.io/v1`)** — https://kubernetes.io/docs/concepts/scheduling-eviction/dynamic-resource-allocation/
+
+---
+
+## Quick self-check
+
+1. Why does deploying an H100-calibrated FP8 (`E4M3FN`) checkpoint onto an AMD MI300X (`E4M3FNUZ`) cause silent accuracy degradation, and how does MI355X (CDNA 4) change this?
+2. For a 70B FP8 model (~84 GB with overhead), explain why MI300X (192 GB HBM) can run TP=1 while H100 (80 GB) needs TP=2 — and what that does to replica failure domains and all-reduce overhead.
+3. Why must TPU XLA and AWS Trainium `.neff` compile caches be **pre-warmed in CI** and mounted **read-only** on online serving pods?
+4. Why can't your inference gateway round-robin individual turns of a multi-turn conversation across an NVIDIA pool and an AMD pool?
+5. Name three concrete security controls that prevent a heterogeneous accelerator rollout from weakening your multi-tenant isolation or supply-chain provenance guarantees.
