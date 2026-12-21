@@ -1,0 +1,495 @@
+# Lesson 83 — Long-context & reasoning-model serving at scale (128K–1M+ context windows, Context Parallelism, chunked prefill & thinking-token fleets)
+
+*Track: AI/ML platform (advanced — long-context & reasoning serving operations)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 4/5: Inference, Long-Context Attention & Distributed Serving)*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI infrastructure interviewer asks *"Our product is launching 512K–1M context RAG and an extended-thinking reasoning model that emits 32K hidden tokens per turn — how do you redesign our inference fleet so it doesn't fall over?"*, they are testing five things:
+
+- **Do you know where the hardware roofline actually flips?** Under 32K tokens, prefill is dominated by linear FFN/projection FLOPs and decode is memory-bandwidth-bound. Past ~100K tokens on a dense 70B model, **quadratic `O(L²)` causal attention FLOPs** overtake FFN FLOPs, while linear `O(L)` KV-cache footprint blows past single-node HBM unless you combine FP8 KV, **Multi-Head Latent Attention (MLA)**, or **Context Parallelism (CP)** ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L72](/lessons/72-kv-cache-tiering-prefix-aware-routing), [L73](/lessons/73-quantized-speculative-serving-platform)).
+- **Can you choose between Tensor Parallelism, Ring Attention, DeepSpeed-Ulysses, and vLLM PCP/DCP based on interconnect physics?** Throwing `TP=16` across InfiniBand/RoCE destroys latency with two all-reduces per layer; Ulysses Sequence Parallelism hits a hard ceiling at `num_kv_heads`; Ring Attention hides P2P KV ring latency behind FlashAttention tiles; and **Decode Context Parallelism (DCP)** eliminates duplicate KV copies on existing TP GPUs without adding hardware ([L22](/lessons/22-prefill-decode-disagg-moe-serving), [L71](/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep)).
+- **Can you stop one 256K prompt from nuking interactive decode ITL?** Unchunked long prefills cause catastrophic head-of-line blocking. You need **chunked prefill** (`max_num_batched_tokens`) inside interactive pools *plus* **length-stratified routing** (`<=32K` vs `32K–1M+`) into disaggregated long-prefill pools ([L22](/lessons/22-prefill-decode-disagg-moe-serving), [L81](/lessons/81-batch-offline-inference-platforms-scale)).
+- **Do you understand why reasoning models behave like long-lived stateful databases, not stateless RPCs?** A request generating 16K–64K hidden Chain-of-Thought (CoT) tokens holds HBM KV blocks for 60–300+ seconds. Under a burst, naive admission triggers **KV-cache preemption/recomputation thrash storms**, proxy idle timeouts kill active streams before the first answer token arrives, and short Kubernetes drain windows sever paying sessions ([L80](/lessons/80-post-training-rl-infrastructure-scale)).
+- **Can you harden and measure this without lying to customers?** You rate-limit by **GPU-seconds and thinking-token budgets** (not RPM) to stop sponge DoS, treat `chat_template.jinja` as a signed security boundary, isolate multi-tenant KV/SSM state with per-tenant `cache_salt`, and report **length-bucketed TTFT** alongside **TTFTT vs TTFAT** ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50](/lessons/50-slo-error-budget-alerting-fleet-scale)).
+
+---
+
+## Core diagram
+
+![Long-context & reasoning-model serving fleet architecture](/long-context-reasoning-serving.png)
+
+**How to read this diagram top-down:**
+1. **Top row (Ingress, Sponge Guard, Length-Aware Gateway & CoT Governance)**: Every request passes per-tenant GPU-second and thinking-token budgets before touching a GPU. The gateway classifies prompt length (`<=4K`, `4–32K`, `32–128K`, `>128K`) and reasoning effort tier, injects a tenant-scoped `cache_salt`, and keeps SSE streams alive with 15s heartbeats during silent thinking phases.
+2. **Middle row (Three Stratified Serving Pools)**: Short interactive traffic (`<=32K`) runs colocated chunked prefill to protect `<35 ms` decode ITL. Long-context traffic (`32K–1M+`) routes to disaggregated PCP / Ring Attention / Ulysses SP prefill workers that transfer KV over isolated RDMA/NIXL to DCP-sharded decode workers. Deep-reasoning workloads run in an isolated fleet with bounded concurrency, high KV headroom, and 300s+ graceful drain.
+3. **Lower-middle row (Memory/Interconnect Reality & SRE Observability)**: Quadratic attention vs linear KV math dictates which parallelism stays inside NVLink (TP, Ulysses SP) versus crossing IB/RoCE (Ring Attention / PCP). Telemetry splits TTFT by prompt-length bucket and separates Time-to-First-Thinking-Token (TTFTT) from Time-to-First-Answer-Token (TTFAT).
+4. **Bottom strip (Defense-in-Depth Security Boundary)**: Signed weights + tokenizer + `chat_template.jinja`, mandatory tenant `cache_salt`, memory zeroing/crypto-shredding on eviction, and NetworkPolicies isolating RDMA/NIXL/ZMQ ports.
+
+```mermaid
+flowchart TB
+  subgraph INGRESS["1. Ingress, Sponge Guard & Length-Stratified Routing"]
+    AUTH["Tenant Auth + GPU-sec & Thinking-Token Bucket<br/>Hard caps: max_model_len, max_thinking_tokens"]
+    GW["Envoy / llm-d Gateway<br/>Classify length + reasoning_effort + inject cache_salt"]
+    COT["Reasoning Parser & CoT Governance<br/>Separate hidden CoT vs answer; zero-retention audit"]
+    AUTH --> GW
+    GW -.-> COT
+  end
+
+  subgraph POOLS["2. Stratified GPU Serving Pools"]
+    SHORT["Pool A: Short Interactive <=32K<br/>Chunked prefill max_num_batched_tokens=4096<br/>TP=4..8 NVLink, FP8 KV"]
+    LONGP["Pool B1: Long-Context Prefill 32K-1M+<br/>PCP / Ring Attn / Hybrid USP<br/>Overlap KV P2P ring w/ FlashAttn"]
+    LONGD["Pool B2: Long-Context Decode<br/>DCP shards KV across existing TP GPUs<br/>MLA / FP8 KV"]
+    REASON["Pool C: Reasoning / Thinking-Token Fleet<br/>16K-64K CoT decode; bounded max_num_seqs<br/>300s graceful drain; anti-preemption queue"]
+  end
+
+  GW -->|"prompt <=32K"| SHORT
+  GW -->|"prompt 32K-1M+"| LONGP
+  LONGP -->|"NIXL / RDMA KV transfer"| LONGD
+  GW -->|"reasoning / deep CoT"| REASON
+  LONGP -.->|"long-ctx + reasoning KV"| REASON
+
+  subgraph OBS["3. SRE Telemetry & Hardening Plane"]
+    SLI["Length-bucketed TTFT + TTFTT vs TTFAT<br/>vllm:num_preemptions_total + Sloth burn-rate"]
+    SEC["ValidatingAdmissionPolicy + NetworkPolicy<br/>Signed weights/chat_template + RDMA/ZMQ isolation"]
+  end
+
+  SHORT --> SLI
+  LONGD --> SLI
+  REASON --> SLI
+  SEC -.-> POOLS
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Quadratic prefill FLOPs (`O(L²)`) vs linear KV-cache HBM (`O(L)`) — worked math
+
+Operators routinely underestimate long-context serving because they only extrapolate KV-cache memory linearly and forget that causal self-attention prefill compute scales **quadratically** with sequence length `L`.
+
+For a **70B dense GQA model** (Llama-3-70B-class: `80 layers`, `d_model = 8192`, `num_kv_heads = 8`, `head_dim = 128`):
+- **Linear FFN + projection prefill FLOPs**: `≈ 2 × N_params × L ≈ 140 × 10⁹ × L` FLOPs.
+- **Causal self-attention prefill FLOPs** (`QK^T` + `PV`, halved by causal mask): `2 × 80 × 8192 × L² ≈ 1.31 × 10⁶ × L²` FLOPs.
+- **Crossover point**: `L ≈ 140×10⁹ / 1.31×10⁶ ≈ 107K tokens`. Past ~107K tokens, attention compute dominates total prefill time.
+- **KV cache per token**:
+  - **70B GQA BF16**: `2 (K,V) × 80 × 8 × 128 × 2 B = 327,680 B = 320 KiB/tok`.
+  - **70B GQA FP8**: `160 KiB/tok`.
+  - **DeepSeek-V3/R1 MLA** (`61 layers`, compressed latent `d_c = 512` + decoupled RoPE key `d_r = 64` = `576` elements/layer/tok): **BF16 = `68.6 KiB/tok`**, **FP8 = `34.3 KiB/tok`** (exact match to [L72](/lessons/72-kv-cache-tiering-prefix-aware-routing) — **4.7× smaller** than 70B GQA FP8 and **9.3× smaller** than 70B GQA BF16).
+
+| Context `L` | 70B Linear FLOPs | 70B Attn FLOPs (% of total) | 70B GQA KV (BF16 / FP8) | DeepSeek MLA KV (BF16 / FP8) | Est. 8×H100 BF16 Prefill (~3.6 PFLOP/s eff.) |
+| --- | --- | --- | --- | --- | --- |
+| **4K** | 0.57 PFLOP | 0.02 PFLOP (3.7%) | 1.25 GiB / 0.63 GiB | 0.27 GiB / 0.13 GiB | ~0.16 s |
+| **32K** | 4.59 PFLOP | 1.41 PFLOP (23.5%) | 10.0 GiB / 5.0 GiB | 2.14 GiB / 1.07 GiB | ~1.67 s |
+| **128K** | 18.35 PFLOP | 22.52 PFLOP (55.1%) | 40.0 GiB / 20.0 GiB | 8.58 GiB / 4.29 GiB | ~11.4 s |
+| **512K** | 73.4 PFLOP | 360.3 PFLOP (83.1%) | 160.0 GiB / 80.0 GiB | 34.3 GiB / 17.2 GiB | ~120 s |
+| **1M** | 146.8 PFLOP | 1,441 PFLOP (90.8%) | 320.0 GiB / 160.0 GiB | 68.6 GiB / 34.3 GiB | ~441 s (~7.3 min!) |
+
+**Hybrid Mamba / SSM-Transformer architectures** (Jamba / Nemotron-H / Qwen3-Next-class):
+- Pure SSM layers store a fixed `O(1)` recurrent state per request (~1–4 MiB/layer regardless of `L`), while only the interleaved full-attention layers (12–25% of layers) grow linearly with `L`.
+- **The hidden operator trap**: Standard Transformer KV blocks are purely positional—prefix caching hashes token blocks (`block_size = 16`) and shares them across requests. An SSM recurrent state is a **folded hidden state** over all prior tokens; you **cannot** truncate or share an arbitrary prefix without explicit **aligned state snapshots** (saving a copy of the recurrent state at block boundaries, e.g., `--mamba-cache-mode align`). Naive sharing mutates the state in place and silently corrupts concurrent tenants' outputs.
+
+### 2. Context Parallelism (CP): Ring Attention vs DeepSpeed-Ulysses vs Hybrid USP vs vLLM PCP/DCP
+
+When a 512K–1M prompt takes minutes on 8 GPUs or blows past HBM, you must shard the **sequence dimension**, not just weights:
+
+| Mechanism | How it shards & communicates | Hard constraint / failure mode | Interconnect boundary |
+| --- | --- | --- | --- |
+| **Tensor Parallelism (TP)** | Shards weights & heads; 2× All-Reduce per layer on activations | Latency-bound across nodes; if `TP > num_kv_heads`, KV cache is **duplicated** across GPUs | **Must stay inside NVLink** (single node or NVL72 clique; [L71](/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep)) |
+| **Ring Attention (Prefill CP)** | Shards sequence `L` across `P` GPUs; each GPU computes FlashAttention tiles on local `Q` while passing `K,V` blocks asynchronously in a P2P ring | Load imbalance under causal masking unless using **zigzag / striped ring** (pairing early + late sequence chunks on each GPU) | **Survives IB / RoCE** because P2P ring transfers overlap with `O((L/P)²)` FlashAttention compute when `L/P` is large |
+| **DeepSpeed-Ulysses SP** | Sequence-sharded outside attention; **All-to-All** transposes from sequence-parallel to head-parallel before local FlashAttention, then All-to-All back | **Hard ceiling**: `SP_size <= num_kv_heads` (e.g., max 8 on Llama-3-70B; breaks immediately if `num_kv_heads % SP != 0`). Worse comm volume than Ring when head count is small | **Needs NVLink** (All-to-All is synchronous and latency-sensitive) |
+| **Hybrid USP (Unified SP)** | 2D mesh: Ulysses SP across intra-node NVLink (up to `num_kv_heads`) × Ring Attention across inter-node IB/RoCE | More complex topology placement; requires DRA / Kueue TAS topology-aware scheduling ([L82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium)) | **Best of both worlds** for 512K–1M+ multi-node prefill |
+| **vLLM PCP + DCP** | **PCP** (`--prefill-context-parallel-size`) adds `× PCP` GPUs to split long prompts; **DCP** (`--decode-context-parallel-size`) reuses *existing* TP GPUs to shard duplicated KV tokens across `1..TP/num_kv_heads` (up to `TP` on MLA!) | DCP adds cross-GPU merge comm (`ag_rs`, `a2a`, or `flashinfer_a2a_fused`), which can slightly hurt TPOT on **short** sequences while slashing TPOT & expanding KV capacity on **long** sequences | Keep `DCP <= GPUs_per_node` (NVLink); PCP scales across nodes for sparse MLA |
+
+### 3. Chunked prefill & pool stratification (killing Head-of-Line blocking)
+
+Without chunked prefill, a single 128K prompt arriving on a colocated worker locks the GPU for ~11 seconds. Every concurrent interactive decode request waiting for its next token sees its Inter-Token Latency (ITL) jump from **25 ms to 11,000 ms** — a total SLO collapse.
+
+- **Chunked prefill** (Sarathi-Serve / vLLM default `--enable-chunked-prefill`) slices long prefills into chunks of `max_num_batched_tokens` (e.g., `2048` or `4096`) and piggybacks active decode tokens into the same forward pass. Decode piggybacking converts memory-bound decode GEMMs into compute-utilized GEMMs while bounding ITL to one chunk duration (~40–80 ms).
+- **Why chunked prefill alone is NOT enough at 256K–1M**: Chunking a 512K prompt into 4K chunks still consumes 128 consecutive chunks, saturating prefill compute for ~2 minutes and starving short 2K prompts behind it in the prefill queue.
+- **The production pattern — Length-Stratified Pools**:
+  1. **Short Interactive Pool (`<=32K`)**: Colocated chunked prefill (`max_num_batched_tokens=4096`), low TTFT, tight ITL. Never admits `>32K` prompts.
+  2. **Long-Context Pool (`32K–1M+`)**: Disaggregated Prefill (PCP / Ring Attention, chunked prefill disabled on prefill-only nodes so they run at peak FLOP utilization) + NIXL/RDMA KV transfer to DCP-sharded Decode workers ([L22](/lessons/22-prefill-decode-disagg-moe-serving), [L71](/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep)).
+
+### 4. Reasoning & thinking-token fleets (o-series / R1 / extended thinking)
+
+Reasoning models invert the traditional serving bottleneck:
+- **Decode becomes a long-lived stateful session**: A 1K prompt can emit **16K–64K hidden CoT tokens** before emitting 500 visible answer tokens. At 50 tok/s, that single request holds KV-cache blocks open for **5–20 minutes**.
+- **Preemption / recomputation thrash storms**: Suppose your decode pool has 160 GiB of KV headroom and admits 60 concurrent reasoning requests assuming 4K average length. Halfway through, 30 of them balloon to 32K thinking tokens. HBM hits 100%, vLLM preempts the lowest-priority requests (evicting their KV blocks), and when it reschedules them it must **re-prefill 20K–30K already-generated tokens** — burning compute while other active requests keep growing, triggering a cascading death spiral visible as a vertical spike in `vllm:num_preemptions_total`.
+- **Operational defenses**:
+  - **Isolate deep-reasoning pools** from interactive chat pools; never share KV budgets between 300-token chat and 32K-token CoT.
+  - **Tier by `reasoning_effort` / `max_thinking_tokens`** (e.g., `low=2K`, `medium=8K`, `high=32K`) and reserve KV headroom conservatively (`--max-num-seqs` bounded by `HBM_KV_GiB / p95_session_KV_GiB`).
+  - **Streaming keepalives & graceful drain**: Proxies with default 60s `idle_timeout` kill SSE connections while the model is silently emitting hidden thinking tokens (not forwarded to the client). Emit SSE comment heartbeats (`: keepalive\n\n`) every 15s, raise gateway `stream_idle_timeout >= 300s`, and set Pod `terminationGracePeriodSeconds: 360` with a `PodDisruptionBudget` so rolling upgrades drain active reasoning sessions instead of aborting 4 minutes of paid compute.
+
+---
+
+## Concrete commands & config
+
+### 1. vLLM & SGLang serving configs (Chunked Prefill, PCP/DCP, MLA/FP8 KV, Reasoning Parser)
+
+```bash
+# Pool A — Short Interactive (<=32K): colocated chunked prefill + FP8 KV + reasoning parser
+vllm serve /models/deepseek-r1-fp8@sha256:9f8c... \
+  --tensor-parallel-size 8 \
+  --max-model-len 32768 \
+  --enable-chunked-prefill \
+  --max-num-batched-tokens 4096 \
+  --max-num-seqs 128 \
+  --kv-cache-dtype fp8 \
+  --gpu-memory-utilization 0.90 \
+  --enable-prefix-caching \
+  --reasoning-parser deepseek_r1
+
+# Pool B/C — Long-Context & Reasoning Decode (128K+): MLA + DCP sharding across existing TP=8 GPUs
+# Note: DCP <= TP / num_kv_heads (for MLA, num_kv_heads=1 so DCP scales up to TP=8 inside one NVLink node)
+vllm serve /models/deepseek-r1-fp8@sha256:9f8c... \
+  --tensor-parallel-size 8 \
+  --decode-context-parallel-size 8 \
+  --dcp-comm-backend ag_rs \
+  --cp-kv-cache-interleave-size 1 \
+  --max-model-len 131072 \
+  --kv-cache-dtype fp8 \
+  --max-num-seqs 32 \
+  --gpu-memory-utilization 0.92 \
+  --reasoning-parser deepseek_r1
+
+# Pool B (Sparse MLA 256K–1M+): Combined PCP=2 x TP=8 (16 GPUs/replica) + DCP=8
+vllm serve /models/deepseek-v3-2-fp8@sha256:4a1b... \
+  --tensor-parallel-size 8 \
+  --prefill-context-parallel-size 2 \
+  --decode-context-parallel-size 8 \
+  --dcp-comm-backend ag_rs \
+  --max-model-len 262144 \
+  --kv-cache-dtype fp8
+
+# SGLang disaggregated prefill worker (disable chunked prefill on prefill-only nodes for peak FLOPs)
+python3 -m sglang.launch_server \
+  --model-path /models/deepseek-r1-fp8 \
+  --tp 8 \
+  --disaggregation-mode prefill \
+  --disaggregation-transfer-backend mooncake \
+  --chunked-prefill-size -1 \
+  --reasoning-parser deepseek-r1
+```
+
+### 2. Envoy / Gateway API length-stratified & reasoning-tier routing (with SSE timeout protection)
+
+```yaml
+# HTTPRoute (Gateway API / Envoy Gateway) routing by ext_proc token-length & reasoning-effort headers
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: llm-length-and-reasoning-routes
+  namespace: inference-gw
+spec:
+  parentRefs:
+    - name: inference-gateway
+  rules:
+    # 1. Deep reasoning tier -> isolated Pool C (never mixed with interactive chat)
+    - matches:
+        - headers:
+            - name: x-llm-reasoning-tier
+              value: deep
+      timeouts:
+        request: 600s
+        backendRequest: 600s
+      backendRefs:
+        - name: reasoning-pool-svc
+          port: 8000
+    # 2. Long context (>32K prompt tokens) -> disaggregated Pool B (PCP/DCP)
+    - matches:
+        - headers:
+            - name: x-llm-prompt-bucket
+              value: gt-32k
+      timeouts:
+        request: 300s
+        backendRequest: 300s
+      backendRefs:
+        - name: longctx-prefill-router-svc
+          port: 8000
+    # 3. Default short interactive (<=32K) -> Pool A (chunked prefill)
+    - timeouts:
+        request: 120s
+        backendRequest: 120s
+      backendRefs:
+        - name: interactive-pool-svc
+          port: 8000
+```
+
+### 3. Kubernetes graceful drain, PDB & RDMA/NIXL NetworkPolicy for reasoning/CP pools
+
+```yaml
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: reasoning-decode-pdb
+  namespace: inference-reasoning
+spec:
+  minAvailable: 85%
+  selector:
+    matchLabels:
+      app: vllm-reasoning-decode
+---
+# Snippet inside Pod spec for reasoning decode workers:
+# terminationGracePeriodSeconds: 360
+# lifecycle:
+#   preStop:
+#     exec:
+#       command: ["/bin/sh", "-c", "curl -sf -X POST http://127.0.0.1:8000/pause && sleep 15"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: isolate-pd-cp-fabric
+  namespace: inference-longctx
+spec:
+  podSelector:
+    matchLabels:
+      pool: longctx-pd
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # Only Inference Gateway may hit HTTP serving port 8000
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: inference-gw
+      ports:
+        - protocol: TCP
+          port: 8000
+    # Only peer pods in the same longctx-pd pool may hit NIXL/ZMQ/NCCL control & KV transfer ports
+    - from:
+        - podSelector:
+            matchLabels:
+              pool: longctx-pd
+      ports:
+        - protocol: TCP
+          port: 5555   # ZMQ / KV-transfer handshake
+        - protocol: TCP
+          port: 29500  # torch.distributed / CP rendezvous
+```
+
+---
+
+## Failures & fixes
+
+| Symptom | Root cause | Operator fix |
+| --- | --- | --- |
+| **Decode ITL spikes from 28 ms to >4,000 ms** on interactive users whenever one customer submits a 128K RAG prompt | Unchunked long prefill (or oversized `max_num_batched_tokens=32768`) monopolizes GPU compute on a colocated worker (head-of-line blocking) | Enable `--enable-chunked-prefill` with `--max-num-batched-tokens 4096` on Pool A **and** route `>32K` prompts via gateway classifier to disaggregated Pool B |
+| **Cascading throughput collapse + `vllm:num_preemptions_total` vertical spike** during a reasoning-model traffic burst | Concurrent 16K–64K CoT sessions exhaust KV HBM; engine evicts & recomputes long thinking prefixes, burning compute while other sessions keep growing | Isolate reasoning into Pool C, lower `--max-num-seqs` to match p95 thinking KV footprint, enable FP8 KV / DCP sharding, and queue excess requests at the gateway instead of thrashing HBM |
+| **Worker crash on startup with shape/divisibility error** when enabling Ulysses Sequence Parallelism at `SP=16` on a 70B GQA model | Ulysses All-to-All partitions along attention heads and requires `num_kv_heads % SP == 0`; Llama-3-70B only has 8 KV heads | Cap Ulysses `SP <= num_kv_heads` (8) inside NVLink and compose with Ring Attention across nodes (**Hybrid USP**), or use vLLM PCP/DCP |
+| **Silent gibberish / cross-request output corruption** on a hybrid Mamba/SSM-Transformer with prefix caching enabled | Naive block-level prefix caching reused/mutated a folded SSM recurrent state without aligned state snapshots | Enable aligned SSM state snapshots (`--mamba-cache-mode align`) or disable prefix sharing on SSM layers; enforce per-tenant `cache_salt` |
+| **HTTP 504 / premature EOF after 60–90 seconds** on `reasoning_effort=high` requests even though GPUs are healthy and decoding | Envoy/ALB default `stream_idle_timeout=60s` expired while the reasoning parser buffered hidden CoT tokens and sent zero bytes to the client | Emit SSE comment heartbeats (`: keepalive\n\n`) every 15s during hidden thinking phases, raise gateway `stream_idle_timeout >= 300s`, and verify client SDK read timeouts |
+
+---
+
+## Security & hardening
+
+Long-context and reasoning fleets introduce **asymmetric resource exhaustion** and **new sensitive data surfaces** (hidden CoT traces, 500K-token proprietary RAG corpora sitting in shared HBM/tiered KV).
+
+### Threat table
+
+| Threat vector | How it manifests in long-context / reasoning fleets | Concrete control |
+| --- | --- | --- |
+| **Sponge / thinking-token DoS & context stuffing** | An attacker sends low-RPM requests crafted to trigger 64K thinking loops or 512K prompts, starving an entire GPU pool while staying under standard RPM rate limits | Enforce **per-tenant GPU-second and token-bucket quotas** (charging `O(L²)` weight for `>32K` prompts); hard server-side ceilings on `max_model_len` and `max_thinking_tokens` per tier |
+| **Tokenizer & `chat_template.jinja` supply-chain tampering** | Modifying `chat_template.jinja` or `tokenizer_config.json` in a model bucket can strip `<think>` stop-markers, bypass thinking-budget caps, or trick the reasoning parser into leaking hidden CoT to end users | Sign **weights + tokenizer + `chat_template.jinja` + parser config** together as one digest-pinned OCI/ImageVolume artifact (Cosign + SLSA provenance); mount model buckets **read-only** with least-privilege IAM ([L73](/lessons/73-quantized-speculative-serving-platform), [L82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium)) |
+| **Hidden CoT (reasoning trace) data leakage & governance** | Extended thinking traces often echo raw PII, secrets, or internal tool/RAG snippets from a 256K prompt; logging them into standard observability pipelines violates zero-retention contracts | Separate hidden CoT from visible answer tokens at the engine parser; enforce **zero-retention by default** on CoT, PII-scrub any opted-in debug stream, and store audit traces under tenant-scoped KMS keys |
+| **Multi-tenant KV-cache & SSM state cross-talk** | Cross-tenant prefix caching on shared long-context RAG documents leaks document existence via TTFT timing side channels ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)); unzeroed HBM/NVMe KV blocks or shared SSM states risk data remanence | Inject mandatory **per-tenant `cache_salt`** at the gateway (never trust client-supplied salt); forbid cross-tenant prefix sharing for RAG corpora; zero/crypto-shred evicted KV & SSM state; isolate P/D & CP RDMA/NIXL/ZMQ ports with `NetworkPolicy` |
+
+### Concrete admission guardrail (`ValidatingAdmissionPolicy`)
+
+Enforce digest-pinned images/weights, bounded `--max-model-len`, non-root execution, and zero raw `hostPath` mounts across all long-context and reasoning pools:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: longctx-reasoning-pool-guardrails
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchLabels:
+        ai.platform/pool-class: longctx-reasoning
+  validations:
+    # 1. All containers must use digest-pinned images (@sha256:...)
+    - expression: "object.spec.containers.all(c, c.image.contains('@sha256:'))"
+      message: "Inference images must be digest-pinned (@sha256:...) for supply-chain integrity."
+    # 2. Enforce non-root execution and disallow privilege escalation
+    - expression: "object.spec.containers.all(c, has(c.securityContext) && c.securityContext.runAsNonRoot == true && c.securityContext.allowPrivilegeEscalation == false)"
+      message: "Serving containers must run as non-root with allowPrivilegeEscalation=false."
+    # 3. Forbid raw hostPath volumes (prevent host weight/template tampering or node escape)
+    - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))"
+      message: "Raw hostPath volumes are prohibited; use digest-pinned ImageVolume or read-only CSI."
+    # 4. Require explicit --max-model-len flag on vLLM containers to prevent unbounded KV exhaustion
+    - expression: "object.spec.containers.exists(c, has(c.args) && c.args.exists(a, a.contains('--max-model-len')))"
+      message: "Long-context/reasoning pods must explicitly set --max-model-len."
+    # 5. Require >=300s graceful termination on reasoning decode pods to avoid severing CoT streams
+    - expression: "!has(object.metadata.labels['ai.platform/reasoning']) || (has(object.spec.terminationGracePeriodSeconds) && object.spec.terminationGracePeriodSeconds >= 300)"
+      message: "Reasoning decode pods must set terminationGracePeriodSeconds >= 300."
+```
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+A single blended TTFT p99 metric is **actively dangerous** on a long-context fleet: if 92% of traffic is 2K prompts (200 ms TTFT) and 8% is 256K prompts melting down at 90 seconds, blended p95 still looks green while every enterprise RAG customer is timing out. Apply the [SRE hub](/sre-slis-slos-slas), [Lesson 21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), and [Lesson 50](/lessons/50-slo-error-budget-alerting-fleet-scale).
+
+### Core SLIs & PromQL
+
+```promql
+# 1. Length-bucketed TTFT SLI (gateway labels prompt_bucket="le_4k|4k_32k|32k_128k|gt_128k")
+# Example: <=4K bucket under 0.5s; repeat with appropriate le= per bucket (e.g. 2.5s, 12s, 45s)
+sum by (pool, prompt_bucket) (
+  rate(gateway_llm_ttft_seconds_bucket{prompt_bucket="le_4k", le="0.5"}[5m])
+)
+/
+sum by (pool, prompt_bucket) (
+  rate(gateway_llm_ttft_seconds_count{prompt_bucket="le_4k"}[5m])
+)
+
+# 2. Reasoning TTFTT (Time-to-First-Thinking-Token) vs TTFAT (Time-to-First-Answer-Token)
+# TTFTT measures engine responsiveness; TTFAT measures user-perceived wait before visible output
+histogram_quantile(0.95, sum by (le, reasoning_tier) (
+  rate(gateway_llm_ttftt_seconds_bucket[5m])
+))
+histogram_quantile(0.95, sum by (le, reasoning_tier) (
+  rate(gateway_llm_ttfat_seconds_bucket[5m])
+))
+
+# 3. Decode ITL / TPOT under long-context load (fraction of output tokens <= 40 ms)
+sum by (pool) (
+  rate(vllm:time_per_output_token_seconds_bucket{le="0.04"}[5m])
+)
+/
+sum by (pool) (
+  rate(vllm:time_per_output_token_seconds_count[5m])
+)
+
+# 4. KV-cache preemption rate (leading indicator of reasoning thrash storms)
+sum by (pool) (
+  rate(vllm:num_preemptions_total[5m])
+)
+/
+clamp_min(sum by (pool) (rate(vllm:request_success_total[5m])), 1)
+
+# 5. Reasoning-budget truncation rate (fraction of requests hitting max_thinking_tokens before answer)
+sum by (reasoning_tier) (
+  rate(gateway_llm_reasoning_truncated_total[15m])
+)
+/
+clamp_min(sum by (reasoning_tier) (rate(gateway_llm_requests_total{mode="reasoning"}[15m])), 1)
+```
+
+### Example SLOs (labeled as examples) vs SLA boundary
+
+- **Example internal SLOs (illustrative — calibrate to model & SKU)**:
+  - **TTFT (`<=4K` bucket, Pool A)**: `99.5%` of requests `<= 500 ms` over 30d.
+  - **TTFT (`32K–128K` bucket, Pool B)**: `99.0%` of requests `<= 12 s` over 30d.
+  - **TTFT (`>128K` bucket, Pool B)**: `98.5%` of requests `<= 45 s` (up to 512K) over 30d.
+  - **Reasoning TTFTT (Pool C)**: `99.5%` `<= 1.5 s` (proves request was admitted and started thinking).
+  - **Decode ITL / TPOT**: `99.0%` of output tokens `<= 35 ms` (Pool A) / `<= 50 ms` (Pool B/C DCP).
+  - **KV Preemption Rate**: `< 0.5%` of completed requests preempted over rolling 15m.
+- **How SLAs differ (contractual, customer-facing, service credits)**:
+  - **Safe to promise in an SLA**: API availability (e.g., `99.9%` non-5xx), length-bucketed **TTFTT** / stream-start latency, and per-tier max context acceptance.
+  - **Unsafe to promise in an SLA**: Fixed **TTFAT** (Time-to-First-Answer-Token) or total end-to-end completion time on reasoning models — because CoT length is model- and prompt-dependent! Promising a 10-second TTFAT on `reasoning_effort=high` turns normal hard-math prompts into contractual SLA breaches and credit payouts.
+
+### Error-budget & burn-rate alerting (Sloth)
+
+```yaml
+version: "prometheus/v1"
+service: "llm-longctx-reasoning"
+labels:
+  owner: "ai-platform-sre"
+slos:
+  - name: "ttft-longctx-32k-128k"
+    objective: 99.0
+    description: "99.0% of 32K-128K prompts complete prefill (TTFT) within 12s"
+    sli:
+      events:
+        error_query: |
+          sum(rate(gateway_llm_ttft_seconds_count{prompt_bucket="32k_128k"}[{{.window}}]))
+          - sum(rate(gateway_llm_ttft_seconds_bucket{prompt_bucket="32k_128k", le="12"}[{{.window}}]))
+        total_query: |
+          sum(rate(gateway_llm_ttft_seconds_count{prompt_bucket="32k_128k"}[{{.window}}]))
+    alerting:
+      name: LongCtxTTFTBudgetBurn
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
+  - name: "reasoning-zero-preemption-thrash"
+    objective: 99.5
+    description: "99.5% of reasoning requests complete without KV-cache preemption"
+    sli:
+      events:
+        error_query: |
+          sum(rate(vllm:num_preemptions_total{pool="reasoning"}[{{.window}}]))
+        total_query: |
+          sum(rate(vllm:request_success_total{pool="reasoning"}[{{.window}}]))
+    alerting:
+      name: ReasoningPreemptionThrash
+      page_alert:
+        labels:
+          severity: page
+```
+
+### Toil & on-call signals
+
+- **Page immediately**: Multi-window burn-rate breach on any TTFT length bucket, `vllm:num_preemptions_total` rate > 1% for 5m (thrash storm starting), or CP collective stall (NCCL/NIXL P2P ring wait time > 25% of step time causing goodput drop).
+- **Ticket / capacity review**: `reasoning_truncated_total` rising above 5% (customers hitting thinking caps — either prompt drift or tier misconfiguration), Pool B/C `vllm:kv_cache_usage_perc` sustained > 85% during peak, or repeated gateway 504s at exact 60s/120s marks (proxy timeout drift).
+
+---
+
+## Interview soundbites
+
+- *"Past ~107K tokens on a dense 70B model, quadratic causal-attention FLOPs overtake linear FFN FLOPs — so a 1M-token prompt isn't 10× a 100K prompt, it's nearly 100× the attention compute."*
+- *"We never put a 256K RAG prompt and a 2K interactive chat on the same worker: chunked prefill fixes micro-stalls inside the `<=32K` pool, while length-stratified routing sends `>32K` prompts to a disaggregated PCP/DCP pool."*
+- *"DeepSpeed-Ulysses caps out at `num_kv_heads` and needs NVLink for its All-to-All; Ring Attention overlaps P2P KV transfers with FlashAttention tiles across IB/RoCE; and vLLM DCP shards duplicate KV copies across existing TP GPUs for zero extra hardware."*
+- *"Reasoning models turn decode into a 5-minute stateful database session. If you size admission like short chat, a burst triggers a KV-preemption recomputation storm that melts the pool — and if you promise a fixed TTFAT in your SLA, hard prompts will bankrupt your error budget."*
+- *"In a reasoning fleet, `chat_template.jinja` is a security boundary: tampering with it can bypass `max_thinking_tokens` or leak hidden CoT, so we sign weights, tokenizer, and chat template together as one digest-pinned artifact."*
+
+---
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/ws7angQYIxI" title="Lecture 13: Ring Attention — GPU MODE" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=ws7angQYIxI). **Why watch**: Concrete, systems-level walkthrough of Ring Attention — how P2P KV ring communication overlaps with FlashAttention tiles, why causal masking needs zigzag/striped load balancing, and where Ring beats Tensor Parallelism.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/0VLAoVGf_74" title="How DeepSeek Rewrote the Transformer [MLA] — Welch Labs" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=0VLAoVGf_74). **Why watch**: Visual, math-first explanation of Multi-Head Latent Attention (MLA) and why compressing KV into a 576-dim latent slashes 128K–1M KV-cache HBM by ~5–9× compared to standard GQA.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/dQAByb7N5QQ" title="[vLLM Office Hours #56] - GuideLLM v0.7: Benchmarking Reasoning and Agentic Traces - August 20, 2026 — Red Hat" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=dQAByb7N5QQ). **Why watch**: Practical vLLM engineering session on benchmarking long-lived reasoning and agentic traces — measuring TTFTT vs TTFAT, KV pressure, and tail latency under realistic multi-turn CoT workloads.
+
+---
+
+## References
+
+- **wafer-ai/gpu-perf-engineering-resources (Inference, Attention & Distributed Serving)** — https://github.com/wafer-ai/gpu-perf-engineering-resources
+- **vLLM Context Parallel Deployment (PCP & DCP CLI options and constraints)** — https://docs.vllm.ai/en/stable/serving/context_parallel_deployment/
+- **vLLM Reasoning Outputs & Parsers** — https://docs.vllm.ai/en/stable/features/reasoning_outputs/
+- **SGLang Disaggregated Prefill & Reasoning Parser Docs** — https://docs.sglang.io/docs/advanced_features/pd_disaggregation and https://docs.sglang.io/docs/advanced_features/separate_reasoning
+- **Sarathi-Serve: Taming Throughput-Latency Tradeoffs in LLM Inference with Chunked Prefills (OSDI 2024)** — https://arxiv.org/abs/2403.02310
+- **Ring Attention with Blockwise Transformers for Near-Infinite Context (Liu et al.)** — https://arxiv.org/abs/2310.01889
+- **USP: A Unified Sequence Parallelism Approach for Long Context Generative AI (DeepSpeed-Ulysses + Ring)** — https://arxiv.org/abs/2405.07719
+
+---
+
+## Quick self-check
+
+1. On a 70B dense GQA model, around what context length do quadratic `O(L²)` attention FLOPs overtake linear FFN FLOPs — and how much HBM does a single 1M-token KV cache require in GQA BF16 vs GQA FP8 vs DeepSeek MLA FP8?
+2. Why does DeepSpeed-Ulysses Sequence Parallelism hit a hard scaling wall on GQA models, and how does Hybrid USP (or vLLM PCP + DCP) work around it?
+3. Why is chunked prefill alone insufficient when 256K–512K prompts share a pool with 2K interactive chat requests?
+4. Walk through the exact mechanics of a **reasoning KV-preemption thrash storm** and name three controls that prevent it.
+5. Why should an SRE separate **TTFTT** from **TTFAT** — and why is promising a fixed TTFAT in a customer SLA a trap?
