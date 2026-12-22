@@ -1,0 +1,494 @@
+# Lesson 84 — Inference engine compilation, CUDA Graphs & kernel cache engineering at fleet scale (`torch.compile`, Triton, FlashInfer JIT/AOT & cold-start vs TPOT economics)
+
+*Track: AI/ML platform (advanced — inference engine compilation & cold-start operations)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 1/3/4: Compilation, Kernels, Triton & Inference Engines)*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI infrastructure interviewer asks *"After upgrading vLLM and adding a new 70B FP8 model, autoscaled pods take 9 minutes to become Ready, some OOM before serving a single token, and when someone passed `--enforce-eager` to fix startup, p99 TPOT doubled — how do you engineer compilation, CUDA Graphs, and kernel caches across a 10,000-GPU fleet?"*, they are testing five things:
+
+- **Do you know why Python/CPU launch overhead kills decode latency — and what CUDA Graphs actually solve?** In autoregressive decode on H100/B200, a single forward step executes hundreds of tiny GPU kernels (10–40 µs each). Launching them from Python/C++ eager mode adds 5–15 ms of CPU dispatch overhead per token, turning a 12 ms memory-bandwidth-bound step into 25+ ms and starving Tensor Cores. **CUDA Graphs** record the kernel launch sequence once and replay it with a single driver call (~20–50 µs), while `torch.compile` (TorchInductor + Triton) fuses elementwise ops (RMSNorm, RoPE, SiLU, residual adds) to cut HBM traffic ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L23](/lessons/23-gpu-observability-dcgm-nccl-roofline)).
+- **Do you understand piecewise vs full CUDA Graphs and bucket-sizing math?** Attention kernels have dynamic sequence lengths and paged-KV block tables that historically broke static CUDA Graph capture. vLLM V1's `FULL_AND_PIECEWISE` mode splits the graph at attention ops — capturing token-wise projections/MLPs in piecewise graphs for mixed prefill+decode batches while capturing full graphs for decode-only batches. Choosing `cudagraph_capture_sizes` is a three-way trade-off between **startup time**, **HBM pool overhead**, and **batch padding waste** ([L28](/lessons/28-inference-autoscaling-scale-to-zero-warm-pools), [L83](/lessons/83-long-context-reasoning-model-serving)).
+- **Can you eliminate runtime JIT storms across all five cache layers?** Modern inference pods silently compile across five separate caches: **TorchInductor**, **Triton**, **FlashInfer**, **DeepGEMM/CUTLASS**, and **CUDA PTX JIT** (`nvcc`/`ptxas`). Missing a single environment variable or SM architecture (`sm_90a` Hopper vs `sm_100a` Blackwell) turns a 60-second scale-out into an 11-minute CPU-pegged compile stampede — or crashes `readOnlyRootFilesystem: true` pods ([L27](/lessons/27-gpu-supply-chain-weight-registries-cold-start), [L82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium)).
+- **Do you recognize that a writable shared compile cache is a Remote Code Execution (RCE) bypass?** TorchInductor, Triton, and FlashInfer `dlopen()` compiled `.so` shared libraries, load `.cubin` binaries, and deserialize cached graph artifacts. Mounting a shared ReadWriteMany PVC/EFS across pods or tenants lets one compromised pod poison a cache hash and execute native code inside every future replica — completely bypassing signed container images and signed model weights ([L12](/lessons/12-node-container-hardening-supply-chain), [L13](/lessons/13-ai-ml-security-model-weights-checkpoints)).
+- **Can you instrument and alert on compilation regressions like an SRE?** You track **cold-start pod-to-Ready latency**, **AOT cache hit rate**, **CUDA Graph replay vs eager-fallback ratio**, and **decode ITL delta**, with burn-rate alerts that page before an accidental eager fallback or cache-key drift burns your monthly latency budget ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50](/lessons/50-slo-error-budget-alerting-fleet-scale), [SRE hub](/sre-slis-slos-slas)).
+
+---
+
+## Core diagram
+
+![Inference engine compilation, CUDA Graphs & kernel cache architecture](/inference-compilation-cudagraphs-kernel-caches.png)
+
+**How to read this diagram top-down:**
+1. **Top band (Offline AOT Build & Provenance Pipeline)**: Compilation never runs on production serving pods. A CI job on the exact target GPU SKU (`sm_90a`, `sm_100a`) takes digest-pinned inputs (engine image, model weights/config, TP/PP topology, `cudagraph_capture_sizes`), runs `flashinfer download-kernels` plus a warmup TorchInductor/Triton/DeepGEMM pass, and packages the resulting AOT kernel bundle into a Cosign-signed OCI `ImageVolume` (or immutable regional archive) with SLSA provenance.
+2. **Middle band (GPU Serving Pod Runtime)**: Production pods boot with `readOnlyRootFilesystem: true`, `FLASHINFER_DISABLE_JIT=1`, and the verified AOT bundle mounted read-only across `TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, and `FLASHINFER_WORKSPACE_BASE`. vLLM V1 runs `FULL_AND_PIECEWISE` CUDA Graphs backed by a shared private `cudaGraphMemPool`, keeping steady-state CPU launch overhead under 0.3 ms.
+3. **Bottom left (Security & Hardening Boundary)**: Shows why shared RW compile caches are an RCE vector that bypasses signed images and weights, and how immutable RO AOT bundles + `ValidatingAdmissionPolicy` close the gap.
+4. **Bottom right (SRE Focus: SLIs, SLOs & Burn-Rate Signals)**: Ties pod cold-start latency, AOT cache hit rate, CUDA Graph replay ratio, and boot OOMs directly to Sloth multi-window burn-rate alerts and customer-safe SLA boundaries.
+
+```mermaid
+flowchart TB
+  subgraph CI["1. Offline AOT Build Pipeline (Matching GPU SKU)"]
+    IN["Pinned Inputs: Engine Image Digest + Weights/Config Digest<br/>Target SM Arch (sm_90a/sm_100a) + TP/PP + Capture Buckets"]
+    BAKE["Pre-Warm & Bake: flashinfer download-kernels<br/>TorchInductor FX Cache + Triton + DeepGEMM SASS"]
+    SIGN["Pack OCI ImageVolume + Cosign Sign<br/>SLSA Provenance binds image + model + arch + driver"]
+    REG["Immutable Regional Artifact Registry<br/>Read-Only Pull IAM"]
+    IN --> BAKE --> SIGN --> REG
+  end
+
+  subgraph POD["2. Production Serving Pod (RO RootFS + Zero JIT)"]
+    BOOT["Pod Boot: ImageVolume RO Mount<br/>FLASHINFER_DISABLE_JIT=1 + RO Cache Dirs"]
+    EXEC["vLLM V1 FULL_AND_PIECEWISE<br/>Piecewise Graphs (QKV/MLP) + Full Decode Graphs"]
+    POOL["Shared cudaGraphMemPool<br/>35 Buckets ≈ 0.8-2.2 GB HBM (>=10% Headroom)"]
+    HOT["Steady-State Decode<br/>CPU Dispatch <0.3 ms | Protected TPOT/ITL"]
+    BOOT --> EXEC --> POOL --> HOT
+  end
+
+  REG -->|"Digest-verified RO pull"| BOOT
+
+  subgraph SEC["3. Hardening & Admission"]
+    VAP["ValidatingAdmissionPolicy:<br/>Block RW Cache PVCs, Enforce Digest Pins & RO RootFS"]
+  end
+
+  subgraph SRE["4. SRE Telemetry & Alerting"]
+    SLI["SLIs: Pod Cold-Start p95, AOT Cache Hit %, Graph Replay %<br/>Boot OOM Rate + Eager-Fallback ITL Burn-Rate"]
+  end
+
+  BOOT -.-> VAP
+  HOT --> SLI
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Where a 9-minute cold start actually goes (worked breakdown)
+
+Teams blame "downloading weights" for slow scale-out, then wonder why pods still take 7–10 minutes after adding local NVMe weight caches ([L27](/lessons/27-gpu-supply-chain-weight-registries-cold-start)). On a 70B FP8 model (`TP=4` on 4× H100), a cold pod without AOT caches spends time across six distinct phases:
+
+| Startup phase | Cold (no AOT cache) | Warmed (AOT bundle + tuned buckets) | Primary bottleneck |
+| --- | --- | --- | --- |
+| Image pull + container start | 15–45 s | 5–12 s (pre-pulled / eStargz) | Registry bandwidth, layer unpack |
+| Weight load into HBM (70 GB / 4 GPUs) | 25–40 s | 8–15 s (Run:ai streamer / NVMe) | PCIe Gen5 / NVMe IOPS |
+| **FlashInfer JIT (`ninja` + `nvcc`)** | **90–240 s** | **0 s** (`flashinfer-cubin` + `DISABLE_JIT=1`) | Single-node CPU cores + `nvcc` compile |
+| **`torch.compile` (Inductor + Triton)** | **120–260 s** | **4–10 s** (FX graph + Triton cache hit) | Python Dynamo trace + LLVM/PTX codegen |
+| **CUDA PTX JIT (`ptxas`) on arch mismatch** | **45–120 s** | **0 s** (native SASS for `sm_90a`/`sm_100a`) | Driver JIT compiling PTX -> SASS |
+| **CUDA Graph capture (35–51 buckets)** | **35–75 s** | **15–28 s** (pruned bucket list) | Sequential warmup + graph instantiation |
+| **Total Pod-to-Ready** | **5.5–13.0 min** | **32–65 s** | **8–12× faster autoscaling** |
+
+**Operator takeaway:** If your HPA/KEDA target scales out on a 2-minute traffic spike ([L28](/lessons/28-inference-autoscaling-scale-to-zero-warm-pools)), a 9-minute cold start is functionally identical to *no autoscaling at all* — the spike ends before the pod passes `readinessProbe`, and you pay for idle GPUs during scale-down.
+
+### 2. `FULL_AND_PIECEWISE` vs `PIECEWISE` vs `FULL_DECODE_ONLY` vs Eager
+
+In vLLM V1, `--compilation-config` controls both `torch.compile` fusion and CUDA Graph capture via `cudagraph_mode`:
+
+- **`NONE` (`--enforce-eager`)**: Zero capture overhead, zero graph HBM pool, fastest boot — **disastrous decode TPOT** at small/medium batch sizes (typically 1.6×–2.5× worse p50/p99 ITL on 8B–70B models because Python/C++ kernel launch latency dominates). Acceptable *only* for debugging or extreme offline batch jobs where compute per step is huge.
+- **`PIECEWISE`**: `torch.compile` splits the model graph at `splitting_ops` (attention). Token-wise blocks (QKV proj, RoPE, MLP/MoE router, RMSNorm) are captured into CUDA Graphs per token-count bucket; attention runs eagerly between segments. Works with chunked prefill and mixed prefill+decode batches.
+- **`FULL_DECODE_ONLY`**: Captures the entire forward pass *including* attention into one CUDA Graph for decode-only batches (requiring a CUDA-graph-compatible attention backend such as FlashAttention-3 / FlashInfer), while mixed/prefill batches run eagerly.
+- **`FULL_AND_PIECEWISE` (vLLM V1 default)**: Best of both worlds — uses full CUDA Graphs for decode-only steps (lowest possible CPU dispatch overhead) and falls back to piecewise CUDA Graphs for mixed/chunked-prefill steps. Costs slightly more capture time and HBM than `PIECEWISE` alone.
+
+### 3. CUDA Graph HBM pool math & bucket padding waste
+
+CUDA Graphs share model weights and KV-cache tensors, **not** duplicate them — so why do pods OOM during capture?
+1. Each captured bucket allocates its own **intermediate activation buffers** and driver **graph-node metadata** inside a private `cudaGraphMemPool`. Even when vLLM/SGLang shares one memory pool across buckets (so peak activation memory is bounded by the *largest* bucket, not the sum), driver-side graph descriptors + NCCL communicator buffers + per-bucket static I/O tensors still consume **~15–45 MB per bucket per GPU** (higher on MoE models with large routed-expert dispatch buffers).
+2. Capturing 67 default buckets up to `max_num_seqs=512` can eat **1.5–3.5 GB of HBM** per GPU — *after* vLLM has already reserved `--gpu-memory-utilization 0.92` for weights + KV cache! If you push `gpu_memory_utilization` to `0.95` without accounting for capture overhead + CUDA driver context (~1.2–2.0 GB), the pod passes weight loading and **OOMs at bucket 48 of 51** during boot.
+3. **Padding waste**: A batch of 33 tokens padded to a bucket of 64 wastes **48.4%** of GEMM compute on dummy tokens. Dense power-of-2 buckets (`1, 2, 4, 8, 16, 32, 64, 128, 256`) have up to 50% worst-case padding waste; adding intermediate steps (`1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256`) caps worst-case padding at **≤33%** while keeping total buckets to **14** instead of 50+ (cutting capture time by ~60% and saving ~1 GB HBM).
+
+### 4. The five-cache sprawl & `readOnlyRootFilesystem` trap
+
+Operators frequently mount a single volume at `VLLM_CACHE_ROOT=/var/cache/vllm` and enable `readOnlyRootFilesystem: true`, only to watch pods crash with `OSError: [Errno 30] Read-only file system` at runtime. Why?
+
+| Cache layer | Default path | Override env var | Production gotcha |
+| --- | --- | --- | --- |
+| vLLM compile cache | `~/.cache/vllm/torch_compile_cache` | `VLLM_CACHE_ROOT` | Keyed on model config + TP + flags; tiny CLI flag change busts cache |
+| TorchInductor FX + C++ | `/tmp/torchinductor_$USER` | `TORCHINDUCTOR_CACHE_DIR` | Requires `TORCHINDUCTOR_FX_GRAPH_CACHE=1` for cross-restart FX hits |
+| Triton kernels | `~/.triton/cache` | `TRITON_CACHE_DIR` | Sensitive to Triton version + GPU SM arch + `CUDA_VISIBLE_DEVICES` |
+| **FlashInfer JIT/AOT** | **`~/.cache/flashinfer`** | **`FLASHINFER_WORKSPACE_BASE`** | **Ignores `VLLM_CACHE_ROOT` in vLLM!** Breaks RO rootfs unless redirected or `FLASHINFER_DISABLE_JIT=1` |
+| CUDA driver PTX JIT | `~/.nv/ComputeCache` | `CUDA_CACHE_PATH` | Triggers silently if container lacks native SASS for `sm_100a` (B200) or `sm_90a` (H100) |
+
+### 5. NCCL + CUDA Graph capture deadlocks & rank desync
+
+In `TP=4` / `TP=8` multi-GPU serving, every rank must capture the **exact same sequence of NCCL collectives** in the exact same bucket order. Two classic production hangs:
+- **Asymmetric cache hit across ranks**: If rank 0 hits a warm Triton/Inductor cache on a local node disk while rank 3 misses and spends 90 seconds compiling, rank 0 enters NCCL `all_reduce` during graph capture and hits `NCCL_TIMEOUT` (or stalls the whole TP group). **Fix:** All ranks on a node must read the same immutable AOT bundle, and CI must fail if any rank triggers a cache miss.
+- **Custom AllReduce + P2P disabled**: vLLM's custom NVLink AllReduce uses IPC handles captured inside the CUDA Graph. If a container lacks `IPC_LOCK` or adequate `/dev/shm` size (`<16 GiB` on 8× H100), capture either falls back silently to slower NCCL or segfaults on first replay.
+
+---
+
+## Concrete commands & config
+
+### 1. Build-time AOT kernel baking (CI job on matching GPU SKU)
+
+```bash
+# Run on a CI runner with the exact target GPU SKU (e.g., H100 sm_90a or B200 sm_100a)
+export VLLM_CACHE_ROOT=/build/aot-cache/vllm
+export TORCHINDUCTOR_CACHE_DIR=/build/aot-cache/inductor
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+export TRITON_CACHE_DIR=/build/aot-cache/triton
+export FLASHINFER_WORKSPACE_BASE=/build/aot-cache/flashinfer
+export CUDA_CACHE_PATH=/build/aot-cache/nv-compute
+export CUDA_CACHE_MAXSIZE=4294967296
+
+# 1. Pre-download pre-compiled FlashInfer cubins & AOT kernel providers (no runtime ninja/nvcc)
+flashinfer download-kernels --arch sm_90a
+
+# 2. Run a deterministic 1-step offline warmup to populate TorchInductor, Triton & vLLM caches
+python3 - <<'PY'
+from vllm import LLM, SamplingParams
+
+llm = LLM(
+    model="/models/llama-3.3-70b-fp8",
+    tensor_parallel_size=4,
+    quantization="fp8",
+    kv_cache_dtype="fp8",
+    max_model_len=32768,
+    gpu_memory_utilization=0.88,
+    compilation_config={
+        "mode": 3,
+        "cudagraph_mode": "FULL_AND_PIECEWISE",
+        "cudagraph_capture_sizes": [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256],
+    },
+)
+llm.generate(["AOT warmup prompt"], SamplingParams(max_tokens=4))
+PY
+
+# 3. Package /build/aot-cache as an OCI artifact / ImageVolume and sign with Cosign + SLSA provenance
+oras push registry.internal/ai-aot/llama70b-fp8-sm90a:vllm0.12-cu128   /build/aot-cache:application/vnd.oci.image.layer.v1.tar+gzip
+cosign sign --yes registry.internal/ai-aot/llama70b-fp8-sm90a@sha256:<AOT_DIGEST>
+```
+
+### 2. Production Kubernetes Deployment (RO AOT `ImageVolume`, zero runtime JIT, tuned probes)
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama70b-fp8-interactive
+  namespace: inference-prod
+spec:
+  replicas: 8
+  template:
+    spec:
+      serviceAccountName: inference-ro-puller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vllm
+          image: registry.internal/ai/vllm-openai@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+          args:
+            - "--model=/models/llama-3.3-70b-fp8"
+            - "--tensor-parallel-size=4"
+            - "--kv-cache-dtype=fp8"
+            - "--gpu-memory-utilization=0.88"
+            - "--compilation-config={"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,12,16,24,32,48,64,96,128,192,256]}"
+          env:
+            - name: VLLM_CACHE_ROOT
+              value: /opt/aot-cache/vllm
+            - name: TORCHINDUCTOR_CACHE_DIR
+              value: /opt/aot-cache/inductor
+            - name: TORCHINDUCTOR_FX_GRAPH_CACHE
+              value: "1"
+            - name: TRITON_CACHE_DIR
+              value: /opt/aot-cache/triton
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /opt/aot-cache/flashinfer
+            - name: FLASHINFER_DISABLE_JIT
+              value: "1"
+            - name: CUDA_CACHE_PATH
+              value: /opt/aot-cache/nv-compute
+            - name: CUDA_CACHE_DISABLE
+              value: "0"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: aot-kernels
+              mountPath: /opt/aot-cache
+              readOnly: true
+            - name: model-weights
+              mountPath: /models
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 36 # 180s hard cap; catches unexpected JIT storms early
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 2
+      volumes:
+        - name: aot-kernels
+          image:
+            reference: registry.internal/ai-aot/llama70b-fp8-sm90a@sha256:<AOT_DIGEST>
+            pullPolicy: IfNotPresent
+        - name: model-weights
+          image:
+            reference: registry.internal/ai-models/llama-3.3-70b-fp8@sha256:<WEIGHTS_DIGEST>
+            pullPolicy: IfNotPresent
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi
+```
+
+*(For SGLang equivalents: pass `--cuda-graph-bs 1 2 4 8 12 16 24 32 48 64 96 128 192 256`, set `SGLANG_CACHE_DIR=/opt/aot-cache/sglang` — which also consolidates FlashInfer's cache — and never ship `--disable-cuda-graph` in interactive pools.)*
+
+### 3. Live diagnostics: proving cache hits, SASS match, and graph replay
+
+```bash
+# 1. Confirm zero JIT compiler processes (nvcc/ptxas/ninja/cc1plus) spawned in a running prod pod
+kubectl -n inference-prod exec deploy/llama70b-fp8-interactive -- ps aux | grep -E 'nvcc|ptxas|ninja|gcc|clang'
+
+# 2. Verify TorchInductor & vLLM cache hits in startup logs (run in staging with TORCH_LOGS)
+TORCH_LOGS="inductor,graph_breaks,recompiles" VLLM_LOGGING_LEVEL=DEBUG vllm serve ... 2>&1   | grep -E "Using cached|compile time|Capturing CUDA graphs|graph_break"
+
+# 3. Verify GPU SM architecture & whether PTX JIT is being triggered on a node
+nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
+cuobjdump --list-elf /usr/local/lib/python3.12/dist-packages/flashinfer/*.so | grep -oE 'sm_[0-9]+a?' | sort -u
+```
+
+---
+
+## Failures & fixes
+
+| # | Production symptom | Root cause | Exact operator fix |
+| --- | --- | --- | --- |
+| 1 | **Pod-to-Ready jumps from 50 s to 9+ min after a minor vLLM patch bump** | AOT cache key includes engine/PyTorch/Triton hashes; pods missed the cache and triggered simultaneous `torch.compile` + FlashInfer `ninja` builds across all replicas, pegging node CPUs. | Gate every engine/model bump in CI on rebuilding and signing the matching AOT `ImageVolume`; fail CI if staging pod startup logs any cache miss or exceeds 90 s. |
+| 2 | **Pod passes weight loading, then OOMs at ~85% through boot** | `--gpu-memory-utilization 0.95` left no headroom for `cudaGraphMemPool` activation buffers + driver graph descriptors across 50+ capture buckets. | Lower `gpu_memory_utilization` to `0.85–0.88`, prune `cudagraph_capture_sizes` to 12–16 buckets (≤33% padding), and verify capture peak HBM in CI before rollout. |
+| 3 | **`OSError: [Errno 30] Read-only file system` on `~/.cache/flashinfer`** | Pod runs `readOnlyRootFilesystem: true` with `VLLM_CACHE_ROOT` mounted, but FlashInfer ignores `VLLM_CACHE_ROOT` in vLLM and tries to write JIT artifacts to `$HOME/.cache/flashinfer`. | Set `FLASHINFER_WORKSPACE_BASE=/opt/aot-cache/flashinfer` (mounted RO with pre-baked `flashinfer-cubin`) **and** set `FLASHINFER_DISABLE_JIT=1` so runtime JIT is hard-disabled. |
+| 4 | **p99 TPOT/ITL suddenly doubles (+18 ms/tok) with GPU utilization dropping to 35%** | Someone added `--enforce-eager` (or `cudagraph_mode: NONE`) during an incident to speed up boot, or a new LoRA/custom op caused silent graph breaks / eager fallback. | Remove `--enforce-eager`; alert on eager-fallback ratio & `TORCH_LOGS=graph_breaks` in staging; block `--enforce-eager` in prod namespaces via `ValidatingAdmissionPolicy`. |
+| 5 | **Blackwell (B200 `sm_100a`) pods stall for 2 min on boot despite warm Inductor cache** | Container image shipped `sm_90a` SASS only; CUDA driver silently JIT-compiled PTX -> SASS via `ptxas` on every fresh pod because `CUDA_CACHE_PATH` was unmounted/ephemeral. | Rebuild/pull images with native `sm_100a` SASS (and `flashinfer download-kernels --arch sm_100a`), and bake `CUDA_CACHE_PATH` into the SKU-scoped AOT bundle. |
+| 6 | **`TP=8` pod hangs indefinitely during CUDA Graph capture, then hits `NCCL_TIMEOUT`** | Rank-level cache asymmetry (one rank hit local cache while another recompiled) or `/dev/shm` too small (`64 MiB` default) breaking custom AllReduce IPC buffers. | Mount identical RO AOT `ImageVolume` to all ranks, set `/dev/shm` `emptyDir` to `≥16Gi` for 8-GPU pods, and enforce identical `TORCHINDUCTOR_CACHE_DIR` across ranks. |
+| 7 | **Throughput drops ~30% at medium concurrency (batch 35–40) despite healthy HBM** | Coarse power-of-2 `cudagraph_capture_sizes` (`[1,2,4,8,16,32,64,128]`) pads batch size 35 to 64, burning 45% of MLP/QKV GEMM FLOPs on dummy tokens. | Insert mid-point buckets (`24, 48, 96, 192`) around your real traffic histogram's p50–p95 batch sizes; monitor padding-efficiency ratio in Prometheus. |
+
+---
+
+## Security & hardening
+
+Compilation caches are one of the most overlooked **code-execution bypasses** in modern AI serving platforms ([L12](/lessons/12-node-container-hardening-supply-chain), [L13](/lessons/13-ai-ml-security-model-weights-checkpoints), [L14](/lessons/14-ai-ml-security-inference-training-deployments)). Even if you sign container images with Cosign, sign model weights with Sigstore `model_signing`, and enforce non-root pods, **a single writable shared compile cache collapses your entire supply-chain boundary**.
+
+### 1. Threat model: why a shared RW compile cache = Fleet-Wide RCE
+
+- **Native code execution from cache**: TorchInductor compiles C++/CUDA kernels into `.so` shared libraries and calls `dlopen()`; Triton loads compiled `.cubin` + Python launcher stubs; FlashInfer loads `.so`/`.cubin` binaries; FX graph caches deserialize structured graph metadata.
+- **Lateral movement & cross-tenant blast radius**: If a platform team "fixes cold start" by mounting a shared ReadWriteMany PVC (EFS/NFS/Filestore) at `/shared-cache` across serving pods, *any* single compromised pod (e.g., via a prompt-injected tool, parser bug, or vulnerable dependency) can overwrite a cache entry keyed by model/config hash. Every other replica — and every new pod scaled up afterward — will `dlopen()` the attacker's malicious `.so` inside a trusted GPU pod with access to tenant prompts, KV caches, and model weights.
+
+### 2. Defense-in-depth controls (deployments, images, weights, registries, IAM, admission)
+
+- **Zero runtime JIT & zero shared-RW caches in production**:
+  - Compile **offline in isolated, ephemeral CI runners** that have no access to production traffic, tenant data, or production secrets.
+  - Mount the AOT kernel bundle **read-only** via Kubernetes `ImageVolume` (K8s 1.36+ GA, [L68](/lessons/68-k8s-136-138-gpu-ai-platforms)) or a verified read-only node cache. Never mount an RWX PVC/NFS share for `TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, `VLLM_CACHE_ROOT`, or `FLASHINFER_WORKSPACE_BASE`.
+  - Set `FLASHINFER_DISABLE_JIT=1` and `readOnlyRootFilesystem: true`, and strip `gcc`/`g++`/`ninja`/`nvcc` from production runtime images (distroless / multi-stage runtime image) so even an RCE cannot invoke a local toolchain.
+- **Cryptographic provenance binding weights + engine + AOT bundle**:
+  - Sign three digest-pinned artifacts together with Cosign + SLSA v1 provenance: (1) the **serving container image**, (2) the **model weights + `config.json` + `chat_template.jinja`** (`model_signing`, [L13](/lessons/13-ai-ml-security-model-weights-checkpoints), [L83](/lessons/83-long-context-reasoning-model-serving)), and (3) the **AOT kernel bundle** whose attestation explicitly binds `{engine_image_digest, weights_digest, target_sm_arch, cuda_version, cudagraph_mode}`.
+  - Verify all three digests at admission (Kyverno/Sigstore Policy Controller) before scheduling onto GPU nodes.
+- **Registry, bucket IAM & network isolation**:
+  - Serving pod service accounts get **read-only** registry/bucket IAM scoped strictly to the regional immutable mirror (`ai-aot/*`, `ai-models/*`). Only the isolated CI builder identity has write/push IAM.
+  - Block egress from serving pods to public PyPI, GitHub, and Hugging Face via Cilium/Calico `NetworkPolicy` ([L9](/lessons/09-networkpolicy-multi-nic-sflow), [L14](/lessons/14-ai-ml-security-inference-training-deployments)) so `flashinfer download-kernels` or unpinned Triton/HuggingFace code (`trust_remote_code=True`) can never pull unverified binaries at boot.
+- **Kubernetes `ValidatingAdmissionPolicy` guardrails**:
+  - Enforce digest-pinned images and `ImageVolume` mounts, `readOnlyRootFilesystem: true`, `FLASHINFER_DISABLE_JIT=1`, and explicitly reject `ReadWriteMany` PVCs mounted to cache paths or `--enforce-eager` in production interactive namespaces.
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: inference-aot-compile-hardening
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >
+        object.spec.containers.all(c,
+          has(c.securityContext) && c.securityContext.readOnlyRootFilesystem == true
+        )
+      message: "Production inference containers must set readOnlyRootFilesystem: true."
+    - expression: >
+        object.spec.containers.all(c,
+          c.image.contains('@sha256:') &&
+          (!has(c.args) || c.args.all(a, !a.contains('--enforce-eager')))
+        )
+      message: "Inference pods must use @sha256 digest-pinned images and cannot enable --enforce-eager in prod."
+    - expression: >
+        object.spec.containers.all(c,
+          has(c.env) && c.env.exists(e, e.name == 'FLASHINFER_DISABLE_JIT' && e.value == '1')
+        )
+      message: "FLASHINFER_DISABLE_JIT=1 is mandatory in production inference pods."
+    - expression: >
+        object.spec.containers.all(c,
+          !has(c.volumeMounts) || c.volumeMounts.all(m,
+            !m.mountPath.startsWith('/opt/aot-cache') || m.readOnly == true
+          )
+        )
+      message: "AOT kernel cache mounts (/opt/aot-cache) must be strictly readOnly: true."
+```
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Cross-links: [Lesson 21 — Inference serving SLOs (TTFT/TPOT/goodput)](/lessons/21-inference-serving-slos-ttft-tpot-kvcache) · [Lesson 50 — Fleet SLOs, error budgets & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale) · [SRE hub: SLIs, SLOs & SLAs](/sre-slis-slos-slas).
+
+### What an SRE should watch
+
+Compilation and CUDA Graph regressions rarely throw 5xx errors immediately — instead they silently degrade **elasticity** (autoscaled pods take 9 minutes to become Ready) and **decode efficiency** (eager fallbacks double TPOT and halve effective fleet capacity). An SRE running GPU inference fleets tracks five concrete SLIs:
+
+```promql
+# 1. Pod cold-start-to-Ready SLI (fraction of inference pods Ready within 120s of creation)
+# Measured from kube-state-metrics pod creation -> Ready transition (recorded via custom exporter/recording rule)
+sum(rate(inference_pod_cold_start_seconds_bucket{pool="interactive",le="120"}[30m]))
+/
+sum(rate(inference_pod_cold_start_seconds_count{pool="interactive"}[30m]))
+
+# 2. AOT compile-cache hit rate (fraction of pod startups with zero runtime JIT/Inductor recompiles)
+1 - (
+  sum(rate(inference_pod_jit_compile_events_total{pool="interactive"}[30m]))
+  /
+  clamp_min(sum(rate(inference_pod_boot_total{pool="interactive"}[30m])), 1)
+)
+
+# 3. CUDA Graph replay ratio (fraction of decode steps executing via captured CUDA Graph vs eager fallback)
+sum(rate(vllm:cudagraph_replay_steps_total{pool="interactive"}[5m]))
+/
+clamp_min(
+  sum(rate(vllm:cudagraph_replay_steps_total{pool="interactive"}[5m]))
+  + sum(rate(vllm:eager_fallback_steps_total{pool="interactive"}[5m])),
+  1
+)
+
+# 4. Decode ITL / TPOT regression SLI (fraction of output tokens <= 35 ms; catches silent eager fallback)
+sum(rate(vllm:time_per_output_token_seconds_bucket{pool="interactive",le="0.035"}[5m]))
+/
+sum(rate(vllm:time_per_output_token_seconds_count{pool="interactive"}[5m]))
+
+# 5. Boot-time capture OOM / startup failure rate (pods killed by OOMKilled or startupProbe before Ready)
+sum(increase(kube_pod_container_status_terminated_reason{namespace="inference-prod",reason="OOMKilled"}[1h]))
+/
+clamp_min(sum(increase(inference_pod_boot_total{pool="interactive"}[1h])), 1)
+```
+
+### Example SLOs (labeled as examples) vs SLA boundary
+
+| Metric | Example Internal SLO *(illustrative — tune per SKU & model)* | Customer-Facing SLA? | Why / SLA Boundary |
+| --- | --- | --- | --- |
+| **Pod cold-start-to-Ready** | **99% of pods Ready ≤ 120 s** (30-day rolling) | **No** (internal elasticity SLO) | Customers care about request TTFT/availability, not pod boot mechanics; internal cold-start SLO protects HPA headroom. |
+| **AOT cache hit rate** | **≥ 99.9%** of production boots with zero JIT recompiles | **No** (platform release gate) | A single cache miss in prod signals a broken CI AOT pipeline, not a customer-contractual metric. |
+| **CUDA Graph replay ratio** | **≥ 99.0%** of decode steps on captured graphs | **No** (efficiency / cost guard) | Internal leading indicator; dropping below 95% predicts an imminent TPOT SLO breach and 2× GPU burn. |
+| **Interactive Decode TPOT/ITL** | **99% of tokens ≤ 35 ms** (70B FP8 interactive pool) | **Bounded** (e.g., 99.5% API availability + p95 latency band, never p99.9) | Only promise availability and conservative latency bands with credit exclusions for unscheduled customer traffic spikes; eager fallback will destroy tight p99 SLAs. |
+| **Boot OOM / capture failure** | **&lt; 0.1%** of pod startups | **No** (rollout safety gate) | Triggers automatic Argo Rollouts / Canary abort before a bad `cudagraph_capture_sizes` config drains healthy replicas. |
+
+### Error-budget & burn-rate alerting (Sloth)
+
+```yaml
+version: "prometheus/v1"
+service: "inference-compilation-runtime"
+labels:
+  tier: "gpu-platform"
+  pool: "interactive"
+slos:
+  - name: "decode-tpot-cudagraph-protected"
+    objective: 99.0
+    description: "99% of interactive output tokens meet <=35ms TPOT (detects silent eager fallback)"
+    sli:
+      events:
+        error_query: |
+          sum(rate(vllm:time_per_output_token_seconds_count{pool="interactive"}[{{.window}}]))
+          - sum(rate(vllm:time_per_output_token_seconds_bucket{pool="interactive",le="0.035"}[{{.window}}]))
+        total_query: |
+          sum(rate(vllm:time_per_output_token_seconds_count{pool="interactive"}[{{.window}}]))
+    alerting:
+      name: InferenceTPOTEagerRegression
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
+
+  - name: "pod-cold-start-budget"
+    objective: 99.0
+    description: "99% of interactive GPU pods reach Ready within 120s (detects AOT cache miss storms)"
+    sli:
+      events:
+        error_query: |
+          sum(rate(inference_pod_cold_start_seconds_count{pool="interactive"}[{{.window}}]))
+          - sum(rate(inference_pod_cold_start_seconds_bucket{pool="interactive",le="120"}[{{.window}}]))
+        total_query: |
+          sum(rate(inference_pod_cold_start_seconds_count{pool="interactive"}[{{.window}}]))
+    alerting:
+      name: InferenceColdStartCacheMissStorm
+      page_alert:
+        labels:
+          severity: page
+```
+
+### Toil & on-call signals
+
+- **Page immediately**: Multi-window burn-rate breach on `InferenceTPOTEagerRegression` (especially right after a canary rollout), `InferenceColdStartCacheMissStorm` firing during peak autoscaling, or boot-time `OOMKilled` spike > 2% on a deployment revision (auto-pause rollout).
+- **Ticket / weekly platform review**: CUDA Graph padding waste > 25% (re-bucket `cudagraph_capture_sizes` from the last 7 days' batch-size histogram), AOT bundle registry storage growth, or staging CI detecting new `TORCH_LOGS=graph_breaks` after a PyTorch/vLLM upgrade.
+
+---
+
+## Interview soundbites
+
+- *"Passing `--enforce-eager` to fix slow pod startup is trading a 5-minute cold-start bug for a permanent 2× decode latency regression; the real fix is pre-baking signed AOT kernel bundles in CI and pruning `cudagraph_capture_sizes`."*
+- *"vLLM V1's `FULL_AND_PIECEWISE` mode splits the graph at dynamic attention ops so mixed prefill+decode batches still get piecewise CUDA Graphs while decode-only steps run as a single full CUDA Graph."*
+- *"In production, a writable shared compile cache (EFS/NFS RWX PVC) is an RCE backdoor: TorchInductor, Triton, and FlashInfer `dlopen()` native `.so`/`.cubin` artifacts from that directory, so one compromised pod can hijack every future replica even if images and weights are Cosign-signed."*
+- *"Don't assume `VLLM_CACHE_ROOT` catches everything — FlashInfer defaults to `~/.cache/flashinfer`, TorchInductor uses `/tmp/torchinductor_*`, and CUDA PTX JIT uses `~/.nv/ComputeCache`. You must pin all five, set `FLASHINFER_DISABLE_JIT=1`, and mount them read-only."*
+- *"Dense power-of-2 CUDA Graph buckets waste up to 50% of GEMM FLOPs on padding, while 60+ fine-grained buckets eat gigabytes of HBM and add a minute to boot. Fourteen traffic-shaped buckets cap padding waste at 33% and cut capture time in half."*
+
+---
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/ONv8Fqx1DcM" title="Livestream: FlashInfer — GPU MODE" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=ONv8Fqx1DcM). **Why watch**: Deep systems dive into FlashInfer's JIT vs AOT kernel compilation architecture, paged-attention CUDA Graph compatibility, and why separating kernel compilation from serving runtime matters at fleet scale.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/XdORM2pkyH8" title="Keynote: PyTorch Technical Deep Dive — Meta (PyTorch Conference)" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=XdORM2pkyH8). **Why watch**: Core PyTorch compiler engineers explain how `torch.compile`, TorchDynamo graph breaks, TorchInductor caching, and AOTInductor work under the hood — essential mental model for debugging inference compile regressions.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/qpjJ8d4ly_M" title="vLLM: Easy, Fast, and Cheap LLM Serving for Everyone — Kaichao You" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=qpjJ8d4ly_M). **Why watch**: From the architect of vLLM's `torch.compile` and piecewise CUDA Graph integration — explains how vLLM splits computation graphs around attention ops to combine continuous batching with low-overhead CUDA Graph replay.
+
+---
+
+## References
+
+- **wafer-ai/gpu-perf-engineering-resources (Compilation, Triton & Inference Engines)** — https://github.com/wafer-ai/gpu-perf-engineering-resources
+- **vLLM `torch.compile` Integration & Piecewise Backend** — https://docs.vllm.ai/en/stable/design/torch_compile/
+- **vLLM CUDA Graphs (`FULL_AND_PIECEWISE`, `cudagraph_capture_sizes`)** — https://docs.vllm.ai/en/stable/design/cuda_graphs/
+- **vLLM Blog: Introduction to `torch.compile` and How It Works with vLLM** — https://vllm.ai/blog/2025-08-20-torch-compile
+- **FlashInfer Installation, AOT Packages (`flashinfer-cubin`, `flashinfer-jit-cache`) & CLI** — https://docs.flashinfer.ai/installation.html and https://docs.flashinfer.ai/cli.html
+- **PyTorch TorchInductor Compile-Time Caching (`TORCHINDUCTOR_FX_GRAPH_CACHE`)** — https://pytorch.org/tutorials/recipes/torch_compile_caching_tutorial.html
+
+---
+
+## Quick self-check
+
+1. Why does passing `--enforce-eager` speed up pod boot while doubling interactive decode TPOT — and how does vLLM V1's `FULL_AND_PIECEWISE` mode solve both mixed prefill+decode batches and decode-only batches?
+2. List all five kernel/compile caches an NVIDIA inference pod touches at startup, and explain why mounting only `VLLM_CACHE_ROOT` still crashes a `readOnlyRootFilesystem: true` pod running FlashInfer.
+3. Why can a pod pass 70B weight loading cleanly and still OOM 85% of the way through startup — and how do you size `cudagraph_capture_sizes` to balance HBM, boot time, and GEMM padding waste?
+4. Explain the exact attack path by which a shared ReadWriteMany compile cache (EFS/NFS PVC) defeats Cosign-signed container images and Sigstore-signed model weights, and name four controls that close it.
+5. Which compilation/CUDA Graph SLIs should trigger a 3 AM page versus a weekly capacity ticket, and why should pod cold-start seconds stay an internal SLO rather than a customer SLA?
