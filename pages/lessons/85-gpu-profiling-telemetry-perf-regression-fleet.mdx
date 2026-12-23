@@ -1,0 +1,358 @@
+# Lesson 85 — Production GPU profiling, kernel telemetry & performance regression engineering at fleet scale (DCGM DCP, eBPF, Kineto/Nsight & CI Pareto gates)
+
+*Track: AI/ML platform (advanced — GPU performance engineering, fleet telemetry & release gating)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 3 & 5: Profiling, Benchmarking & Serving Benchmarks)*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI infrastructure interviewer asks *"After a PyTorch + CUDA minor upgrade and a router change, p99 TPOT drifted up 18% and training MFU dropped from 46% to 37% across 8,000 GPUs — yet `nvidia-smi` still shows 100% GPU utilization everywhere. How do you find the root cause safely in production, prove it wasn't thermal or workload drift, and guarantee the next release can't ship a silent regression?"*, they are testing five things:
+
+- **Do you know why `GPU_UTIL = 100%` is a lie?** `DCGM_FI_DEV_GPU_UTIL` only reports the percentage of the sampling window during which *at least one* kernel was resident on the GPU. A single 1-warp kernel stalled on HBM, or an NCCL `AllReduce` kernel spinning on a slow straggler peer, reports **100% GPU utilization** while Tensor Cores sit at 4% ([L23](/lessons/23-gpu-observability-dcgm-nccl-roofline), [L49](/lessons/49-fleet-observability-pipelines-scale)).
+- **Do you know the 4-tier profiling overhead & blast-radius ladder?** You never attach `ncu` (Nsight Compute, 10×–1000× kernel replay slowdown) to a live serving or training pod, and you never leave PyTorch Kineto/CUPTI running across a whole pool (5–15% latency tax + hundreds of MB per rank + hardware PM counter lock contention).
+- **Can you separate the four classic bottlenecks in 60 seconds?** Host/Python launch bubbles (`GR_ENGINE_ACTIVE < 60%`), HBM-bandwidth saturation (`DRAM_ACTIVE > 75%`, low Tensor Core), compute saturation (`PIPE_TENSOR_ACTIVE > 60%`), and collective/network straggler spin-waits (`SM_ACTIVE` high, `PIPE_TENSOR_ACTIVE < 15%`, `ncclDevKernel_*` dominating `nsys`).
+- **Do you understand profiling security & multi-tenant side channels?** Setting `NVreg_RestrictProfilingToAdminUsers=0` globally on multi-tenant nodes reopens **CVE-2018-6260** (unprivileged containers reading hardware performance counters to infer co-located tenant workloads), and exposing vLLM's `/start_profile` on a public route is a one-request latency/disk DoS.
+- **Can you turn performance into an automated CI/CD release gate?** Using locked clocks, thermal warmup, open-loop arrival distributions (ServeGen / GuideLLM / MLPerf Endpoints), and statistical significance tests (Hoefler's rules) so a 4% TPOT or MFU regression blocks rollout before it hits production ([L31](/lessons/31-eval-release-gating-fleet-scale), [L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)).
+
+---
+
+## Core diagram
+
+![Production GPU profiling, kernel telemetry & performance regression architecture](/gpu-profiling-telemetry-perf-regression-fleet.png)
+
+**How to read this diagram top-down:**
+1. **Top band (Always-On Production Fleet Telemetry)**: Every production GPU node runs Tier 0 (**DCGM Profiling / DCP hardware counters**, `<0.5%` overhead) plus optional Tier 1 (**eBPF uprobes** on `libcuda.so`/`libcudart.so`, `~1%` overhead, no CUPTI lock) to classify host bubbles, HBM-bound decode, Tensor-bound prefill, or NCCL spin-waits in 60 seconds.
+2. **Middle band (Triggered Canary Capture & Offline Deep-Kernel / CI Lab)**: When fleet telemetry flags a regression, operators capture a bounded 5–20 step **Kineto/CUPTI** trace on *one* canary replica via an mTLS/RBAC admin port (auto-aborted if canary TPOT delta exceeds 15%). Deep **`nsys`** timelines and **`ncu --set roofline`** kernel replays run strictly on tainted, single-tenant `profiling-lab` nodes, alongside a locked-clock **ServeGen/GuideLLM** CI Pareto gate.
+3. **Bottom left (Security & Hardening Boundary)**: Keeps `NVreg_RestrictProfilingToAdminUsers=1` on all production nodes, enforces a `ValidatingAdmissionPolicy` blocking `CAP_SYS_ADMIN`/`SYS_PTRACE`/`hostPID`/`VLLM_TORCH_PROFILER_DIR` outside `profiling-lab`, strips `/start_profile` at Envoy, mounts weights read-only by digest, and scrubs NVTX/PII before writing traces to KMS-encrypted short-TTL buckets.
+4. **Bottom right (SRE Focus: SLIs, SLOs & Burn-Rate Signals)**: Separates internal platform SLIs (DCP coverage, Tensor/DRAM efficiency, host-bubble ratio, canary blast-radius) from customer-facing latency/error SLAs, routing only customer SLO burn to pagers via Sloth.
+
+```mermaid
+flowchart TB
+  subgraph PROD["1. Always-On Fleet Telemetry (<0.5%-1.5% Overhead, Zero CUPTI Lock)"]
+    DCP["Tier 0: DCGM DCP Counters<br/>GR_ENGINE / SM_ACTIVE / PIPE_TENSOR / DRAM / NVLINK"]
+    EBPF["Tier 1: eBPF CUDA Uprobes<br/>libcuda.so Launch Latency & cudaStreamSynchronize"]
+    TRIAGE["60s Triage Matrix<br/>Host Bubble vs HBM-Bound vs Compute vs NCCL Spin"]
+    DCP --> TRIAGE
+    EBPF --> TRIAGE
+  end
+
+  subgraph DEEP["2. Triggered Canary Capture & Offline Deep-Kernel / CI Lab"]
+    CANARY["Tier 2: Gated Canary Kineto/CUPTI<br/>1 Replica · mTLS Admin Port · 5-20 Steps · Auto-Abort >15% TPOT"]
+    LAB["Tier 3: Tainted profiling-lab Nodes<br/>Single-Tenant · NVreg=0 ONLY Here · nsys & ncu Roofline"]
+    CI["CI Perf Regression Gate<br/>Locked Clocks (-lgc) · Open-Loop GuideLLM/ServeGen Pareto"]
+    CANARY --> LAB --> CI
+  end
+
+  TRIAGE -->|"MFU drop / TPOT drift"| CANARY
+  TRIAGE -->|"Pre-release check"| CI
+
+  subgraph SEC["3. Security & Hardening Boundary"]
+    VAP["ValidatingAdmissionPolicy:<br/>Block CAP_SYS_ADMIN/SYS_PTRACE/hostPID in Prod<br/>NVreg=1 Prod · Strip /start_profile · RO Digest Weights · Scrubbed KMS Traces"]
+  end
+
+  subgraph SRE["4. SRE Telemetry & Burn-Rate"]
+    SLI["SLIs: DCP Coverage · Tensor/DRAM Efficiency · Host-Bubble Ratio<br/>Sloth Multi-Window Burn Alerts (Page Customer SLOs Only)"]
+  end
+
+  PROD -.-> SEC
+  DEEP -.-> SEC
+  PROD --> SRE
+  CI --> SRE
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. The 4-tier overhead & blast-radius ladder
+
+| Tier | Mechanism | Overhead | Hardware Lock / Risk | Where Allowed | What It Catches |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Tier 0** | DCGM Profiling (DCP) hardware counters | `<0.5%` | Shares GPU PM counter mux; avoid conflicting field groups | **100% of prod fleet (24×7)** | Silent MFU drops, NCCL spin-waits, HBM saturation, NVLink/PCIe bottlenecks, thermal/power throttling |
+| **Tier 1** | eBPF uprobes (`libcuda.so`, `libcudart.so`, `libnccl.so`) | `~1–2%` | Zero CUPTI lock; no CUDA Graph teardown | **Prod canary / fleet DaemonSet (node-privileged, not pod-privileged)** | Host CPU/Python GIL launch bubbles, sync stalls (`cudaStreamSynchronize`), long host-to-kernel queue delay |
+| **Tier 2** | PyTorch Kineto / CUPTI (`vLLM /start_profile`) | `5–15%` (`20–40%` if `with_stack=True`) | **Exclusive CUPTI subscriber**; breaks DCGM DCP on same GPU; 200–800 MB trace per rank | **Single canary replica only, 5–20 step hard cap** | Operator-level attribution, PyTorch dispatcher/Inductor graph breaks, attention vs GEMM vs NCCL overlap |
+| **Tier 3a** | Nsight Systems (`nsys profile`) | `3–10%` | Needs `CAP_SYS_ADMIN` or `NVreg=0` for full HW PM; NVTX + OS threads | **Shadow traffic or `profiling-lab` nodes** | End-to-end CPU thread + CUDA stream + NCCL + NVLink + CUDA Graph node timeline |
+| **Tier 3b** | Nsight Compute (`ncu`) / `rocprof-compute` | **`10×–1000×`** (multi-pass kernel replay) | Serializes & replays every kernel; destroys serving latency & NCCL timeouts | **Strictly offline `profiling-lab` only — NEVER prod** | Roofline arithmetic intensity, warp stall reasons, L2/HBM hit rates, Tensor Core pipe utilization per kernel |
+
+### 2. The 60-second bottleneck triage matrix (why `GPU_UTIL` fools juniors)
+
+On an H100 SXM5 (989 TFLOPS FP16/BF16 dense, 3.35 TB/s HBM3) or B200 (2.25 PFLOPS FP8, 8 TB/s HBM3e):
+
+| Symptom in DCGM DCP | What `GPU_UTIL` Shows | Real Bottleneck | First Fix to Check |
+| :--- | :--- | :--- | :--- |
+| `GR_ENGINE_ACTIVE < 60%` while `vllm:num_requests_running > 0` | `50–80%` | **Host / Python / Scheduler bound** (CPU dispatch gaps, GIL contention, eager mode fallback) | Check CUDA Graph replay ratio ([L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)), CPU throttling (`cfs_throttled`), tokenizer/detokenizer threads |
+| `DRAM_ACTIVE > 75%`, `PIPE_TENSOR_ACTIVE < 20%` | `98–100%` | **HBM memory-bandwidth bound** (normal for low-batch AR decode; abnormal for prefill) | Increase batch size / continuous batching, FP8/NVFP4 weight+KV quant ([L73](/lessons/73-quantized-speculative-serving-platform)), speculative decoding |
+| `PIPE_TENSOR_ACTIVE > 60%`, `SM_ACTIVE > 85%` | `99–100%` | **Compute / Tensor Core bound** (healthy prefill or large-batch training) | Check kernel precision (FP8 vs accidental BF16 fallback), fused attention/MLP kernels |
+| `SM_ACTIVE > 80%`, `PIPE_TENSOR_ACTIVE < 15%`, `NVLINK_TX/RX` flat or asymmetric | **`100%`** (the trap!) | **Collective / NCCL straggler spin-wait** (GPUs busy-polling in `ncclDevKernel_AllReduce`) | Isolate slow rank via `nccl` flight recorder / per-rank `nsys`; check IB/RoCE ECN/PFC drops ([L40](/lessons/40-infiniband-roce-fabric-operations)) or thermal-throttled peer GPU |
+
+### 3. Five production profiling gotchas that bite operators
+
+1. **DCGM DCP vs `nsys`/`ncu` hardware PM lock collision**: On NVIDIA GPUs, hardware performance monitoring (PM) counters are a single hardware resource. Running `dcgm-exporter` with DCP metrics enabled on the same GPU where someone launches `nsys --gpu-metrics-device=all` or `ncu` causes `DCGM_ST_PROFILING_NOT_SUPPORTED` or silent `NaN` gaps in Prometheus — and `ncu` fails with `ERR_NVGPUCTRPERM` or resource-busy unless `dcgm-exporter` pauses DCP on that `profiling-lab` node.
+2. **CUPTI + CUDA Graphs + `with_stack=True` observer effect**: Enabling `with_stack=True` and `record_shapes=True` in PyTorch Profiler adds **20–40% CPU overhead**, creating fake host bubbles that didn't exist before you started profiling! Always run a two-pass capture: **Pass 1** (`with_stack=False, record_shapes=False`, 10 steps) for true GPU kernel timing and stream overlap; **Pass 2** (`with_stack=True`, 3 steps) solely to map a slow kernel back to Python call sites.
+3. **CUDA Graph opaque blob in `nsys`**: By default, `nsys` shows an entire replayed CUDA Graph as one opaque `cudaGraphLaunch` bar, hiding which fused kernel regressed inside it. Pass `--cuda-graph-trace=node` in `nsys` (only in `profiling-lab`, as node-level tracing adds replay overhead) to expand individual kernels inside the graph.
+4. **Unlocked GPU clocks & cold prefix caches destroy CI perf gates**: Following Hoefler's *Scientific Benchmarking of Parallel Computing Systems*, comparing two builds without locking application clocks (`nvidia-smi -lgc`), running a 60–90 s thermal steady-state warmup, and controlling prefix-cache hit rates yields **±6–10% run-to-run variance** — swamping real 3–5% kernel regressions.
+5. **Closed-loop benchmarks hide queuing cliffs**: Benchmarking with fixed `concurrency=64` (closed loop) hides head-of-line blocking and KV-cache preemption storms because slow responses naturally throttle arrival rate. Always run **open-loop** arrival profiles (Poisson / ServeGen / BurstGPT traces via GuideLLM or MLPerf Endpoints) to map the true **throughput vs per-user interactivity (ITL/TPOT)** Pareto frontier.
+
+---
+
+## Concrete commands & config
+
+### 1. Always-on Tier 0: conflict-free `dcgm-exporter` DCP metrics CSV
+
+```csv
+# /etc/dcgm-exporter/dcp-prod-metrics.csv
+# Safe always-on subset (<0.5% overhead) — avoids mutually exclusive PM field groups
+DCGM_FI_PROF_GR_ENGINE_ACTIVE,  gauge, Ratio of time graphics/compute engine is active (catches host bubbles)
+DCGM_FI_PROF_SM_ACTIVE,         gauge, Ratio of cycles at least one warp is active on an SM
+DCGM_FI_PROF_SM_OCCUPANCY,      gauge, Ratio of resident warps to max warps per SM
+DCGM_FI_PROF_PIPE_TENSOR_ACTIVE,gauge, Ratio of cycles Tensor Cores are active (true compute saturation)
+DCGM_FI_PROF_DRAM_ACTIVE,       gauge, Ratio of cycles HBM interface is active (decode BW saturation)
+DCGM_FI_PROF_PCIE_TX_BYTES,     counter, PCIe TX bytes
+DCGM_FI_PROF_PCIE_RX_BYTES,     counter, PCIe RX bytes
+DCGM_FI_PROF_NVLINK_TX_BYTES,   counter, NVLink TX bytes (detects TP/EP imbalance & stragglers)
+DCGM_FI_PROF_NVLINK_RX_BYTES,   counter, NVLink RX bytes
+DCGM_FI_DEV_CLOCK_THROTTLE_REASONS, gauge, Bitmask of active thermal/power/SW clock throttle reasons
+DCGM_FI_DEV_XID_ERRORS,         gauge, Last XID error code
+```
+
+### 2. Tier 3 (`profiling-lab` only): `nsys` timeline + `ncu` kernel roofline
+
+```bash
+# A) System timeline on isolated profiling-lab node (captures CUDA Graph nodes + NVTX + NCCL)
+# Triggered cleanly via cudaProfilerApi around 10 steady-state decode steps (never whole boot!)
+nsys profile   --trace=cuda,nvtx,osrt,cublas,cudnn   --cuda-graph-trace=node   --capture-range=cudaProfilerApi   --capture-range-end=stop   --gpu-metrics-device=all   --sample=process-tree   --output=/traces/vllm-70b-fp8-canary-%p   python3 -m vllm.entrypoints.openai.api_server --model /models/llama-70b-fp8
+
+# B) Offline single-kernel roofline in Nsight Compute (NEVER run on prod serving/training!)
+# Filter to the ONE suspect kernel and 1-3 launches to avoid 1000x full-run blowup
+ncu --set roofline   --kernel-name regex:"cutlass.*fp8.*gemm|flash_fwd"   --launch-skip 50 --launch-count 3   --export /traces/gemm-roofline.ncu-rep   python3 /bench/repro_single_step.py
+```
+
+### 3. CI Performance Regression Gate: locked clocks + GuideLLM open-loop Pareto check
+
+```bash
+# 1) Lock H100 SXM5 clocks in CI profiling-lab runner for deterministic variance (<1.5%)
+sudo nvidia-smi -pm 1
+sudo nvidia-smi -lgc 1830,1830   # lock graphics clock below thermal-boost cliff
+
+# 2) Run open-loop sweep with GuideLLM against the candidate release (with 60s warmup)
+guidellm benchmark   --target "http://127.0.0.1:8000/v1"   --model "llama-3.3-70b-fp8"   --rate-type sweep   --max-seconds 180   --data "prompt_tokens=2048,output_tokens=512,prompt_tokens_stdev=512,output_tokens_stdev=128"   --output-path /artifacts/guidellm-candidate.json
+
+# 3) Gate script: fail CI if TPOT p95 or TTFT p99 regresses >4% or throughput@SLO drops >4%
+python3 - <<'PY'
+import json, sys
+base = json.load(open("/baselines/llama-70b-fp8-v0.11.json"))
+cand = json.load(open("/artifacts/guidellm-candidate.json"))
+checks = [
+    ("tpot_p95_ms",  base["tpot_p95_ms"],  cand["tpot_p95_ms"],  1.04, "upper"),
+    ("ttft_p99_ms",  base["ttft_p99_ms"],  cand["ttft_p99_ms"],  1.04, "upper"),
+    ("tok_s_at_slo", base["tok_s_at_slo"], cand["tok_s_at_slo"], 0.96, "lower"),
+]
+failed = []
+for name, b, c, lim, kind in checks:
+    bad = (c > b * lim) if kind == "upper" else (c < b * lim)
+    print(f"{name}: baseline={b:.2f}, candidate={c:.2f} -> {'FAIL' if bad else 'PASS'}")
+    if bad: failed.append(name)
+sys.exit(1 if failed else 0)
+PY
+```
+
+---
+
+## Failures & fixes
+
+| Failure Mode / Symptom | Root Cause | Concrete Fix |
+| :--- | :--- | :--- |
+| **`GPU_UTIL = 100%` while training MFU drops 10% and TPOT rises 25%** | One degraded GPU (thermal throttle or IB link flapping to 1/2 speed) causes all peers to busy-spin inside `ncclDevKernel_AllReduce`, which DCGM counts as 100% active. | Alert on `PIPE_TENSOR_ACTIVE` + `CLOCK_THROTTLE_REASONS` + per-rank `NVLINK_TX_BYTES` skew; drain and RMA the outlier node ([L39](/lessons/39-gpu-fleet-lifecycle-burnin-rma)). |
+| **`DCGM_ST_PROFILING_NOT_SUPPORTED` or blank DCP graphs in Prometheus** | An engineer ran `nsys --gpu-metrics-device=all` or `ncu` on a node where `dcgm-exporter` already held the GPU PM counter lock (or CSV requested mutually exclusive field groups). | Keep `nsys`/`ncu` off prod nodes; on `profiling-lab` nodes, run a pre-job hook or node taint that excludes `dcgm-exporter` DCP metrics during deep kernel capture. |
+| **Canary inference pod OOMs or fills `/tmp` after someone calls `/start_profile`** | Unbounded PyTorch Kineto trace left running (`/stop_profile` never called), buffering gigabytes of Chrome JSON events in host RAM/ephemeral storage while adding 15% TPOT tax. | Enforce a hard `max_steps=20` server-side watchdog in the admin wrapper, cap `emptyDir.sizeLimit: 2Gi`, and auto-abort tracing if canary TPOT p95 diverges >15% from pool peers. |
+| **Profile shows huge CPU gaps that disappear in prod** | Captured with `with_stack=True` + `record_shapes=True` on Python 3.12, injecting 30% interpreter overhead (observer effect) and breaking CUDA Graph replay. | Two-pass protocol: Pass 1 with `with_stack=False` for ground-truth GPU timeline; Pass 2 (3 steps only) with `with_stack=True` purely for stack attribution. |
+| **CI performance regression gate flakes ±8% on identical commits** | GPU boost clocks varied with rack inlet temperature, or warm prefix-cache hits leaked across benchmark runs. | Lock clocks (`nvidia-smi -lgc`), run a 60 s warmup, reset prefix cache between runs, use deterministic random seeds for prompt lengths, and require 3-run median + Mann-Whitney U check. |
+
+---
+
+## Security & hardening
+
+Profiling tools are **high-privilege inspection instruments** that sit dangerously close to host kernel escape, cross-tenant side channels, and model/prompt IP leakage. Treat profiling infrastructure as a strict security boundary:
+
+1. **Enforce `NVreg_RestrictProfilingToAdminUsers=1` on all production GPU nodes (CVE-2018-6260)**:
+   - Setting `options nvidia NVreg_RestrictProfilingToAdminUsers=0` in `/etc/modprobe.d/nvidia.conf` lets *any* unprivileged container read hardware performance counters on shared/MIG GPUs — enabling cross-tenant side-channel inference of model architecture, prompt token counts, and memory access patterns.
+   - **Rule**: `NVreg_RestrictProfilingToAdminUsers=1` is immutable on all production inference and training node images ([L42](/lessons/42-fleet-node-os-kernel-management)). Only dedicated, single-tenant, air-gapped `profiling-lab` nodes (tainted `platform.ai/profiling-lab=true:NoSchedule`) may run with `=0`.
+2. **Block privileged profiler capabilities & env vars in prod with `ValidatingAdmissionPolicy`**:
+   - Never grant `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `hostPID: true`, or `/sys/kernel/debug` mounts to inference or training pods so someone can "just attach `nsys`."
+   - Block `VLLM_TORCH_PROFILER_DIR` in production namespaces (allow only on explicitly labeled `canary-profile=approved` deployments with short-lived change tickets).
+3. **Lock down `/start_profile` & `/stop_profile` admin endpoints**:
+   - Strip `/start_profile`, `/stop_profile`, `/reset_prefix_cache`, and `/metrics` at Envoy / Gateway API. Bind profiling triggers to a separate loopback/mTLS-only admin port authenticated via SPIFFE/SPIRE SVID + RBAC ([L48](/lessons/48-workload-identity-secrets-pki)).
+4. **Harden model weights, checkpoints, profiler images & trace artifacts**:
+   - **Model weights & checkpoints**: Profiling pods in `profiling-lab` receive **read-only, digest-pinned** weight mounts (Cosign/`model_signing` verified, [L13](/lessons/13-ai-ml-security-model-weights), [L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)) and **zero write IAM** to model-weight, checkpoint, or AOT compile-cache buckets — preventing a compromised profiler or malicious trace script from poisoning production artifacts.
+   - **Profiler container images**: Pin `nsys`/`ncu`/eBPF profiler images by immutable `@sha256:...` digest, signed with Cosign + SLSA provenance ([L12](/lessons/12-node-container-hardening-supply-chain)).
+   - **Trace privacy & exfiltration**: Kineto JSON and `.nsys-rep` files leak model layer dimensions, LoRA adapter IDs, tensor shapes, and sometimes NVTX strings containing tenant/request IDs. Run a mandatory **NVTX/metadata scrubber** before upload, write to a team-scoped **SSE-KMS encrypted** bucket with strict prefix IAM and a **7–14 day lifecycle TTL**, and prohibit exporting raw traces off-VPC.
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: block-prod-gpu-profiling-privileges
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: platform.ai/tier
+          operator: In
+          values: ["inference-prod", "training-prod"]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "!has(object.spec.hostPID) || !object.spec.hostPID"
+      message: "hostPID is forbidden in production GPU namespaces; use tainted profiling-lab."
+    - expression: >-
+        object.spec.containers.all(c,
+          !has(c.securityContext) || !has(c.securityContext.capabilities) ||
+          !has(c.securityContext.capabilities.add) ||
+          c.securityContext.capabilities.add.all(cap, !(cap in ['SYS_ADMIN', 'SYS_PTRACE', 'PERFMON']))
+        )
+      message: "SYS_ADMIN, SYS_PTRACE, and PERFMON are forbidden in production GPU namespaces."
+    - expression: >-
+        object.spec.containers.all(c,
+          !has(c.env) || c.env.all(e, e.name != 'VLLM_TORCH_PROFILER_DIR')
+        ) || (has(object.metadata.labels) && object.metadata.labels['platform.ai/canary-profile'] == 'approved')
+      message: "VLLM_TORCH_PROFILER_DIR requires an approved canary-profile label and admin mTLS gate."
+```
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Cross-links: [Lesson 21 — Inference serving SLOs (TTFT/TPOT/goodput)](/lessons/21-inference-serving-slos-ttft-tpot-kvcache) · [Lesson 50 — Fleet SLOs, error budgets & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale) · [SRE hub: SLIs, SLOs & SLAs](/sre-slis-slos-slas).
+
+### What an SRE should watch
+
+Performance telemetry and profiling have two failure modes: **blindness** (DCP scrape drops or counter conflicts hide an active regression) and **self-inflicted latency** (a profiling session or un-gated release degrades customer TPOT/TTFT). Track five concrete SLIs:
+
+```promql
+# 1. DCP Telemetry Coverage SLI (fraction of ready GPU nodes reporting valid Tensor Core counters)
+count(DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{cluster=~"prod-.*"} >= 0)
+/
+clamp_min(count(DCGM_FI_DEV_GPU_TEMP{cluster=~"prod-.*"}), 1)
+
+# 2. Host-Bubble / Launch-Stall Ratio SLI (time GPU engine sits idle while requests are actively running)
+# High values (>0.25 on interactive decode pools) signal CPU throttling, GIL stalls, or eager fallback
+1 - (
+  avg by (pool, model) (
+    DCGM_FI_PROF_GR_ENGINE_ACTIVE{pool="interactive"}
+    and on (pod) (vllm:num_requests_running{pool="interactive"} > 0)
+  )
+)
+
+# 3. Compute Efficiency Drift SLI (ratio of observed Tensor Core activity to expected model/SKU baseline)
+# Catches silent 15-25% MFU regressions on prefill/training pools before cost explodes
+avg by (pool, sku) (DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{pool=~"prefill|training"})
+/
+avg by (pool, sku) (platform_expected_tensor_active_baseline{pool=~"prefill|training"})
+
+# 4. Canary Profiling Blast-Radius Guardrail SLI (TPOT p95 delta: profiled canary vs unprofiled peers)
+# Wired to automated circuit breaker: abort /stop_profile immediately if > 1.15 (15% regression)
+(
+  histogram_quantile(0.95, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket{canary_profile="true"}[2m])))
+  /
+  histogram_quantile(0.95, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket{canary_profile!="true"}[2m])))
+)
+
+# 5. Customer-Facing Goodput SLO (unchanged north star — what actually pages on-call)
+sum(rate(vllm:time_per_output_token_seconds_bucket{pool="interactive",le="0.035"}[5m]))
+/
+clamp_min(sum(rate(vllm:time_per_output_token_seconds_count{pool="interactive"}[5m])), 1)
+```
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numerical targets below are **examples** — calibrate per SKU, model size, and business tier.)*
+
+| Metric | Example Internal SLO | Put in Customer SLA? | Why / Safe Boundary |
+| :--- | :--- | :--- | :--- |
+| **DCP telemetry coverage** | **99.5%** of GPU-minutes / 30d | **No** | Internal observability SLO; customer doesn't care if one exporter restarts. |
+| **Host-bubble ratio (active decode)** | **&lt; 20%** p95 over 30m | **No** | Diagnostic leading indicator; ticket-only unless customer TPOT burns. |
+| **Compute efficiency drift (training/prefill)** | **≥ 0.90×** SKU baseline | **No** | Capacity/cost efficiency guard; drives engineering investigation, not SLA credits. |
+| **Canary profile TPOT blast radius** | **≤ 1.15×** peer p95 | **No** | Automated abort guardrail; protects canary users from runaway Kineto traces. |
+| **Customer TPOT / Availability** | **99.5%** TPOT ≤ 35 ms (SLO) | **Yes — looser SLA (e.g. 99.0% availability)** | Customer SLAs carry financial credits and must leave headroom below internal SLOs ([L50](/lessons/50-slo-error-budget-alerting-fleet-scale)). |
+
+### Error-budget burn-rate alerting & toil reduction
+
+- **Page only on customer SLO burn** (TTFT, TPOT, 5xx availability via Sloth multi-window burn-rate alerts: 14.4× over 1h/5m for critical page, 6× over 6h/30m for high-urgency).
+- **Route profiling/efficiency signals to tickets & dashboards** — never page at 3 AM because `PIPE_TENSOR_ACTIVE` dropped 12% on a batch pool or a single node's DCP scrape missed two intervals.
+- **Eliminate profiling toil**: Provide a self-service `kubectl-gpu-profile` CLI / Argo workflow that spins up an isolated `profiling-lab` pod with locked clocks, runs `nsys` + GuideLLM, scrubs NVTX metadata, uploads the report to the KMS bucket, and posts a link — so engineers never ask for `CAP_SYS_ADMIN` or SSH access to production nodes.
+
+```yaml
+# Sloth spec: page on customer TPOT burn; attach DCP host-bubble link in runbook
+version: "prometheus/v1"
+service: "inference-interactive"
+labels: { team: "ai-platform", tier: "p0" }
+slos:
+  - name: "tpot-goodput-35ms"
+    objective: 99.5
+    description: "99.5% of interactive output tokens delivered within 35ms TPOT"
+    sli:
+      events:
+        error_query: |
+          sum(rate(vllm:time_per_output_token_seconds_count{pool="interactive"}[{{.window}}]))
+          - sum(rate(vllm:time_per_output_token_seconds_bucket{pool="interactive",le="0.035"}[{{.window}}]))
+        total_query: |
+          sum(rate(vllm:time_per_output_token_seconds_count{pool="interactive"}[{{.window}}]))
+    alerting:
+      name: InferenceTPOTBurn
+      page_alert:
+        labels: { severity: "page", runbook: "https://runbooks.internal/gpu-triage-dcp" }
+      ticket_alert:
+        labels: { severity: "ticket" }
+```
+
+---
+
+## Interview soundbites
+
+- **"Never trust `nvidia-smi` or `GPU_UTIL=100%` — an NCCL straggler spin-wait and a saturated FP8 Tensor Core GEMM both report 100%. Fleet triage starts with DCGM DCP: `GR_ENGINE_ACTIVE` for host bubbles, `PIPE_TENSOR_ACTIVE` for compute, `DRAM_ACTIVE` for HBM bandwidth, and `NVLINK_TX/RX` for collective skew."**
+- **"Profiling is a four-tier blast-radius ladder: &lt;0.5% DCGM DCP always-on fleet-wide, ~1% eBPF CUDA uprobes for host sync stalls without a CUPTI lock, 5–20 step mTLS-gated Kineto on a single canary with an auto-abort TPOT guardrail, and `nsys`/`ncu` strictly on tainted, single-tenant `profiling-lab` nodes."**
+- **"Setting `NVreg_RestrictProfilingToAdminUsers=0` on production multi-tenant GPU nodes is a textbook CVE-2018-6260 side-channel failure. Keep it locked to `1` in prod, block `CAP_SYS_ADMIN`/`SYS_PTRACE`/`hostPID` via ValidatingAdmissionPolicy, strip `/start_profile` at Envoy, and scrub NVTX metadata before traces hit a KMS-encrypted short-TTL bucket."**
+- **"Watch the observer effect: `torch.profiler` with `with_stack=True` adds 20–40% Python overhead and creates fake host bubbles. Always run Pass 1 with `with_stack=False` for ground-truth GPU timelines, and pass `--cuda-graph-trace=node` in `nsys` so CUDA Graphs aren't opaque boxes."**
+- **"Closed-loop benchmarks with unlocked clocks lie. Our CI performance regression gate locks GPU clocks (`nvidia-smi -lgc`), warms thermals for 60 seconds, and runs open-loop ServeGen/GuideLLM sweeps to check the throughput-vs-ITL Pareto frontier before any engine or kernel upgrade can roll out."**
+
+---
+
+## Watch (talks & demos)
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/K27rLXkOiqo" title="Profiling Deep Learning Applications with NVIDIA NSight" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=K27rLXkOiqo). **Why watch**: Practical walkthrough of reading NVIDIA Nsight Systems timelines for deep learning workloads — spotting CPU launch bubbles, memory transfer stalls, and stream overlap gaps before dropping into kernel-level profiling.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/crwoAti-mOI" title="[vLLM Office Hours #28] GuideLLM: Evaluate your LLM Deployments for Real-World Inference" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=crwoAti-mOI). **Why watch**: Shows how to benchmark real-world LLM serving deployments with GuideLLM across realistic prompt/output distributions and arrival rates — building the throughput-vs-ITL Pareto curves needed for CI performance regression gates.
+
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/o-etY6VLHZo" title="Mastering Nvidia Nsight GPU Profiling" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=o-etY6VLHZo). **Why watch**: Bridges system-level `nsys` timelines with `ncu` kernel roofline analysis — clarifying when a kernel is memory-bandwidth bound vs compute bound and why `ncu` replay belongs strictly offline.
+
+---
+
+## References
+
+- [wafer-ai/gpu-perf-engineering-resources — Profiling, Benchmarking & Serving Benchmarks](https://github.com/wafer-ai/gpu-perf-engineering-resources)
+- [NVIDIA Nsight Systems User Guide](https://docs.nvidia.com/nsight-systems/UserGuide/) & [NVIDIA Nsight Compute Profiling Guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/)
+- [NVIDIA DCGM Exporter & Profiling (DCP) Metrics](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html#profiling-metrics) & [CVE-2018-6260 / `NVreg_RestrictProfilingToAdminUsers`](https://developer.nvidia.com/nvidia-development-tools-solutions-err_nvgpuctrperm-permission-issue-performance-counters)
+- [Hoefler & Belli — *Scientific Benchmarking of Parallel Computing Systems*](https://htor.inf.ethz.ch/publications/img/hoefler-scientific-benchmarking.pdf)
+- [ServeGen (NSDI '26)](https://www.usenix.org/system/files/nsdi26-xiang-servegen.pdf) · [MLPerf Endpoints](https://mlcommons.org/benchmarks/endpoints/) · [GuideLLM](https://github.com/vllm-project/guidellm) · [vLLM Profiling Docs](https://docs.vllm.ai/contributing/profiling.html)
+- Related lessons: [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache) · [L23 — GPU observability (DCGM/NCCL/roofline)](/lessons/23-gpu-observability-dcgm-nccl-roofline) · [L49 — Fleet observability pipelines](/lessons/49-fleet-observability-pipelines-scale) · [L50 — SLOs, error budgets & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale) · [L84 — Compilation, CUDA Graphs & kernel caches](/lessons/84-inference-compilation-cudagraphs-kernel-caches)
+
+---
+
+## Quick self-check
+
+1. Why can `DCGM_FI_DEV_GPU_UTIL` read 100% during a severe 20% TPOT regression, and which four DCGM DCP counters separate host bubbles, HBM-bound decode, compute-bound prefill, and NCCL straggler spin-waits?
+2. Why is `ncu` strictly forbidden on production serving or training nodes, and what happens if you run `nsys --gpu-metrics-device=all` on a node where `dcgm-exporter` already collects DCP metrics?
+3. Explain the two-pass Kineto profiling rule (`with_stack=False` vs `True`) and why `--cuda-graph-trace=node` matters when profiling vLLM V1.
+4. Why is setting `NVreg_RestrictProfilingToAdminUsers=0` across a multi-tenant GPU fleet a security incident, and what four controls harden profiling endpoints, node privileges, weights, and trace artifacts?
+5. Which profiling/efficiency metrics belong in internal SLOs vs customer-facing SLAs, and what automated guardrail prevents a canary profiling capture from breaking customer TPOT?
