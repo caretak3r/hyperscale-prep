@@ -1,0 +1,436 @@
+# Lesson 86 — Wide-EP Mixture-of-Experts (MoE) serving at fleet scale (DeepEP/PPLX All-to-All, EPLB load balancing, Dual-Batch Overlap & Attention-FFN Disaggregation)
+
+*Track: AI/ML platform (advanced — distributed MoE inference, RDMA/IBGDA All-to-All & fleet resilience)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 5: Mixture-of-Experts Serving, Parallelism & Collectives)*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI infrastructure interviewer asks *"We're moving our flagship 671B-class sparse MoE (256 routed experts, top-8 active) from TP=8 to a multi-node Wide-EP decode pool (EP32–EP64) across InfiniBand/RoCE. Throughput doubled in synthetic benchmarks, yet under live coding and reasoning traffic p99 TPOT spikes 3.5× every afternoon, CUDA Graph capture OOMs at startup, and a single GPU Xid takes down 32 GPUs at once. How do you architect, harden, and operate Wide-EP MoE serving in production?"*, they are testing five things:
+
+- **Do you know why DP-Attention + Wide-EP beats pure Tensor Parallelism (TP) for sparse MoE decode?** Under pure TP=8, every rank replicates or slices KV cache across an All-Reduce barrier and holds 32 experts/GPU (~84 GB of FP8 weights), starving HBM for KV cache so batch size stays tiny and MoE Grouped GEMMs sit deep in the HBM-bandwidth-bound regime. Splitting Attention across **Data Parallelism (DP)** while sharding experts across **Wide Expert Parallelism (EP32–EP144)** drops per-GPU expert weights to ~10–21 GB, frees HBM for massive decode batches, and pushes Grouped GEMMs toward the Tensor Core ridge point ([L22](/lessons/22-prefill-decode-disagg-moe), [L71](/lessons/71-rack-scale-inference-nvl72)).
+- **Do you understand the difference between DeepEP Normal mode and Low-Latency IBGDA mode?** Prefill uses NVLink intra-node + RDMA inter-node (high bandwidth, SM-budgeted). Decode cannot afford a CPU proxy thread hopping PCIe on every layer's All-to-All: **DeepEP Low-Latency** uses **IBGDA (InfiniBand GPUDirect Async)** so GPU warps ring ConnectX NIC doorbells directly in sub-150 µs. A misconfigured `mlx5` UAR or PCIe ACS setting silently falls back to CPU proxy and adds 600–1,500 µs *per layer* (~40–90 ms per token!).
+- **Can you reason quantitatively about expert skew and EPLB?** Real traffic (coding, math, JSON tool calls) routes **8×–25×** more tokens to a handful of "hot" experts. Without **EPLB (Expert Parallelism Load Balancing)**—mapping 256 logical experts onto 288–320 physical slots so hot experts are replicated across multiple GPUs—one overloaded rank stretches past the overlap window and stalls all 31–63 sibling ranks at the All-to-All Combine barrier.
+- **Do you know when Dual-Batch Overlap (DBO/TBO) and Attention-FFN Disaggregation (AFD) help vs hurt?** Splitting a decode batch into two microbatches hides RDMA dispatch/combine behind Attention + MoE GEMM at high concurrency (batch ≥ 32), but at low concurrency (< 16) splitting *starves* Tensor Cores and doubles kernel-launch overhead. Similarly, **AFD (MegaScale-Infer)** wins on heterogeneous fleets or extreme long-context KV ratios, but loses when RDMA fabric latency exceeds the ping-pong overlap budget.
+- **Do you treat an EP64 gang as a security boundary and a blast-radius unit?** A single uncorrectable GPU Xid or RDMA link flap kills the entire gang (8× the failure rate of TP=8). And because All-to-All transfers raw token hidden states across every GPU in the gang over persistent RDMA Memory Regions, Wide-EP gangs must **never** be shared across untrusted tenants—and both router weights and EPLB placement maps must be cryptographically signed.
+
+---
+
+## Core diagram
+
+![Wide-EP Mixture-of-Experts serving architecture at fleet scale](/wide-ep-moe-serving-deepep-eplb-afd.png)
+
+```mermaid
+flowchart TB
+    subgraph Ingress["1. Ingress & Sponge-DoS Guard"]
+        GW["Envoy / llm-d Gateway<br/>Prefix-aware -> DP rank affinity<br/>Per-tenant token caps | Strip /rebalance_experts"]
+    end
+
+    subgraph Control["2. K8s Control Plane & EPLB Loop"]
+        LWS["LeaderWorkerSet (LWS)<br/>Atomic EP32/EP64 gang scheduling<br/>VAP: digest-pinned weights + router + eplb.json"]
+        EPLB["EPLB Controller (10-60s loop)<br/>256 logical -> 288 physical slots (+32 hot replicas)<br/>Async background weight-swap (no sync freeze)"]
+    end
+
+    subgraph Gang["3. Wide-EP Decode Gang (4 Nodes x 8 GPUs = EP32)"]
+        DPA["DP-Attention + DBO (Microbatch A/B)<br/>Local KV shard per GPU (zero TP KV dup)<br/>Auto-disable DBO if batch < 16"]
+        DEEP["DeepEP / PPLX All-to-All Fabric<br/>Prefill: NVLink + RDMA (Normal)<br/>Decode: Pure RDMA via IBGDA (0 CPU proxy)"]
+        EXPS["Physical Expert Slots (EP0..EP31)<br/>9 experts/GPU (~20 GB FP8 -> huge KV)<br/>Grouped GEMM + local shared expert"]
+        AFD["Alt: Attention-FFN Disagg (AFD)<br/>Separate KV-rich A-pool & FLOP-rich F-pool<br/>Ping-pong RDMA microbatching"]
+    end
+
+    subgraph Ops["4. Security Boundaries & SRE Telemetry"]
+        SEC["Zero-Trust Hardening<br/>Cosign/SLSA weights+router+eplb.json<br/>Dedicated IB PKey / RoCE VLAN | Scoped RDMA VF"]
+        SRE["SRE SLIs / SLOs (L21, L50, SRE Hub)<br/>Expert skew < 1.8x | IBGDA p99 < 200 us<br/>Gang goodput | Sloth TPOT/TTFT burn alerts"]
+    end
+
+    GW --> DPA
+    LWS --> Gang
+    EPLB --> EXPS
+    DPA -->|"Dispatch (IBGDA)"| DEEP
+    DEEP -->|"Scatter tokens"| EXPS
+    EXPS -->|"Combine"| DEEP
+    DEEP -->|"Return activations"| DPA
+    Gang -.-> SEC
+    Gang -.-> SRE
+```
+
+**How to read this diagram top-down:**
+1. **Top-left (Ingress):** Envoy / `llm-d` applies prefix-aware routing to a specific DP-Attention rank while enforcing per-tenant token and concurrency budgets (stopping adversarial "expert-hammering" prompts) and stripping internal admin routes (`/rebalance_experts`).
+2. **Top-center & top-right (Control):** Kubernetes `LeaderWorkerSet` (LWS) schedules the EP32/EP64 gang atomically under a `ValidatingAdmissionPolicy` that requires digest-pinned weights, router tensors, and `eplb-map.json`. The EPLB loop aggregates per-layer token histograms and asynchronously swaps redundant hot-expert replicas.
+3. **Middle (Wide-EP Gang):** Each GPU owns a distinct KV-cache shard (DP-Attention), splits decode batches into Microbatch A and B (**DBO**), and uses **DeepEP Low-Latency IBGDA** to ring ConnectX NIC doorbells directly—scattering tokens across 288 physical expert slots (256 logical + 32 redundant) for Grouped GEMM and combining them back while the sibling microbatch computes.
+4. **Bottom (Security & SRE):** Hardening seals router/weight provenance and RDMA fabric isolation; SRE watches expert skew, IBGDA latency, and gang availability while paging only on customer-facing TPOT/TTFT error-budget burn.
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Worked math: why DP-Attention + Wide-EP transforms MoE decode economics
+
+Take a DeepSeek-V3-class model (**671B total parameters, 37B active, 256 routed experts + 1 shared expert, top-8 routing, 61 layers, FP8 weights ~671 GB**) on 141 GB H200 or 192 GB B200 GPUs:
+
+| Topology | GPUs / gang | Routed expert weights / GPU (FP8) | KV-cache HBM headroom (141 GB H200) | Effective Grouped GEMM batch / expert (at 64 seqs/GPU) | Bottleneck regime |
+|---|---:|---:|---:|---:|---|
+| **Pure TP=8** | 8 | ~84 GB (sharded across 8) | ~38 GB (KV replicated/split across 8) | `64 × 8 / 256 = 2.0` tokens/expert | **Severe HBM-bandwidth bound** (~5–8% Tensor Core util) + 2 All-Reduces/layer |
+| **DP8 + EP8** (1 node) | 8 | ~84 GB (32 experts/GPU) | ~42 GB (distinct KV per GPU) | `64 × 8 × 8 / 256 = 16.0` tokens/expert | Better KV capacity, still HBM-weight constrained; fits 1 node (NVLink only) |
+| **DP32 + EP32** (4 nodes) | 32 | ~21 GB (8 experts/GPU; ~23.6 GB with +32 EPLB replicas) | **~102 GB / GPU** | `64 × 32 × 8 / 288 ≈ 56.9` tokens/expert | **Approaches FP8 Tensor Core ridge point** (~3× higher tokens/sec/GPU at equal TPOT SLO) |
+| **DP64 + EP64** (8 nodes) | 64 | ~10.5 GB (4 experts/GPU; ~13.1 GB with +64 EPLB replicas) | **~112 GB / GPU** | `64 × 64 × 8 / 320 = 102.4` tokens/expert | Highest throughput/GPU, **but 8× blast radius** and steeper All-to-All straggler sensitivity |
+
+**Operator takeaway:** Going from EP8 → EP32 isn't about "fitting the model"—it's about **buying HBM headroom for decode concurrency** and **multiplying tokens-per-expert** so FP8 Grouped GEMM climbs off the HBM bandwidth floor. Going past EP64 on standard InfiniBand/RoCE (outside an NVL72 domain, [L71](/lessons/71-rack-scale-inference-nvl72)) hits diminishing returns because gang failure rate scales linearly with rank count and All-to-All tail latency widens.
+
+### 2. DeepEP Normal vs Low-Latency (IBGDA) — and the silent CPU-proxy trap
+
+DeepEP (and PPLX/NVSHMEM-based MoE kernels) exposes **two completely different communication engines** because prefill and decode have opposite physics:
+
+- **Normal mode (Prefill):** Sends thousands of tokens per rank. Uses **NVLink intra-node + RDMA inter-node** with explicit SM budgeting (e.g., 20–24 SMs reserved for comm, rest for compute). Bandwidth-bound (~45–50 GB/s per ConnectX-7 400GbE/NDR NIC).
+- **Low-Latency mode (Decode):** Sends 32–256 tokens per rank across 61 layers = **122 All-to-All barriers per output token**. A 500 µs CPU-mediated hop adds **61 ms to every single token** (instantly blowing a 35 ms TPOT SLO!). DeepEP Low-Latency uses **IBGDA** (`NVSHMEM_IB_ENABLE_IBGDA=1`): GPU warps write directly to ConnectX NIC Work Queue Elements (WQEs) and ring doorbells over PCIe/GPUDirect, bypassing the host CPU completely for **~120–180 µs** dispatch+combine round-trips—and provides **hook-based async overlap** (zero SMs pinned during network flight).
+
+**The silent trap:** If `NVSHMEM_IB_ENABLE_IBGDA=1` is set in the pod env, but the host lacks `mlx5` UAR mapping permissions, `nvidia-peermem`, or PCIe ACS disabled on the root complex, NVSHMEM logs a single warning at startup and **silently falls back to the CPU proxy thread**. The pod boots cleanly, passes readiness, and delivers 2.5× worse TPOT under load. Always assert IBGDA active in a startup probe.
+
+### 3. EPLB (Expert Parallelism Load Balancing) & the skew cliff
+
+Uniform token routing (`max_tokens / mean_tokens ≈ 1.0`) only exists in synthetic random-token benchmarks. In production:
+- Coding, SQL, and chain-of-thought math traffic concentrates tokens onto **10–15% of experts**, producing **8×–25× per-layer skew**.
+- Because All-to-All Combine is a **synchronous barrier across all EP ranks**, if Rank 17 holds two hot experts and takes 480 µs for its Grouped GEMM while the other 31 ranks finish in 90 µs, **31 GPUs sit idle for 390 µs on every layer**.
+- **EPLB fix:** Allocate **12.5%–25% redundant physical slots** (e.g., 256 logical experts → 288 physical slots on EP32 = 9 slots/GPU). Hot experts get 2–4 replicas spread across distinct GPUs/nodes, and the router distributes tokens round-robin or load-aware across a logical expert's replicas.
+- **Two operational rules for EPLB:**
+  1. **Prefill and decode have different skew profiles** (prefill sees long system prompts + document prose; decode sees reasoning/code tokens). Never share one static EPLB map between disaggregated prefill and decode pools.
+  2. **Async weight-swap only:** Replicating a newly hot expert requires transferring ~350–700 MB per layer across ranks. Synchronous rebalancing pauses decode for **80–300 ms** (visible user stutter). Use **asynchronous background weight-swap** with hysteresis (trigger only when 60 s moving-average skew > 2.2×, cooldown ≥ 5 min) so bursty traffic doesn't cause continuous rebalance thrash.
+
+### 4. Dual-Batch Overlap (DBO / TBO) vs Attention-FFN Disaggregation (AFD)
+
+- **Dual-Batch Overlap (DBO / Two-Batch Overlap):** Splits the local decode batch into Microbatch A and Microbatch B. While Stream 1 runs Attention or MoE Grouped GEMM for MB-A, Stream 2 executes DeepEP IBGDA `dispatch`/`combine` for MB-B.
+  - **When DBO wins:** High concurrency (≥ 32 active seqs/GPU), where `T_compute ≈ T_comm`, cutting effective All-to-All exposure by 70–90%.
+  - **When DBO hurts:** Low concurrency (nighttime trough or interactive VIP pool with batch < 16). Splitting batch=8 into two microbatches of 4 cuts GEMM efficiency in half and doubles CUDA Graph / kernel launch overhead—raising TPOT by 15–25%. Configure an **automatic batch-size threshold** (`--dbo-decode-token-threshold=24`) to fall back to single-batch execution at low concurrency.
+- **Attention-FFN Disaggregation (AFD / MegaScale-Infer):** Separates Attention onto one pool (e.g., memory-capacity-optimized GPUs holding huge KV caches) and MoE FFN experts onto a separate compute-dense pool, ping-ponging microbatches over RDMA.
+  - **When AFD wins:** Heterogeneous fleets (pairing HBM-rich older/cheaper GPUs for Attention with Blackwell/Hopper for FP8/FP4 MoE FFN, [L82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium)) or extreme long-context serving (128K–1M tokens, [L83](/lessons/83-long-context-reasoning-model-serving)) where Attention KV needs outscale FFN compute.
+  - **When Wide-EP wins:** Homogeneous 400GbE/NDR or NVL72 clusters serving mixed 4K–64K contexts—Wide-EP avoids cross-pool capacity balancing and keeps Attention→Expert dispatch to a single RDMA hop.
+
+### 5. Five Wide-EP operator gotchas that bite in production
+
+1. **CUDA Graph padded receive-buffer OOM:** In decode, CUDA Graph capture ([L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)) requires static tensor shapes. DeepEP low-latency allocates worst-case receive buffers sized to `max_tokens_per_rank × EP_size × hidden_dim × dtype`. Going from EP8 to EP64 multiplies that static buffer by **8×**—silently consuming **12–24 GB of HBM per GPU** and triggering OOM during graph capture unless `max_num_seqs` and `deepep_max_tokens_per_rank` are explicitly budgeted.
+2. **Gang blast-radius math:** If a single GPU node has an annualized failure/Xid rate of 12% (MTBF ≈ 3,000 node-hours), an **8-node EP64 gang** experiences a gang-killing failure every **~15 days**—8× more frequently than a single-node TP=8 replica. You *must* run multiple smaller gangs (e.g., 4 × EP32 rather than 1 × EP128) behind Envoy/`llm-d` with fast `LeaderWorkerSet` replacement and warm spare nodes.
+3. **Asymmetric DP-Attention batch padding:** If DP Rank 0 has 64 active sequences and DP Rank 19 has 4 active sequences, all 32 ranks still synchronize at every layer's All-to-All barrier—Rank 19 wastes 93% of its Attention slot and dummy-token padding wastes RDMA bandwidth. Use **load-aware DP routing** at the gateway (`llm-d` / SGLang Router) so active decode tokens stay balanced within ±15% across DP ranks.
+4. **RoCEv2 All-to-All incast & PFC pause storms:** Unlike Ring All-Reduce (2 neighbors), Wide-EP All-to-All is a **many-to-many burst** (31 peers blasting Rank 17 simultaneously when Rank 17 owns a hot expert). On RoCEv2, shallow ToR switch buffers trigger **PFC pause frames** that backpressure the entire leaf switch, causing cascading 10 ms tail spikes across unrelated jobs ([L40](/lessons/40-infiniband-roce-fabric-operations)). Tune DCQCN ECN marking thresholds aggressively and isolate Wide-EP onto dedicated DSCP/traffic classes.
+5. **Dummy-rank hang on partial rollout:** Rolling an EP32 gang one pod at a time hangs the remaining 31 ranks waiting on NVSHMEM/NCCL rendezvous until `NCCL_TIMEOUT` fires (often 10–30 min!). Always set LWS `restartPolicy: RecreateGroupOnPodRestart` and drain traffic at the **whole-gang** level before rolling.
+
+---
+
+## Concrete commands & config
+
+### 1. Kubernetes `LeaderWorkerSet` (LWS) for a hardened 4-node × 8-GPU (EP32) Wide-EP decode gang
+
+```yaml
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: deepseek-v3-decode-ep32
+  namespace: ai-serving-prod
+spec:
+  replicas: 2 # Two independent EP32 gangs for N+1 availability (never 1x EP64)
+  leaderWorkerTemplate:
+    size: 4 # 4 nodes x 8 GPUs = EP32
+    restartPolicy: RecreateGroupOnPodRestart # Atomic gang recovery on 1-rank Xid
+    leaderTemplate:
+      metadata:
+        labels:
+          app: deepseek-v3-decode
+          ep-tier: dedicated-prod
+      spec:
+        serviceAccountName: inference-weights-ro # Least-privilege RO SPIFFE/IRSA
+        automountServiceAccountToken: false
+        topologySpreadConstraints:
+          - maxSkew: 1
+            topologyKey: topology.kubernetes.io/zone
+            whenUnsatisfiable: DoNotSchedule
+        containers:
+          - name: vllm-wide-ep
+            # Digest-pinned engine image (verified by Cosign/VAP)
+            image: registry.internal/ai/vllm-deepep@sha256:8f2e1c4a9b7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f
+            args:
+              - "--model=/models/deepseek-v3-fp8"
+              - "--data-parallel-size=32"
+              - "--data-parallel-size-local=8"
+              - "--enable-expert-parallel"
+              - "--all2all-backend=deepep_low_latency"
+              - "--enable-eplb"
+              - "--eplb-config={\"window_size\":1000,\"step_interval\":3000,\"num_redundant_experts\":32,\"log_balancedness\":true}"
+              - "--enable-dbo"
+              - "--dbo-decode-token-threshold=24" # Auto-disable DBO at low concurrency
+              - "--max-num-seqs=64" # Budgeted for CUDA Graph static DeepEP recv buffers
+              - "--trust-remote-code=false"
+            env:
+              - name: NVSHMEM_IB_ENABLE_IBGDA
+                value: "1"
+              - name: NVSHMEM_IBGDA_NUM_RC_PER_PE
+                value: "2"
+              - name: NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME
+                value: "eth0"
+              - name: NCCL_IB_SL
+                value: "3" # Dedicated RDMA traffic class / RoCE DSCP
+              - name: VLLM_USE_DEEP_GEMM
+                value: "1"
+            securityContext:
+              readOnlyRootFilesystem: true
+              allowPrivilegeEscalation: false
+              privileged: false
+              capabilities:
+                drop: ["ALL"]
+                add: ["IPC_LOCK"] # Required for RDMA MR registration; NO SYS_ADMIN
+            resources:
+              limits:
+                nvidia.com/gpu: "8"
+                rdma/rdma_shared_device_a: "8" # Scoped SR-IOV VF per GPU (no hostNetwork)
+                memory: "1200Gi"
+            volumeMounts:
+              - name: model-weights
+                mountPath: /models/deepseek-v3-fp8
+                readOnly: true
+              - name: dshm
+                mountPath: /dev/shm
+        volumes:
+          - name: model-weights
+            image:
+              reference: registry.internal/models/deepseek-v3-fp8-bundle@sha256:3a9c7e1f5b2d4a6c8e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d
+              pullPolicy: IfNotPresent
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 64Gi
+```
+
+### 2. Node & fabric preflight: prove IBGDA is live (catch silent CPU-proxy fallback)
+
+```bash
+# 1) Verify PCIe ACS is disabled on GPU<->NIC root complexes (required for GPUDirect/IBGDA P2P)
+lspci -vvv | grep -E "Access Control Services|ACSCtl" | grep "SrcValid+" && echo "FAIL: ACS enabled — IBGDA will degrade!"
+
+# 2) Verify nvidia-peermem and mlx5 ConnectX HCAs are active and link-up at NDR/400GbE
+lsmod | grep -E "nvidia_peermem|mlx5_ib"
+ibv_devinfo | grep -E "hca_id|state:|active_width|active_speed|link_layer"
+
+# 3) Verify DeepEP Low-Latency IBGDA round-trip (<200 us target for 64 tokens, EP32)
+NVSHMEM_IB_ENABLE_IBGDA=1 NVSHMEM_DEBUG=WARN \
+  python3 -m deep_ep.tests.test_low_latency --num-tokens 64 --hidden 7168 --num-topk 8 --num-experts 256
+
+# 4) Check RoCEv2 ECN/PFC counters before & after synthetic All-to-All burst (zero PFC pause storm)
+ethtool -S eth_rdma0 | grep -E "rx_prio3_pause|tx_prio3_pause|np_ecn_marked_roce_packets|rp_cnp_handled"
+```
+
+### 3. EPLB skew audit query
+
+```bash
+# Query live Prometheus for worst-layer expert load skew across EP32 gang (target < 1.8x)
+curl -sG "http://prometheus.monitoring:9090/api/v1/query" \
+  --data-urlencode 'query=max by (gang, layer) (rate(vllm:moe_expert_tokens_total[1m])) / avg by (gang, layer) (rate(vllm:moe_expert_tokens_total[1m]))' | jq '.data.result[:5]'
+```
+
+---
+
+## Failures & fixes
+
+| # | Symptom | Root cause | Operator fix |
+|---|---|---|---|
+| **1** | TPOT p95 is **2.5×–3.5× higher** than expected (~85 ms instead of 28 ms); GPU Tensor Core util < 15%; host CPU spikes on `nvshmem` threads | **Silent IBGDA fallback to CPU proxy** (PCIe ACS enabled, missing `nvidia-peermem`, or `mlx5` UAR permission denied inside container) | Run startup assertion verifying `NVSHMEM_IB_ENABLE_IBGDA=1` initialized without proxy fallback; disable PCIe ACS in BIOS/boot script; expose scoped RDMA VF + `IPC_LOCK` |
+| **2** | Afternoon coding/math traffic causes **3× p99 TPOT spikes** while average GPU util looks fine; 1 rank shows `DRAM_ACTIVE=92%` while 31 ranks sit at `SM_ACTIVE=10%` | **Hot-expert skew straggler cliff** (8×–20× token concentration on 2–3 coding experts stalls all 31 sibling ranks at Combine barrier) | Enable **EPLB** with 12.5%–25% redundant slots (256 → 288 physical slots), async weight-swap, and separate prefill vs decode EPLB profiles |
+| **3** | Pod OOMs with `CUDA out of memory` **during startup CUDA Graph capture**, even though weights + KV cache mathematically fit | **Static DeepEP receive-buffer blowup**: `max_tokens_per_rank × EP_size × hidden_dim` scales linearly with EP width (e.g., 16+ GB/GPU at EP64) | Explicitly cap `--max-num-seqs` and `deepep_max_tokens_per_rank`; lower `--gpu-memory-utilization` to `0.85–0.88` to reserve workspace; pre-validate in CI ([L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)) |
+| **4** | Every 60 s, p99 TPOT spikes by **150–300 ms** in a sawtooth pattern across all users | **Synchronous EPLB weight rebalance** halting decode step execution while swapping 61 layers of expert weights over RDMA | Switch to **async background EPLB swap**; add hysteresis (skew > 2.2× for 60 s, cooldown ≥ 5 min) so transient bursts don't thrash slot maps |
+| **5** | Single GPU ECC DBE / Xid 79 causes **15-minute blackhole** across 32 GPUs before pods recover | LWS missing `RecreateGroupOnPodRestart` + default 30-min `NCCL_TIMEOUT`, leaving 31 healthy ranks hung on rendezvous | Set `restartPolicy: RecreateGroupOnPodRestart`, tune `NCCL_TIMEOUT=180`, wire node-problem-detector + health-check tainting to evict bad node immediately, and run **N+1 smaller gangs (EP32)** instead of one giant EP128 |
+| **6** | Random 5–15 ms latency spikes on **RoCEv2** Wide-EP clusters correlate with `rx_prio3_pause` bursts on ToR switches | **All-to-All many-to-one incast** onto hot-expert GPU overflows shallow switch buffers and triggers PFC pause-frame propagation | Tune DCQCN ECN marking thresholds lower, isolate Wide-EP onto a dedicated DSCP/PFC priority class, and reduce incast fan-in via EPLB hot-expert replication |
+
+---
+
+## Security & hardening
+
+Wide-EP MoE serving introduces **three unique attack surfaces** that dense TP=8 serving does not have: **router/placement-table tampering**, **cross-node RDMA/IBGDA activation exposure**, and **adversarial expert-hammering (sponge) DoS**.
+
+### 1. Model weights, router tensors & EPLB placement-map integrity
+- **Why MoE routers are a high-value supply-chain target:** The gating/router weights are < 0.1% of model parameters, yet flipping a handful of router projections or poisoning the static `eplb-map.json` placement table silently degrades model quality, bypasses safety alignment on targeted prompts, or routes 100% of tokens to one GPU (deterministic OOM/DoS).
+- **Control:** Sign the **entire serving bundle**—base weights, FP8/FP4 quantized shards, **router/gating tensors**, tokenizer/chat template, and initial `eplb-map.json`—as a single digest-pinned OCI artifact (`ImageVolume`) with **Cosign + SLSA provenance** ([L27](/lessons/27-gpu-supply-chain-weight-registries), [L73](/lessons/73-quantized-speculative-serving-platform)). Mount read-only (`readOnly: true`) with `--trust-remote-code=false`.
+- **Bucket IAM & checkpoint hygiene:** Weight hydration uses least-privilege read-only SPIFFE/IRSA workload identity to KMS-encrypted buckets; inference pods have **zero write permission** back to weight or EPLB-profile buckets.
+
+### 2. RDMA / IBGDA fabric & cross-tenant isolation
+- **Never share a Wide-EP gang across untrusted tenants:** DeepEP Low-Latency registers long-lived GPU HBM **RDMA Memory Regions (MRs)** across all ranks in the gang and streams raw token hidden states across every node via All-to-All. A compromised container or kernel vulnerability on any rank in an EP64 gang has direct RDMA visibility into peer ranks' token activations.
+- **Fabric segmentation:** Isolate each tenant tier (public vs enterprise-dedicated vs regulated) onto dedicated **InfiniBand PKeys** or **RoCEv2 VLANs + SR-IOV VFs**, backed by Kubernetes `NetworkPolicy` restricting NVSHMEM bootstrap ports (`NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME`) strictly to same-gang pod labels.
+- **No `privileged: true` or `hostNetwork: true`:** Expose RDMA strictly through the Kubernetes RDMA device plugin (`rdma/rdma_shared_device_a`) with only `IPC_LOCK` added and all other Linux capabilities dropped.
+
+### 3. Adversarial "expert-hammering" (sponge) DoS defense
+- **Attack:** An adversary crafts repetitive or domain-extreme prompts designed to activate the exact same 1–2 experts across all 61 layers, spiking skew to 20×+ and stalling an entire EP64 gang's Combine barrier for every co-located user.
+- **Controls:**
+  - Isolate untrusted public traffic onto **smaller EP gangs (EP16)** rather than shared EP64+ gangs so blast radius is bounded.
+  - Enforce **per-tenant token-rate and concurrent-sequence caps** at Envoy/`llm-d`.
+  - Strip internal control endpoints (`/rebalance_experts`, `/start_profile`, `/metrics`) at the ingress gateway—bind them to `localhost` or mTLS-only admin ports.
+
+### 4. Kubernetes `ValidatingAdmissionPolicy` (VAP) for Wide-EP pools
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: wide-ep-moe-guardrails
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "!(has(object.spec.hostNetwork) && object.spec.hostNetwork)"
+      message: "Wide-EP pods must not use hostNetwork; use scoped SR-IOV RDMA device plugin."
+    - expression: "object.spec.containers.all(c, !(has(c.securityContext.privileged) && c.securityContext.privileged) && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem)"
+      message: "Wide-EP containers must run non-privileged with readOnlyRootFilesystem: true."
+    - expression: "object.spec.containers.all(c, c.image.contains('@sha256:'))"
+      message: "Engine images must be immutable digest-pinned (@sha256:)."
+    - expression: "object.spec.volumes.filter(v, has(v.image)).all(v, v.image.reference.contains('@sha256:'))"
+      message: "Model weight + router + EPLB ImageVolumes must be digest-pinned (@sha256:)."
+    - expression: "object.spec.containers.all(c, !has(c.args) || !c.args.exists(a, a.contains('--trust-remote-code=true')))"
+      message: "trust-remote-code is forbidden in production Wide-EP serving pools."
+```
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Cross-references: [Lesson 21 — Inference SLOs (TTFT, TPOT, goodput)](/lessons/21-inference-slos-ttft-tpot-goodput), [Lesson 50 — SLOs, error budgets & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub — SLIs, SLOs & SLAs](/sre-slis-slos-slas).
+
+### What an SRE should watch
+
+On a Wide-EP MoE fleet, standard node-level `GPU_UTIL` and pod `Ready` checks are blind to the three dominant failure modes: **expert load skew**, **IBGDA/RDMA tail inflation**, and **whole-gang availability drops**. Track these five operational SLIs alongside the customer-facing north star:
+
+```promql
+# 1. Expert Load Skew Ratio SLI (max tokens / mean tokens per layer across EP gang)
+# Values > 2.2x indicate EPLB lag or adversarial expert-hammering; causes Combine barrier stalls
+max by (gang, layer) (
+  rate(vllm:moe_expert_tokens_total{pool="wide-ep-decode"}[5m])
+)
+/
+avg by (gang, layer) (
+  rate(vllm:moe_expert_tokens_total{pool="wide-ep-decode"}[5m])
+)
+
+# 2. DeepEP All-to-All Dispatch+Combine Latency SLI (p99 microseconds)
+# Spikes > 250 us signal silent IBGDA CPU-proxy fallback or RoCEv2 PFC pause storms
+histogram_quantile(
+  0.99,
+  sum by (gang, le) (rate(deepep_all2all_roundtrip_us_bucket{mode="low_latency"}[5m]))
+)
+
+# 3. EP Gang Availability / Goodput-Ready Ratio SLI
+# Remember: 1 dead GPU in an EP32 gang = 0% capacity for all 32 GPUs until LWS recreates
+sum(lws_gang_ready{pool="wide-ep-decode"})
+/
+sum(lws_gang_desired{pool="wide-ep-decode"})
+
+# 4. EPLB Rebalance Stall SLI (ratio of TPOT p99 during async weight-swap vs baseline)
+# Catches misconfigured sync swaps freezing decode (>1.15 = >15% stall)
+histogram_quantile(0.99, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket{eplb_swapping="true"}[5m])))
+/
+histogram_quantile(0.99, sum by (le) (rate(vllm:time_per_output_token_seconds_bucket{eplb_swapping="false"}[15m])))
+
+# 5. Customer-Facing Goodput SLO (North Star — what actually pages on-call)
+sum(rate(vllm:request_tpot_seconds_bucket{pool="wide-ep-decode", le="0.035"}[5m]))
+/
+sum(rate(vllm:request_tpot_seconds_count{pool="wide-ep-decode"}[5m]))
+```
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** for a 671B-class FP8 Wide-EP32 interactive decode pool — tune to your silicon, fabric, and model.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **Interactive TPOT Goodput** (`≤ 35 ms/tok`) | **99.5%** of decode tokens over 28d | **99.0% availability** (5xx/timeout only; *no* per-token TPOT credit) | Prompt-induced expert skew and external bursts make contractual p99 TPOT credits dangerous; promise availability + target interactivity tier instead |
+| **EP Gang Ready Capacity** | **99.0%** desired gangs ready (N+1 absorbs 1 gang loss) | Covered indirectly by API availability SLA | Individual GPU Xids happen weekly at fleet scale; N+1 gang redundancy hides single-gang restarts from customers |
+| **Expert Load Skew Ratio** | **p95 < 1.8×** across layers (warn > 2.2×) | **Never in SLA** (internal diagnostic SLI) | Purely an internal scheduling/EPLB health indicator |
+| **DeepEP Low-Latency All-to-All p99** | **< 200 µs** dispatch+combine (IBGDA active) | **Never in SLA** (internal fabric SLI) | Detects IBGDA fallback & PFC storms before TPOT error budget burns |
+| **EPLB Async Rebalance TPOT Delta** | **< 10%** p99 TPOT delta during swap | **Never in SLA** | Prevents ops-induced stutter from aggressive rebalance intervals |
+
+### Error-budget burn-rate alerting & toil reduction
+
+**Never page on-call on Expert Skew or PFC counters alone**—page on **customer-facing TPOT/TTFT goodput burn** using multi-window Sloth alerts ([L50](/lessons/50-slo-error-budget-alerting-fleet-scale)), and attach the skew + IBGDA + gang-readiness panels directly to the alert runbook so the responder separates *skew vs fabric vs Xid* in 30 seconds:
+
+```yaml
+# Sloth multi-window burn-rate spec for Wide-EP Decode Goodput
+version: "prometheus/v1"
+service: "wide-ep-moe-decode"
+labels:
+  tier: "prod-interactive"
+slos:
+  - name: "tpot-goodput-35ms"
+    objective: 99.5
+    description: "99.5% of Wide-EP32 decode tokens meet <=35ms TPOT"
+    sli:
+      events:
+        error_query: |
+          sum(rate(vllm:request_tpot_seconds_count{pool="wide-ep-decode"}[{{.window}}]))
+          - sum(rate(vllm:request_tpot_seconds_bucket{pool="wide-ep-decode", le="0.035"}[{{.window}}]))
+        total_query: |
+          sum(rate(vllm:request_tpot_seconds_count{pool="wide-ep-decode"}[{{.window}}]))
+    alerting:
+      name: WideEPDecodeTPOTBurn
+      page_alert:
+        labels:
+          severity: page
+        annotations:
+          summary: "Wide-EP32 TPOT error budget burning fast (check Skew, IBGDA p99 & LWS gang health)"
+          runbook_url: "https://runbooks.internal/ai/wide-ep-tpot-triage"
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+**Toil & on-call signals:** Automate **LWS gang-level node replacement** (drain gateway weight → cordon/taint Xid node → recreate EP32 gang on warm spare node) so single-GPU Xids never require manual 2 AM `kubectl delete pod` loops. Run a nightly synthetic **IBGDA + skew canary** so firmware/kernel updates cannot silently disable GPUDirect Async.
+
+---
+
+## Interview soundbites
+
+- *"We don't run Wide-EP just to fit weights in HBM—we run DP-Attention + Wide-EP to **buy KV-cache headroom and multiply tokens per expert** so FP8 Grouped GEMM climbs off the HBM bandwidth floor."*
+- *"In MoE decode, 61 layers mean 122 All-to-Alls per token. If DeepEP silently falls back from **IBGDA** to a CPU proxy thread, you just added 60 milliseconds to every token without a single pod error."*
+- *"Uniform routing only exists in benchmarks. Under real coding and reasoning traffic, 10% of experts take 10× the tokens—without **async EPLB redundant slots**, one hot rank stalls 31 healthy GPUs on every Combine barrier."*
+- *"Dual-Batch Overlap is a concurrency lever, not a free lunch: it hides RDMA behind compute at batch ≥ 32, but at batch < 16 splitting microbatches starves Tensor Cores and **makes TPOT worse**."*
+- *"An EP64 gang has 8× the failure blast radius of TP=8 and streams raw token activations across 64 GPUs over persistent RDMA Memory Regions—so we size to N+1 EP32 gangs, never share gangs across untrusted tenants, and sign router weights + `eplb-map.json` alongside the base checkpoint."*
+
+---
+
+## Watch (talks & demos)
+
+### 1. Ray + vLLM: Efficient Multi-Node Orchestration for Sparse MoE Model Serving (Ray Summit 2025)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/J3zJ1MZtLN8" title="Ray + vLLM: Efficient Multi-Node Orchestration for Sparse MoE Model Serving" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Walks through real multi-node DP-Attention + Wide-EP orchestration, gang scheduling, and operational failure modes when serving sparse MoE models with vLLM at scale.
+
+### 2. MoRI + vLLM: Wide Expert Parallelism & RDMA KV-Cache Transfer for Disaggregated MoE Serving
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/cVSkL3dI2b8" title="MoRI + vLLM: Wide Expert Parallelism and RDMA KV-Cache Transfer for Disaggregated MoE Serving" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Deep dive into Wide-EP All-to-All communication kernels, RDMA transport mechanics, and disaggregated prefill/decode integration for large MoE models.
+
+### 3. The Engineering Behind LLM Inference: Parallelism (TP, PP, Prefill/Decode & Expert Parallelism All-to-All)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/Kjq2vCIH3S8" title="The Engineering Behind LLM Inference: Parallelism" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Crisp visual breakdown (jump to 09:18 for Expert Parallelism & the All-to-All bottleneck) contrasting TP All-Reduce vs EP All-to-All traffic patterns across NVLink and RDMA fabrics.
+
+---
+
+## References
+
+- [wafer-ai/gpu-perf-engineering-resources — Section 5: Mixture-of-Experts Serving](https://github.com/wafer-ai/gpu-perf-engineering-resources)
+- [DeepSeek-V3 Technical Report (arXiv:2412.19437)](https://arxiv.org/html/2412.19437) — Routed + shared experts, auxiliary-loss-free load balancing, and DualPipe / EP system co-design.
+- [DeepEP (deepseek-ai/DeepEP)](https://github.com/deepseek-ai/DeepEP) — Normal (NVLink+RDMA) and Low-Latency (IBGDA) All-to-All kernels for MoE dispatch/combine.
+- [EPLB (deepseek-ai/EPLB)](https://github.com/deepseek-ai/EPLB) — Expert Parallelism Load Balancer for hierarchical & global redundant-expert placement.
+- [MegaScale-Infer (arXiv:2504.02263)](https://arxiv.org/abs/2504.02263) — Attention-FFN Disaggregation (AFD) and ping-pong microbatching for large-scale MoE inference.
+- [Kubernetes LeaderWorkerSet (LWS)](https://lws.sigs.k8s.io/) — Atomic multi-node gang lifecycle and `RecreateGroupOnPodRestart`.
+- Related lessons: [L21 — Inference SLOs](/lessons/21-inference-slos-ttft-tpot-goodput), [L22 — P/D Disagg & MoE Topology](/lessons/22-prefill-decode-disagg-moe), [L40 — IB/RoCE Fabric Ops](/lessons/40-infiniband-roce-fabric-operations), [L50 — SLOs & Burn-Rate Alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L71 — Rack-Scale NVL72 Inference](/lessons/71-rack-scale-inference-nvl72), [L84 — Compilation & CUDA Graphs](/lessons/84-inference-compilation-cudagraphs-kernel-caches), [L85 — Production GPU Profiling](/lessons/85-gpu-profiling-telemetry-perf-regression-fleet), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. Why does moving a 671B FP8 MoE decode pool from **TP=8 to DP32+EP32** improve throughput/GPU even though it adds multi-node RDMA All-to-Alls?
+2. What exact symptom tells you DeepEP Low-Latency silently fell back from **IBGDA** to a CPU proxy thread, and what 3 host/container checks prove IBGDA is live?
+3. How do **EPLB redundant expert slots** (e.g., 256 → 288) prevent the hot-expert straggler cliff, and why must EPLB weight swaps be asynchronous with hysteresis?
+4. When does **Dual-Batch Overlap (DBO)** *hurt* TPOT, and when does **Attention-FFN Disaggregation (AFD)** beat homogeneous Wide-EP?
+5. Why must an EP32/EP64 gang **never** be shared across untrusted tenants, and why must **router weights + `eplb-map.json`** be signed inside the same immutable digest as the base model weights?
