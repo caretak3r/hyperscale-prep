@@ -1,0 +1,494 @@
+# Lesson 87 — Inference numerical correctness, batch-invariance & Silent Data Corruption (SDC) detection at fleet scale
+
+*Track: AI/ML platform (advanced — numerical correctness, deterministic inference, hardware SDC & fleet quarantine)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 3: Correctness and verification; Section 2: Defeating Nondeterminism in LLM Inference)*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI platform interviewer asks *"Customers report that the same prompt at temperature 0 sometimes returns different answers depending on time of day. Our eval team can't reproduce a regression because scores move when the eval batch size changes. An RL run collapsed after an inference-engine bump even though the checkpoint hashes matched. And one node occasionally returns gibberish on roughly 1 in 64 requests with zero Xid errors. How do you guarantee numerical correctness across a 10K+ GPU inference fleet?"*, they are testing whether you can separate **three different sources of "wrong or changing answers"** and build a control plane for each:
+
+- **Batch-size nondeterminism (software/numerics, benign but real):** Floating-point addition is not associative. Kernels change *how* they split reductions (RMSNorm, split-K GEMM, split-KV attention) depending on batch shape, so the same request gets slightly different logits when it shares a batch with 1 vs 63 neighbors. Greedy decoding amplifies a tiny logit difference into a different token, and the rest of the completion diverges. Thinking Machines Lab showed **1,000 temperature-0 completions of the same prompt producing 80 unique outputs**, identical for the first 102 tokens, and **all 1,000 identical** once batch-invariant kernels were enabled. "Just set temperature=0" fails the interview because temperature controls sampling, not reduction order.
+- **Precision, kernel & backend drift (release engineering):** An engine bump, a different attention backend, a CUDA/cuBLAS/FlashInfer upgrade, a TP/EP topology change, or an FP8/NVFP4 quantization change can shift logprobs systematically. This is the train-vs-inference mismatch that turns "on-policy" RL into off-policy RL ([L80](/lessons/80-post-training-rl-infrastructure-scale)), and it is also how a quantization regression slips past latency gates ([L73](/lessons/73-quantized-speculative-serving-platform), [L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)).
+- **Hardware Silent Data Corruption (SDC):** A defective compute path (logic/ALU/Tensor Core) returns a wrong result **without** an ECC event, Xid, or crash. ECC and row remapping protect memory; they do not prove the arithmetic units computed correctly. At fleet scale these faults are rare per device but inevitable in aggregate, data-dependent, and sometimes intermittent.
+- **Platform guarantees, not kernel trivia:** The interviewer wants to hear about a **signed golden-reference oracle**, **separate deterministic vs standard serving pools**, **shadow canaries for release drift**, **per-node golden-logprob probes for SDC**, and a **bounded quarantine controller** that cannot drain the fleet because of a bad probe. Regulated inference, eval reproducibility, and RL rollouts each need an explicit contract about what "same answer" means.
+
+---
+
+## Core diagram
+
+![Inference numerical correctness, batch-invariance and SDC detection control plane at fleet scale](/inference-correctness-sdc-fleet.png)
+
+```mermaid
+flowchart TB
+    subgraph Gate["1. Release Gate and Correctness Oracle"]
+        CI["CI Golden-Reference Gate<br/>Batch sweep 1 / 4 / 16 / 64<br/>Top-k logprob KL + max-abs-diff"]
+        ORACLE["Signed Golden Fixtures<br/>model_signing / cosign<br/>Object Lock + KMS + read-only probe IAM"]
+    end
+
+    subgraph Pools["2. Serving Pools"]
+        STD["Standard Pool<br/>Throughput kernels<br/>Tolerance-based checks"]
+        DET["Deterministic SKU<br/>VLLM_BATCH_INVARIANT=1<br/>SGLang --enable-deterministic-inference"]
+        RL["RL Rollout Pool<br/>Sampler vs trainer logprob KL"]
+    end
+
+    subgraph Probes["3. Online Verification"]
+        SHADOW["Shadow Canary<br/>Candidate vs baseline logprobs<br/>Release drift"]
+        PROBE["Golden-Logprob SDC Probe<br/>Synthetic prompts only<br/>Per GPU / node recurrence"]
+    end
+
+    subgraph Isolate["4. Diagnosis, Quarantine and SRE"]
+        DIAG["Offline Diagnosis<br/>dcgmi diag -r 3 / -r 4<br/>ECC, row remap, Xid"]
+        QUAR["Quarantine Controller<br/>Taint + cordon<br/>maxUnavailable budget"]
+        SRE["SRE SLIs<br/>Mismatch rate, invariance pass rate<br/>Time-to-isolate, burn alerts"]
+    end
+
+    ORACLE --> CI
+    CI -->|"promote"| STD
+    CI -->|"promote"| DET
+    CI -->|"RL engine gate"| RL
+    STD -->|"shadow"| SHADOW
+    DET -->|"per-node probe"| PROBE
+    RL --> PROBE
+    PROBE -->|"suspect GPU"| DIAG
+    DIAG --> QUAR
+    QUAR --> SRE
+    PROBE -.-> SRE
+    SHADOW -.-> SRE
+```
+
+**How to read this diagram top-down:**
+1. **Top (Release gate & oracle):** Every engine, kernel, driver, or quantization change runs a batch-size sweep against **signed** golden logprobs. The oracle itself is supply-chain protected, because a poisoned golden reference would make every downstream check lie.
+2. **Middle (Pools):** The CI gate promotes into three pools with different contracts: the **standard pool** (throughput first, tolerance-based checks), the **deterministic SKU** (batch-invariant kernels, reproducibility contract), and the **RL rollout pool** (logprobs must stay aligned with the trainer).
+3. **Lower middle (Online verification):** A **shadow canary** catches release-level drift on mirrored traffic; a **golden-logprob probe** replays synthetic prompts per GPU/node to catch hardware SDC that no release gate can see.
+4. **Bottom (Diagnosis & quarantine):** Suspect GPUs are cordoned and diagnosed offline with DCGM Diagnostics, then quarantined under a **bounded** controller, while SRE tracks mismatch, invariance, and time-to-isolate.
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Why greedy decoding is nondeterministic in serving
+
+- **The mechanism:** The nondeterminism is mostly **not** from racy atomics. It comes from kernels choosing different parallelization strategies for different batch shapes: a small batch may use **split-K** GEMM (partial sums combined at the end), attention may use **split-KV**, and reduction trees differ with the number of rows. Each strategy adds the same numbers in a different order, and floating-point rounding makes the results differ in the last bits.
+- **Load makes batch shape random:** Continuous batching means the batch your request lands in depends on who else arrived at that moment. So the same prompt, same seed, same weights can produce different logits at 3 AM (batch 2) and 3 PM (batch 64).
+- **Batch-invariant kernels fix the reduction order** regardless of batch size. The cost is real: Thinking Machines Lab reported an unoptimized deterministic vLLM taking **55 s vs 26 s** for the default on their Qwen3-8B server benchmark, improving to **42 s** with a better attention kernel. vLLM documents batch invariance as **beta** and notes it "may impact performance." Treat any overhead number as workload- and version-specific and **measure it on your own Pareto gate** ([L85](/lessons/85-gpu-profiling-telemetry-perf-regression-fleet)).
+- **Dedicated deterministic SKU vs standard pool:** Do **not** flip the whole fleet to batch-invariant mode. Offer determinism as a **separate pool/SKU** for evals, regulated replay/audit, debugging, and RL rollouts, with its own capacity plan and pricing. Keep the standard pool on throughput-optimized kernels and hold it to **tolerance-based** correctness (KL / max-abs-diff bands), not bit-exactness.
+- **Determinism is scoped:** Batch-invariant within one engine version, GPU architecture, and parallel topology does not mean identical across engine versions or GPU generations. Bit-accurate models of Tensor Core arithmetic show identical inputs can give different results across hardware generations.
+
+### 2. Precision & backend drift across TP/EP ranks, library versions, and quantization
+
+- **Parallel topology changes numerics:** Changing TP/EP width changes which ranks compute which partial sums and the order of all-reduce/reduce-scatter. vLLM's batch-invariant mode explicitly keeps a **fixed ascending-rank FP32 reduction order** for tensor-parallel reductions and routes reduce-scatter through a fixed rank-order summation, which tells you ordinary collectives are otherwise order-sensitive ([L86](/lessons/86-wide-ep-moe-serving-deepep-eplb-afd)).
+- **Library and backend swaps:** CUDA, cuBLAS, FlashInfer, and attention-backend changes can select different kernels or autotuned tactics. SGLang notes that under deterministic mode, MXFP8 kernels are chosen so a row's bits depend **neither on the batch nor on autotuning**, which is an admission that autotuning can otherwise change numerics.
+- **Quantization drift:** FP8/NVFP4 scale computation, fused vs unfused quantizers, and KV-cache dtype changes shift logprobs without any crash ([L73](/lessons/73-quantized-speculative-serving-platform)). Compilation and CUDA Graph paths can also pick different kernel variants ([L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)).
+- **Operator rule:** Pin engine image digest, attention backend, quantization flags, TP/EP topology, and GPU SKU as part of the **numerical identity** of a deployment. Any change to that tuple must pass the golden-reference gate.
+
+### 3. Train-vs-inference logprob divergence in RL/GRPO fleets
+
+- Even with **bit-identical weights**, rollout engines and trainers use different kernels, precisions, and batching, so they assign different probabilities to the same tokens. Thinking Machines Lab describes this as implicitly turning on-policy RL into **off-policy** RL; in their RLVR experiment, the run without importance weighting showed a KL spike around the same time reward crashed, while true on-policy training kept sampler-trainer KL flat at 0.
+- On MoE models, small router-logit differences can flip top-k experts and blow up importance ratios ([L80](/lessons/80-post-training-rl-infrastructure-scale)).
+- **Kernel alignment matters more than a flag name:** SGLang documents that with `--rl-on-policy-target` it keeps the Triton MoE runner so rollout numerics continue to match Triton-based trainers, unless the FlashInfer batch-invariant MoE runner is explicitly requested. vLLM notes that batch-invariant logprobs are computed from contiguous FP32 logits so a trainer recomputing them with the same forward kernels gets zero sampler/trainer mismatch.
+- **Stale prefix cache:** After a weight sync, cached KV from the old weights produces logprobs for a policy that no longer exists. Flush/reset prefix caches on every sync.
+
+### 4. Hardware Silent Data Corruption (SDC) at 10K+ GPU scale
+
+- **Why ECC misses it:** ECC, page retirement, and row remapping detect and mitigate **memory** errors. Xids report driver-visible faults. A logic fault inside an arithmetic unit can produce a wrong product with correct memory contents and no error signal. Google's "Cores that don't count" describes such failures as often silent, where "the only symptom is an erroneous computation."
+- **Fleet evidence:** Meta reports that with increased silicon density in accelerators, SDCs now occur at about **one fault per thousand devices**, and that inference SDCs can affect thousands of consumers and are costly to triage. Meta combines opportunistic out-of-production testing (Fleetscanner), in-production colocated testing (Ripple), and analytical detection (Hardware Sentinel). The OSDI '26 AEGIS paper reports **18 real SDC incidents and 13 faulty GPUs over 35 million GPU-hours** of LLM training at **0.86% overhead**, and observed that incidents occurred nondeterministically even with the same program, while all detected SDCs were permanent faults that recurred on the same devices.
+- **Detection design:** Use **lightweight online sensing** (golden-logprob probes, sampled shadow comparisons) plus **definitive offline verification** (replay on the isolated GPU, DCGM Diagnostics). DCGM Diagnostics Level 3 ("Long") adds the diagnostic, targeted stress/power, NVBandwidth and NCCL tests; Level 4 ("Extra Long") adds memtest and pulse tests. NVIDIA positions Levels 3 and 4 as administrator post-mortem tests and states DCGM Diagnostics is not a replacement for field diagnostics or the RMA process ([L23](/lessons/23-gpu-observability-dcgm-nccl-roofline), [L39](/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma)).
+- **Quarantine vs false-positive drain storms:** SDC is data-dependent and probes can be buggy (bad fixture, wrong tokenizer, engine mismatch). Never quarantine on a single mismatch. Require **recurrence on the same GPU with the same fixture**, confirm with an offline replay, and cap how many nodes the controller may take out per pool.
+
+---
+
+## Concrete commands & config
+
+### 1. Deterministic / batch-invariant verification runs
+
+```bash
+# vLLM (batch invariance is beta): enable with the environment variable
+VLLM_BATCH_INVARIANT=1 vllm serve meta-llama/Llama-3.1-8B-Instruct
+
+# SGLang: batch-invariant deterministic inference (backends: flashinfer, fa3, fa4, triton, ...)
+sglang serve \
+  --model-path Qwen/Qwen3-8B \
+  --attention-backend fa3 \
+  --enable-deterministic-inference
+
+# SGLang built-in determinism checks; expect "Unique samples: 1"
+python3 -m sglang.test.test_deterministic --test-mode single --n-trials 50
+python3 -m sglang.test.test_deterministic --test-mode prefix --n-trials 50
+python3 -m sglang.test.test_deterministic --test-mode radix_cache
+```
+
+### 2. Batch-invariance & golden-logprob verification harness
+
+Talks to an OpenAI-compatible `/v1/completions` endpoint that returns `logprobs.top_logprobs`. It sends the **same target prompt** alongside concurrent filler requests so the engine sees client batch sizes of 1, 4, 16 and 64, then compares the target's per-token top-k logprob distributions against the batch-1 run and, if present, a golden file.
+
+```python
+#!/usr/bin/env python3
+"""Batch-invariance + golden-logprob check. pip install requests"""
+import json, math, os, sys
+from concurrent.futures import ThreadPoolExecutor
+import requests
+
+BASE = os.environ.get("ENGINE_URL", "http://localhost:8000")
+MODEL = os.environ.get("MODEL", "meta-llama/Llama-3.1-8B-Instruct")
+TARGET = "Explain in one paragraph why floating-point addition is not associative."
+FILLER = "Write a haiku about distributed systems."
+TOPK, MAXTOK, REPEATS = 5, 32, 3
+
+def complete(prompt):
+    r = requests.post(f"{BASE}/v1/completions", timeout=120, json={
+        "model": MODEL, "prompt": prompt, "max_tokens": MAXTOK,
+        "temperature": 0, "logprobs": TOPK, "seed": 0})
+    r.raise_for_status()
+    lp = r.json()["choices"][0]["logprobs"]
+    return lp["tokens"], lp["top_logprobs"]  # list[str], list[dict[token, logprob]]
+
+def run_batch(bs):
+    # Target prompt is index 0; the other bs-1 slots are concurrent filler requests.
+    with ThreadPoolExecutor(max_workers=bs) as ex:
+        futs = [ex.submit(complete, TARGET)] + [ex.submit(complete, FILLER) for _ in range(bs - 1)]
+        return futs[0].result()
+
+def dist(d):
+    # Renormalize returned top-k logprobs into a distribution over the union support.
+    m = max(d.values())
+    z = sum(math.exp(v - m) for v in d.values())
+    return {k: math.exp(v - m) / z for k, v in d.items()}
+
+def kl(p, q, eps=1e-12):
+    p, q = dist(p), dist(q)
+    keys = set(p) | set(q)
+    pp = {k: p.get(k, eps) for k in keys}
+    qq = {k: q.get(k, eps) for k in keys}
+    return sum(pp[k] * math.log(pp[k] / qq[k]) for k in keys)
+
+def compare(a, b):
+    ta, la = a
+    tb, lb = b
+    n = min(len(la), len(lb))
+    kls = [kl(la[i], lb[i]) for i in range(n)]
+    mad = max((abs(la[i][t] - lb[i][t]) for i in range(n) for t in la[i] if t in lb[i]), default=0.0)
+    first_div = next((i for i in range(n) if ta[i] != tb[i]), None)
+    return {"tokens_equal": ta == tb,
+            "first_divergent_token": first_div,
+            "kl_max": max(kls, default=0.0),
+            "kl_mean": sum(kls) / max(len(kls), 1),
+            "max_abs_diff": mad}
+
+if __name__ == "__main__":
+    base = run_batch(1)
+    report = {"vs_batch_1": {}}
+    for bs in (4, 16, 64):
+        runs = [compare(base, run_batch(bs)) for _ in range(REPEATS)]
+        report["vs_batch_1"][bs] = {
+            "all_tokens_equal": all(r["tokens_equal"] for r in runs),
+            "kl_max": max(r["kl_max"] for r in runs),
+            "max_abs_diff": max(r["max_abs_diff"] for r in runs),
+            "runs": runs,
+        }
+    golden = os.environ.get("GOLDEN_JSON")
+    if golden:
+        g = json.load(open(golden))
+        report["vs_golden"] = compare((g["tokens"], g["top_logprobs"]), base)
+    json.dump(report, sys.stdout, indent=2)
+    bad = any(not v["all_tokens_equal"] for v in report["vs_batch_1"].values())
+    sys.exit(1 if bad and os.environ.get("REQUIRE_INVARIANT") == "1" else 0)
+```
+
+**How to read the output:** On a **deterministic SKU**, `all_tokens_equal` must be true for every batch size and `kl_max` should be ~0. On a **standard pool**, token divergence at some batch size is expected occasionally; gate on tolerance bands for `kl_max` / `max_abs_diff` calibrated from healthy runs, and compare against the golden file to catch release drift. Concurrent client requests are not guaranteed to land in one engine batch, so the harness repeats each size, and you should also run the engine's own determinism tests (SGLang's `test_deterministic`, or an offline vLLM sweep).
+
+### 3. Golden-logprob SDC probe + bounded quarantine
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: golden-logprob-sdc-probe
+  namespace: ai-correctness
+spec:
+  schedule: "*/15 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          serviceAccountName: sdc-probe-ro   # read-only on golden fixtures; no write to oracle bucket
+          restartPolicy: Never
+          containers:
+            - name: probe
+              image: registry.internal/ai/correctness-probe@sha256:REPLACE_WITH_VERIFIED_DIGEST
+              command: ["python3", "/probe/golden_probe.py"]
+              args: ["--fixtures=/golden", "--emit-metrics=:9105", "--synthetic-only=true"]
+              securityContext:
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+              volumeMounts:
+                - { name: golden, mountPath: /golden, readOnly: true }
+          volumes:
+            - name: golden
+              configMap: { name: golden-logprob-fixtures }  # or a read-only signed artifact volume
+```
+
+For per-node coverage, run the same probe image as a **DaemonSet** pinned to GPU nodes (low priority, small synthetic batch) so every GPU is replayed on a schedule, not only whichever replica the CronJob happens to hit.
+
+```bash
+# Quarantine workflow for ONE suspect node (controller enforces the budget first)
+NODE=gpu-node-0417
+POOL_NODES=$(kubectl get nodes -l pool=standard-inference --no-headers | wc -l)
+QUARANTINED=$(kubectl get nodes -l pool=standard-inference,sdc-state=quarantined --no-headers | wc -l)
+MAX_UNAVAILABLE=$(( POOL_NODES / 50 ))   # example budget: at most ~2% of the pool
+if [ "$QUARANTINED" -ge "$MAX_UNAVAILABLE" ]; then
+  echo "Budget exhausted: page human, do NOT quarantine more nodes"; exit 2
+fi
+
+kubectl cordon "$NODE"
+kubectl taint node "$NODE" sdc.example.com/suspected=true:NoSchedule --overwrite
+kubectl label node "$NODE" sdc-state=quarantined --overwrite
+
+# Drain serving pods gracefully, then run offline diagnostics on the idle node.
+# Level 3 = Long (includes diagnostic GEMM + framebuffer checks); Level 4 = Extra Long (adds memtest, pulse)
+dcgmi diag -r 3
+dcgmi diag -r 4
+
+# Health signals that catch memory faults (not logic SDC by themselves)
+nvidia-smi -q -d ROW_REMAPPER,ECC
+```
+
+After quarantine, **evict KV/prefix-cache blocks** produced by the suspect replica (or route around that cache tier) so other replicas do not keep serving corrupted cached state ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)).
+
+---
+
+## Failures & fixes
+
+| # | Symptom | Root cause | Operator fix |
+|---|---|---|---|
+| **1** | Same prompt at temperature 0 returns different completions at peak vs off-peak; eval scores wobble with eval batch size | **Batch-size nondeterminism** from batch-dependent reduction order (split-K GEMM, split-KV attention, RMSNorm) | Route eval/audit traffic to the **deterministic SKU**; for the standard pool, compare with tolerance bands and fixed-batch eval harnesses |
+| **2** | Quality drops slightly right after an engine bump; latency unchanged; no errors | **Silent FP8 scale / backend / kernel drift** (quantization config, attention backend, library upgrade) | Golden-reference gate on every image digest; shadow canary logprob KL; pin numerical identity (image, backend, quant flags, TP/EP, SKU) |
+| **3** | RL reward collapses or KL spikes after a rollout-engine upgrade; checkpoint hashes identical | **Train-vs-inference logprob mismatch** (kernel/precision differences, MoE expert flips, stale prefix cache) | Track sampler-vs-trainer logprob KL and IS clip fraction; align rollout kernels with the trainer target; reset prefix cache on weight sync; IS clipping / routing replay ([L80](/lessons/80-post-training-rl-infrastructure-scale)) |
+| **4** | Periodic gibberish or odd tokens in ~1 of 64 requests pinned to one node; no Xid, no ECC error | **Hardware SDC** in compute logic that memory protection does not flag | Golden-logprob probe with a recurrence requirement; cordon; offline replay; `dcgmi diag -r 3` / `-r 4`; vendor field diagnostics and a human RMA decision |
+| **5** | Dozens of healthy nodes cordoned within minutes after a probe rollout | **Probe false-positive drain storm** (fixture/tokenizer mismatch, probe image bug, threshold too tight) | Canary the probe itself; require N recurrences; enforce a `maxUnavailable`-style budget; auto-pause the controller and page when the quarantine rate spikes |
+| **6** | Errors persist after the bad node is removed; same prompt still occasionally wrong on other replicas | **KV/prefix cache served stale or corrupted blocks** produced earlier by the quarantined node | Invalidate prefix-cache entries / cache tier from the suspect replica; disable cross-replica reuse until verified ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)) |
+| **7** | Deterministic SKU suddenly fails invariance after a dependency bump | Batch-invariant kernel path fell back (unsupported shape, backend, or an env switch disabling invariant kernels) | Startup assertion that invariant kernels are active; run SGLang/vLLM determinism tests in CI and after rollout |
+
+---
+
+## Security & hardening
+
+Correctness infrastructure is a **trust anchor**: whoever controls the golden reference, the probe, or the engine flags controls what "correct" means.
+
+### 1. Model weights, checkpoints & golden-reference integrity
+- Sign model weights and **golden fixtures** (prompts, token IDs, reference top-k logprobs, tokenizer) with Sigstore `model_signing` or cosign, and verify before use ([L13](/lessons/13-ml-weights-checkpoint-hardening), [L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate)):
+
+```bash
+# Verify a signed golden-reference fixture directory (Sigstore identity pinned to the release pipeline)
+model_signing verify ./golden-fixtures \
+  --signature ./golden-fixtures.sig \
+  --identity "release-pipeline@example.com" \
+  --identity-provider "https://accounts.example.com"
+
+# Verify digest-pinned engine image provenance
+cosign verify --certificate-identity-regexp '.*release.*' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  registry.internal/ai/vllm@sha256:REPLACE_WITH_VERIFIED_DIGEST
+```
+
+- Store golden fixtures in a bucket with **S3 Object Lock (compliance retention)**, versioning, and **KMS** encryption. Give probes and CI **read-only** access; only the release pipeline identity can write new fixture versions, through a reviewed promotion.
+- An attacker who can edit the oracle can hide a backdoored or degraded model by regenerating "golden" outputs. Treat fixture changes as production changes with audit logs.
+
+### 2. Benign numerical drift vs covert tampering or precision downgrade
+- **Benign drift** is usually broad and small: many prompts shift slightly, correlated with a known release, batch shape, or SKU.
+- **Tampering** is often **targeted**: specific trigger prompts or topics change a lot while the aggregate eval barely moves, or the change appears on a subset of replicas without a release.
+- **Precision-downgrade attack:** an unapproved `--quantization`, KV-cache dtype, or backend override reduces quality or changes behavior while passing latency checks.
+- **Controls:** per-prompt golden comparisons (not just averages), slice-based evals on sensitive categories ([L31](/lessons/31-evaluation-release-gating-canary-weights), [L32](/lessons/32-offline-online-eval-consistency-llm-judge)), digest verification of weights at load time, and alerting when divergence is concentrated on a few prompts or a few nodes.
+
+### 3. Image provenance, admission & RBAC
+- Pin engine and probe images by digest; verify signatures/provenance at admission ([L14](/lessons/14-ml-inference-training-deploy-hardening)).
+- Restrict who can change serving args and env in prod namespaces via RBAC, and enforce with `ValidatingAdmissionPolicy`:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: inference-numerical-identity-guardrails
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "object.spec.containers.all(c, c.image.contains('@sha256:'))"
+      message: "Engine and probe images must be digest-pinned (@sha256:)."
+    - expression: "object.spec.containers.all(c, !has(c.args) || c.args.all(a, !a.startsWith('--quantization') || a == '--quantization=fp8'))"
+      message: "Only approved quantization modes are allowed in production pools."
+    - expression: "object.spec.containers.all(c, !has(c.args) || c.args.all(a, !a.contains('--attention-backend') || a.contains('fa3') || a.contains('flashinfer')))"
+      message: "Attention backend must be one of the approved, golden-tested backends."
+    - expression: "object.spec.containers.all(c, !has(c.env) || !c.env.exists(e, e.name.startsWith('VLLM_DEBUG') || e.name == 'CUDA_LAUNCH_BLOCKING'))"
+      message: "Debug environment overrides are forbidden in production serving pools."
+```
+
+The allow-lists above are **examples**; generate them from the exact configurations that passed your golden-reference gate, and bind the policy only to production serving namespaces. Note that args passed as two tokens (`--quantization fp8`) need a matching rule, and pods can also be created indirectly by controllers, so pair admission with RBAC.
+
+### 4. Network isolation & tenant privacy for verification traffic
+- Shadow/canary verification may mirror tenant traffic, so keep it **inside the serving trust boundary**: mTLS between gateway, shadow replica, and comparator; NetworkPolicy limiting comparator egress to metrics backends only.
+- **Never write raw tenant prompts, completions, or PII into verification buckets.** Store only prompt hashes, token IDs if policy allows, aggregate KL/max-abs-diff, model/engine digests, and node/GPU IDs.
+- Fleet SDC probes use **synthetic golden prompts only**, so hardware testing never needs customer data.
+- Isolate the deterministic SKU and RL rollout pools like any other tenant tier; verification endpoints and admin routes stay off public ingress.
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+Cross-references: [Lesson 21 — Inference SLOs (TTFT, TPOT, goodput)](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [Lesson 50 — SLOs, error budgets & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub — SLIs, SLOs & SLAs](/sre-slis-slos-slas).
+
+### What an SRE should watch
+
+Correctness failures rarely show up as 5xx. Watch **probe outcomes, divergence distributions, and quarantine behavior**, and page on customer-facing impact or on confirmed corruption, not on every single mismatch. The metric names below are **illustrative custom metrics** emitted by the probe/comparator; adapt them to your telemetry.
+
+```promql
+# 1. Golden-probe mismatch rate (fraction of golden-logprob probes exceeding tolerance)
+sum by (pool) (rate(correctness_golden_probe_mismatch_total[30m]))
+/
+sum by (pool) (rate(correctness_golden_probe_total[30m]))
+
+# 2. Batch-invariance pass rate on the deterministic SKU
+sum(rate(correctness_batch_invariance_pass_total{pool="deterministic"}[1h]))
+/
+sum(rate(correctness_batch_invariance_total{pool="deterministic"}[1h]))
+
+# 3. Shadow canary KL-divergence p99 (candidate vs baseline)
+histogram_quantile(
+  0.99,
+  sum by (candidate_version, le) (rate(correctness_shadow_kl_bucket[15m]))
+)
+
+# 4. SDC quarantine rate (nodes newly quarantined per day) and share of pool quarantined
+sum(increase(sdc_node_quarantine_total[1d]))
+/
+count(kube_node_labels{label_pool=~".*inference.*"})
+
+# 5. Time-to-isolate p90 (seconds from first confirmed mismatch to node cordoned)
+histogram_quantile(
+  0.90,
+  sum by (le) (rate(sdc_time_to_isolate_seconds_bucket[6h]))
+)
+
+# 6. DCGM diag failure rate on quarantined nodes (diagnostic confirmation)
+sum(rate(dcgm_diag_runs_failed_total{trigger="sdc_quarantine"}[1d]))
+/
+sum(rate(dcgm_diag_runs_total{trigger="sdc_quarantine"}[1d]))
+```
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** — calibrate tolerances and targets from your own healthy baselines.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **Deterministic SKU batch-invariance pass rate** | **99.99%** of invariance checks pass over 28d | Reproducibility commitment **only** for the deterministic SKU, scoped to a pinned engine version + GPU generation | Standard pools are intentionally batch-variant; promising bit-exactness there is unsafe |
+| **Confirmed SDC node time-to-isolate** | **< 60 min** p90 from confirmation to cordon | Not directly contractual; covered by availability commitments | Customers see bad outputs, not nodes; commit to response, not to zero hardware defects |
+| **Shadow canary KL p99** | Below the calibrated tolerance band for each release | **Never in SLA** | Internal release-quality signal |
+| **Quarantine share of pool** | **< 2%** of pool quarantined at any time; controller pauses above budget | Covered indirectly by availability SLA | Protects capacity from probe-induced drain storms |
+| **API availability** | Per existing serving SLO (e.g., 99.9%) | Contractual availability with credits | Correctness controls must not themselves reduce availability |
+
+**Safe vs unsafe promises:** Safe: "On the deterministic SKU, with a pinned engine version and GPU generation, identical requests return identical outputs independent of batch size," plus availability. Unsafe: cross-version or cross-generation bit-exactness, bit-exactness on standard pools, or "zero silent data corruption."
+
+### Error-budget burn-rate alerting & toil reduction
+
+```yaml
+# Sloth multi-window burn-rate spec for deterministic-SKU invariance (example)
+version: "prometheus/v1"
+service: "inference-correctness"
+labels:
+  tier: "deterministic-sku"
+slos:
+  - name: "batch-invariance"
+    objective: 99.99
+    description: "99.99% of batch-invariance checks pass on the deterministic SKU"
+    sli:
+      events:
+        error_query: |
+          sum(rate(correctness_batch_invariance_total{pool="deterministic"}[{{.window}}]))
+          - sum(rate(correctness_batch_invariance_pass_total{pool="deterministic"}[{{.window}}]))
+        total_query: |
+          sum(rate(correctness_batch_invariance_total{pool="deterministic"}[{{.window}}]))
+    alerting:
+      name: DeterministicSKUInvarianceBurn
+      page_alert:
+        labels:
+          severity: page
+        annotations:
+          summary: "Deterministic SKU invariance error budget burning fast (check engine flags, backend fallback, node recurrence)"
+          runbook_url: "https://runbooks.internal/ai/correctness-invariance-triage"
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+**Toil & on-call signals:**
+- **Probe-induced drain storms:** alert when the quarantine rate jumps right after a probe or fixture change; the controller should pause automatically at its budget and page a human instead of continuing.
+- **Auto-quarantine, human RMA:** automation may cordon, taint, and run diagnostics; **RMA decisions stay human-in-the-loop**, backed by vendor field diagnostics ([L39](/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma)).
+- **Recurring offenders:** track GPUs that fail, pass diagnostics, and fail again; intermittent SDC needs longer Level 4 runs or vendor tooling.
+- Attach panels for probe mismatch by node, shadow KL by version, and quarantine budget to the correctness runbook so responders separate **release drift vs batch nondeterminism vs hardware SDC** quickly ([L35 — Fleet incident response](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks)).
+
+---
+
+## Interview soundbites
+
+- *"Temperature 0 fixes sampling, not arithmetic. If the reduction order depends on batch size, greedy decoding is still nondeterministic — Thinking Machines saw 80 unique outputs from 1,000 greedy runs."*
+- *"I sell determinism as a SKU, not a fleet-wide flag: batch-invariant kernels buy reproducibility at a throughput cost, so evals, audits, and RL rollouts pay for it while the standard pool stays tolerance-checked."*
+- *"Bit-identical weights don't guarantee bit-identical logprobs. Train-vs-inference kernel and precision differences quietly turn on-policy RL off-policy."*
+- *"ECC tells you the bits in memory were stored correctly; it doesn't tell you the Tensor Core multiplied them correctly. SDC detection needs computation-level golden probes."*
+- *"A correctness probe is production automation with a blast radius: require recurrence, confirm offline, cap quarantines, and never let a bad fixture drain the fleet."*
+- *"The golden reference is a trust anchor. If an attacker can rewrite the oracle, every correctness check becomes a rubber stamp — so sign it, lock it, and make it read-only to probes."*
+
+---
+
+## Watch (talks & demos)
+
+### 1. [vLLM Office Hours #39] Intro to batch invariant in vLLM — January 8, 2026 (Red Hat)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/sDLR9DvEFq4" title="[vLLM Office Hours #39] Intro to batch invariant in vLLM - January 8, 2026" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Official vLLM community walkthrough of batch-invariant mode, the feature you would enable on a deterministic SKU and validate in CI.
+
+### 2. AI Hardware Reliability at Scale | Sriram Sankar & Harish Dixit (@Scale)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/4EZhnYwcPwQ" title="AI Hardware Reliability at Scale | Sriram Sankar & Harish Dixit" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Meta's fleet view of AI hardware reliability and silent data corruption detection, useful for framing SDC as a fleet control-plane problem rather than a single-GPU bug.
+
+### 3. Silent Errors in Large-Scale LLM training by Cyril Meurillon & Devin O'Kelley (@Scale)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/mP9jW5YWNWc" title="Silent Errors in Large-Scale LLM training by Cyril Meurillon & Devin O'Kelley" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Focuses on silent errors in large-scale LLM training, which connects directly to RL/training divergence and the need for online detection plus offline confirmation.
+
+---
+
+## References
+
+- [wafer-ai/gpu-perf-engineering-resources — Correctness and verification](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Compute Sanitizer, bit-accurate Tensor Core modeling, kernel equivalence checking, and checker adequacy.
+- [Thinking Machines Lab — Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/) — Batch invariance, batch-invariant RMSNorm/matmul/attention, 80 unique completions out of 1,000, and true on-policy RL.
+- [vLLM — Batch Invariance](https://docs.vllm.ai/en/latest/features/batch_invariance/) — `VLLM_BATCH_INVARIANT=1`, beta status, fixed-order TP reductions, FP32 logprobs.
+- [SGLang — Deterministic Inference](https://docs.sglang.ai/advanced_features/deterministic_inference.html) — `--enable-deterministic-inference`, supported backends, `sampling_seed`, and `sglang.test.test_deterministic`.
+- [Meta — How Meta keeps its AI hardware reliable (2025)](https://engineering.fb.com/2025/07/22/data-infrastructure/how-meta-keeps-its-ai-hardware-reliable/) — SDC rate context, Fleetscanner, Ripple, Hardware Sentinel, training and inference impact.
+- [Meta — Detecting silent errors in the wild (2022)](https://engineering.fb.com/2022/03/17/production-engineering/silent-errors/) — Opportunistic vs in-production ripple testing tradeoffs.
+- [Google — Cores that don't count (HotOS 2021)](https://research.google/pubs/cores-that-dont-count/) — Mercurial cores and silent computational errors.
+- [AEGIS — Safeguarding LLM Training at Scale: Online SDC Detection and Insights from 35 Million GPU Hours (OSDI '26)](https://www.usenix.org/conference/osdi26/presentation/lei) — Two-stage sensing/verification and fleet SDC observations.
+- [NVIDIA DCGM Diagnostics](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/dcgm-diagnostics.html) — Run levels r1–r4 and included tests.
+- [Sigstore model-transparency / model_signing](https://github.com/sigstore/model-transparency) — Signing and verifying directory-shaped model and fixture artifacts.
+- Related lessons: [L13 — Weights & checkpoint hardening](/lessons/13-ml-weights-checkpoint-hardening), [L14 — Deploy hardening](/lessons/14-ml-inference-training-deploy-hardening), [L21 — Inference SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L23 — GPU observability](/lessons/23-gpu-observability-dcgm-nccl-roofline), [L29 — Training reliability](/lessons/29-training-reliability-checkpoint-elastic), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L73 — Quantized serving](/lessons/73-quantized-speculative-serving-platform), [L80 — Post-training & RL infrastructure](/lessons/80-post-training-rl-infrastructure-scale), [L84 — Compilation & CUDA Graphs](/lessons/84-inference-compilation-cudagraphs-kernel-caches), [L85 — Production GPU profiling](/lessons/85-gpu-profiling-telemetry-perf-regression-fleet), [L86 — Wide-EP MoE serving](/lessons/86-wide-ep-moe-serving-deepep-eplb-afd), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. Why can **temperature=0** still produce different completions for the same prompt, and which kernel patterns make reduction order depend on batch size?
+2. When would you offer a **deterministic SKU** instead of enabling batch-invariant kernels fleet-wide, and what exactly is safe to promise contractually?
+3. Why can RL rollouts and the trainer disagree on logprobs even when checkpoint hashes are **bit-identical**, and which signals catch it early?
+4. Why do **ECC, row remapping, and Xid** fail to catch Tensor Core / ALU silent data corruption, and how do golden-logprob probes plus offline DCGM diagnostics complement each other?
+5. How do you stop a **faulty probe** from causing a fleet drain storm, and how do you protect the **golden reference** from being poisoned?
