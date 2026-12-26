@@ -1,0 +1,446 @@
+# Lesson 88 — Multi-tenant inference fairness, priority scheduling, flow control & SLO-aware load shedding at fleet scale
+
+*Track: AI/ML platform (advanced — multi-tenant fairness, Gateway API Inference Extension flow control, VTC & SLO-aware shedding)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 4: Fairness in Serving Large Language Models; Section 5: Gateway API Inference Extension, llm-d, Clockwork; Start here: Etalon)*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI platform interviewer asks *"400 internal teams and three external API tiers share a 4,000-GPU inference fleet. Static RPM/TPM rate limits aren't working: one tenant sends 64K-context + 4K-output reasoning bursts and pushes interactive chat p99 TTFT from 350 ms to 8 s, while idle GPU capacity goes unused off-peak because hard quotas block bursting. How do you design multi-tenant fairness, priority scheduling, admission control, and SLO-aware load shedding across the fleet?"*, they are testing four architectural instincts:
+
+- **Why RPM and naive TPM fail for LLMs:** In traditional RPC microservices, request cost is roughly uniform and known up front. In autoregressive LLM serving, **output length is unknown at admission**, prefill is compute-bound while decode is HBM-bandwidth-bound, and **KV-cache occupancy is memory × time**. Two tenants sending the exact same 10 RPM can differ by **40× in weighted token cost** and **100×+ in KV-block-seconds**.
+- **Work-conserving fairness vs hard quotas (VTC):** Hard per-tenant rate limits waste expensive GPUs during troughs and still fail to protect interactive traffic when bursts align. The **Virtual Token Counter (VTC)** scheduler (Sheng et al., OSDI '24) achieves **work-conserving weighted fair sharing** under continuous batching: idle capacity is freely absorbed by whoever needs it, while backlogged tenants stay within a proven **2× service difference bound** using weighted token accounting (`w_p * n_p + w_q * n_q`).
+- **Two-level scheduling separation (EPP Flow Control vs Engine Scheduler):** You cannot solve fleet-wide fairness purely inside one vLLM pod, nor can you solve iteration-level batching at an L7 load balancer. **Gateway API Inference Extension** splits the job cleanly: the **Endpoint Picker (EPP)** owns pool-wide priority queues (`Critical` / `Standard` / `Sheddable` via `InferenceObjective`), fair-share dispatch, and early load shedding based on live replica saturation; the **engine** (vLLM / SGLang) owns shallow continuous batching, chunked prefill, and KV-block management.
+- **Goodput preservation under overload (Etalon):** Under FCFS overload, queueing every request past its TTFT SLO drives **SLO-attainment goodput to zero** while burning 100% GPU utilization on "zombie" requests whose callers already timed out. Early, priority-aware load shedding (`429 Too Many Requests` + `Retry-After` + jitter before prefill) and client-cancellation propagation keep goodput near peak during storms.
+
+---
+
+## Core diagram
+
+![Multi-tenant inference fairness, priority flow control and SLO-aware load shedding](/multi-tenant-inference-fairness-flow-control.png)
+
+*How to read the diagram (left to right, then bottom):* Untrusted traffic hits the **Edge Gateway** (Stage 1), where client priority headers are stripped, tenant identity and priority band are derived from signed JWT/SPIFFE claims, anti-sponge caps and `cache_salt` are injected, and weighted token cost is metered. **EPP Flow Control** (Stage 2) holds requests in priority-banded queues (`Critical`, `Standard`, `Sheddable`), dispatches work-conservingly via VTC/DRR, and sheds lowest-priority traffic first when replica KV or queue saturation crosses watermarks. **InferencePool Replicas** (Stage 3) keep waiting queues shallow so EPP stays authoritative, running continuous batching with chunked prefill and KV preemption shields. **Security & Policy** (Stage 4) locks down admission (`ValidatingAdmissionPolicy` / RBAC), signed weights/images, and network isolation, while the **SRE Control Plane** (Stage 5) tracks per-tier goodput, Jain's fairness index, shedding vs 5xx, and Sloth burn-rate alerts.
+
+```mermaid
+flowchart LR
+    subgraph Edge["1. Edge Gateway & Identity"]
+        AUTH["AuthN / JWT / SPIFFE<br/>Strip x-inference-*<br/>Derive tenant + tier"]
+        GUARD["Anti-Sponge & Deadlines<br/>max_prompt / max_tokens<br/>cache_salt + deadline"]
+        METER["Weighted Token Meter<br/>Cost = wp*in + wq*out<br/>Cancel -> abort prefill"]
+    end
+
+    subgraph EPP["2. Gateway API Inference Extension (EPP)"]
+        CRIT["Critical Band<br/>priority >= 100"]
+        STD["Standard Band<br/>priority 0..99"]
+        SHED["Sheddable Band<br/>priority < 0 (shed first)"]
+        VTC["VTC / DRR Dispatcher<br/>Work-conserving fair share<br/>Lift-to-min on arrival"]
+        GATE["Saturation Gate<br/>KV > 85% or Queue > cap<br/>429 + Retry-After"]
+    end
+
+    subgraph Pool["3. InferencePool Replicas"]
+        SHALLOW["Shallow Engine Queue<br/>No double-queueing"]
+        BATCH["Continuous Batching<br/>Chunked prefill + prefix routing"]
+        KV["KV-Cache Watermarks<br/>Preemption shield + RO weights"]
+    end
+
+    subgraph SecSRE["4. Security & SRE Control Plane"]
+        VAP["VAP / RBAC + Supply Chain<br/>Signed weights & images"]
+        SRE["SRE SLIs & Burn Alerts<br/>Tier goodput, Jain index<br/>Shed rate & preemptions"]
+    end
+
+    AUTH --> GUARD --> METER
+    AUTH -->|"verified tier"| CRIT
+    AUTH -->|"verified tier"| STD
+    AUTH -->|"verified tier"| SHED
+    CRIT --> VTC
+    STD --> VTC
+    SHED --> VTC
+    METER -->|"token cost"| VTC
+    VTC --> GATE
+    GATE -->|"dispatch"| SHALLOW
+    SHALLOW --> BATCH --> KV
+    KV -.->|"KV / queue metrics"| GATE
+    VAP -.->|"enforce"| Pool
+    GATE -.-> SRE
+    KV -.-> SRE
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Worked arithmetic: why RPM and raw TPM lie
+
+Consider two tenants sharing an 8×H100 pool running a 70B FP8 model, both capped at **10 RPM**:
+
+| Workload | Prompt tokens (`n_p`) | Output tokens (`n_q`) | Weighted cost (`1*n_p + 2*n_q`) | Decode duration @ 40 tok/s | Relative KV-block-seconds |
+|---|---:|---:|---:|---:|---:|
+| **Tenant A — Interactive chat** | 512 | 128 | **768** | 3.2 s | **1×** (baseline) |
+| **Tenant B — Agentic RAG / CoT** | 32,768 | 2,048 | **36,864 (48×)** | 51.2 s | **>100×** |
+
+- **RPM treats Tenant A and Tenant B identically.** Tenant B saturates the KV cache and blocks Tenant A's TTFT from 350 ms to >8 s while staying "under quota."
+- **Raw TPM still misprices decode.** One output token consumes a full weight-read pass across HBM bandwidth plus holds the entire prompt's KV cache resident for another decode step. VTC's default **1:2 input-to-output weight ratio** (`w_p = 1, w_q = 2`; tunable per hardware/model roofline — e.g. 1:3 to 1:5 on HBM-constrained decode pools) aligns accounting with real GPU cost.
+
+### 2. How Virtual Token Counter (VTC) works — and the lift-to-min invariant
+
+VTC tracks a virtual service counter `v_i` for each active tenant `i`:
+
+1. **Continuous accounting:** On every scheduling step, when tenant `i` processes `Δn_p` prefill tokens and `Δn_q` decode tokens, update:
+   - `v_i ← v_i + w_p * Δn_p + w_q * Δn_q`
+2. **Dispatch rule:** When capacity opens (batch slots and KV headroom available), dispatch the next waiting request from the backlogged tenant with the **smallest** `v_i` (weighted by tenant share `W_i` as `v_i / W_i` for tiered subscriptions).
+3. **Lift-to-min on arrival (critical invariant):** When a previously idle tenant `k` arrives with a new request, lift its counter before enqueueing:
+   - `v_k ← max(v_k, min_{j ∈ active} v_j)`
+   - *Why this matters:* Without lift-to-min, a tenant idle for 2 hours would return with `v_k = 0` while active tenants sit at `v_j = 10^7`, letting the returning tenant monopolize the entire cluster for minutes and starve everyone else. With lift-to-min, returning tenants immediately join at the head of the active frontier without stockpiling infinite debt.
+4. **Continuous-batching caveat:** Once a request enters decode, VTC does not abruptly kill it mid-sentence. Instead, **chunked prefill** (`--max-num-batched-tokens`, [L83](/lessons/83-long-context-reasoning-model-serving)) prevents a single 32K prompt from stalling decode iterations, while **KV watermark headroom** reserves room so active decode sequences do not trigger cascading KV preemptions.
+
+### 3. The double-queueing anti-pattern (EPP vs vLLM)
+
+A common production mistake is enabling EPP priority queues while leaving vLLM's internal waiting queue unbounded:
+- If EPP forwards 200 requests per replica into vLLM's FIFO waiting queue, EPP thinks the requests are "in flight" and loses the ability to reorder a newly arrived `Critical` request ahead of 150 queued `Sheddable` requests sitting inside vLLM!
+- **Operator rule:** Keep each engine replica's internal waiting queue **shallow** (just enough to hide the 1–3 ms EPP-to-pod dispatch RTT, e.g., 2–4 waiting requests or KV saturation watermark at **80–85%**). Hold excess backlog inside **EPP's priority + fair-share queues** where priority reordering, VTC dispatch, and early 429 shedding remain instant.
+
+### 4. Goodput cliffs, zombie requests & deadline propagation
+
+- **Etalon goodput** counts only requests that finish **within both TTFT and TPOT SLOs**. Under FCFS overload, if arrival rate exceeds capacity by 20%, queue wait grows past the TTFT SLO for *every* request — GPU utilization stays at 100% while **goodput collapses to 0%**.
+- **Shed early, never mid-decode:** Rejecting a `Sheddable` request at EPP costs < 1 ms of CPU. Accepting it, running a 16K prefill, and then preempting or timing out wastes billions of FLOPs and KV blocks.
+- **Propagate cancellations end-to-end:** Configure Envoy/Gateway to forward client disconnects (HTTP/2 `RST_STREAM` / TCP close) and `x-request-deadline` to EPP and vLLM so aborted requests immediately drop out of the waiting queue or free KV blocks instead of running to completion as zombies.
+
+### 5. Prefix-cache affinity vs fairness tension
+
+Prefix-aware routing ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)) wants to send every request with the same system prompt to the **same** hot replica. Under bursty multi-tenant load, that hot replica saturates while sibling replicas sit at 30% KV usage.
+- **Fix:** EPP's composite scorer must **decay prefix affinity weight sharply once a replica crosses its queue or KV saturation threshold**, spilling overflow to cold replicas rather than violating `Critical` TTFT SLOs for a prefix hit.
+
+---
+
+## Concrete commands & config
+
+### 1. Gateway API Inference Extension: `InferencePool` + tiered `InferenceObjective`
+
+```yaml
+# 1. InferencePool (GA v1) — shared model-serving pool managed by platform team
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: llama-70b-fp8-pool
+  namespace: ai-serving
+spec:
+  targetPorts:
+    - number: 8000
+  selector:
+    matchLabels:
+      app: vllm-llama-70b-fp8
+      pool: shared-interactive
+  endpointPickerRef:
+    name: llama-70b-fp8-epp
+    port:
+      number: 9002
+---
+# 2. InferenceObjective (v1alpha2) — three priority bands on the same pool
+#    Positive priority = higher criticality; negative = sheddable under saturation.
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceObjective
+metadata:
+  name: critical-interactive
+  namespace: ai-serving
+spec:
+  priority: 100
+  poolRef:
+    group: inference.networking.k8s.io
+    kind: InferencePool
+    name: llama-70b-fp8-pool
+---
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceObjective
+metadata:
+  name: standard-api
+  namespace: ai-serving
+spec:
+  priority: 10
+  poolRef:
+    group: inference.networking.k8s.io
+    kind: InferencePool
+    name: llama-70b-fp8-pool
+---
+apiVersion: inference.networking.x-k8s.io/v1alpha2
+kind: InferenceObjective
+metadata:
+  name: sheddable-eval-batch
+  namespace: ai-serving
+spec:
+  priority: -10
+  poolRef:
+    group: inference.networking.k8s.io
+    kind: InferencePool
+    name: llama-70b-fp8-pool
+```
+
+### 2. EPP saturation & flow-control tuning (illustrative `EndpointPickerConfig`)
+
+```yaml
+apiVersion: inference.networking.x-k8s.io/v1alpha1
+kind: EndpointPickerConfig
+plugins:
+  - type: saturation-detector
+    name: pool-saturation
+    parameters:
+      queueDepthThreshold: 4          # Keep engine waiting queue shallow (no double-queueing)
+      kvCacheUtilThreshold: 0.85      # Begin shedding Sheddable before KV preemptions spike
+      metricsStalenessThreshold: 200ms
+  - type: prefix-cache-scorer
+    name: prefix-scorer
+    parameters:
+      hashBlockSize: 64
+      maxPrefixBlocksToMatch: 256
+  - type: queue-scorer
+    name: queue-scorer
+  - type: kv-cache-utilization-scorer
+    name: kv-scorer
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: queue-scorer
+        weight: 3                     # Outweighs prefix affinity under load to stop hot-spotting
+      - pluginRef: kv-scorer
+        weight: 3
+      - pluginRef: prefix-scorer
+        weight: 2
+```
+
+### 3. Edge Envoy header sanitization (prevent priority spoofing)
+
+```yaml
+# Strip untrusted client headers at the edge; inject verified tenant + objective from JWT/ext_authz
+request_headers_to_remove:
+  - "x-inference-objective"
+  - "x-tenant-id"
+  - "x-vllm-cache-salt"
+  - "x-request-priority"
+# ext_authz / Lua filter populates verified headers after JWT/SPIFFE validation:
+#   x-tenant-id: <jwt.sub_org>
+#   x-inference-objective: <tier_map[jwt.plan]>   # critical-interactive | standard-api | sheddable-eval-batch
+#   x-vllm-cache-salt: <hmac_sha256(cluster_secret, tenant_id)>
+```
+
+### 4. Live operator diagnostics & VTC check
+
+```bash
+# 1. Inspect InferencePool & InferenceObjective priority tiers
+kubectl -n ai-serving get inferencepool,inferenceobjective -o wide
+
+# 2. Check for double-queueing: vLLM waiting queue should stay shallow (<= 4) while EPP absorbs backlog
+kubectl -n ai-serving exec deploy/vllm-llama-70b-fp8 -- \
+  curl -s localhost:8000/metrics | grep -E 'vllm:(num_requests_waiting|num_requests_running|kv_cache_usage_perc|num_preemptions_total)'
+
+# 3. Verify ValidatingAdmissionPolicy is active and blocking unauthorized Critical objectives
+kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding | grep inference-objective
+```
+
+---
+
+## Failures & fixes
+
+| Symptom | Likely cause | Check | Fix |
+|---|---|---|---|
+| `Critical` chat p99 TTFT spikes to 6–10 s during batch bursts even with priority bands configured | **Double-queueing:** EPP keeps forwarding into deep vLLM FIFO waiting queues (`waiting > 30`), losing priority control | Compare `vllm:num_requests_waiting` vs EPP queue depth | Lower EPP `queueDepthThreshold` (e.g., 2–4) and `kvCacheUtilThreshold` (0.85) so backlog stays in EPP priority queues |
+| GPU utilization is 100%, zero 5xx, yet user-visible SLO goodput drops to < 20% | **Goodput cliff + zombie requests:** FCFS queue wait exceeds TTFT SLO and client timeouts aren't aborting in-flight prefills | Ratio of requests finishing after TTFT SLO; client disconnect vs vLLM abort counters | Enable early load shedding at EPP (`Sheddable` first), propagate HTTP/2 `RST_STREAM` + deadlines to vLLM |
+| Returning tenant freezes active tenants for 60 s after being idle | Naive token counter without **lift-to-min** lets idle tenants accumulate infinite credit | Per-tenant virtual counter spread (`max(v_i) - min(v_i)`) in scheduler logs | Enforce `v_k ← max(v_k, min_{j ∈ active} v_j)` on arrival of idle tenants |
+| Free-tier tenant gets `Critical` latency and bypasses shedding | **Priority header spoofing:** client sends `x-inference-objective: critical-interactive` directly through gateway | Gateway access logs comparing JWT plan vs `x-inference-objective` header | Strip all `x-inference-*`, `x-tenant-*`, and `x-vllm-cache-salt` at edge; derive exclusively from verified identity |
+| Single replica hits 98% KV usage and preempts while other replicas sit at 40% | **Prefix-affinity hot-spotting:** prefix scorer weight dominates queue/KV scorers | Per-pod `vllm:kv_cache_usage_perc` variance and EPP scorer breakdown | Increase queue/KV scorer weights relative to prefix scorer and cap per-pod in-flight load |
+| 429 load shedding triggers a 5× traffic spike and crashes the gateway | **Retry storm:** clients immediately retry 429s in tight loops without backoff | Gateway RPS vs 429 rate; absence of `Retry-After` header | Return `Retry-After` with randomized jitter; enforce client SDK exponential backoff + circuit breaker; shed at edge if gateway CPU > 75% |
+| Short 256-token `Critical` requests stall behind 64K-context `Standard` prefills | Chunked prefill disabled or `--max-num-batched-tokens` too large; no length-pool separation | Inter-token latency (ITL) spikes aligned with large prefill arrivals | Enable chunked prefill with bounded token budget (e.g., 4096–8192) and route >32K prompts to a dedicated long-context pool ([L83](/lessons/83-long-context-reasoning-model-serving)) |
+| Unbounded `max_tokens=32768` requests trigger premature shedding | Scheduler reserves worst-case KV blocks or long decode loops hog slots (sponge attack) | Distribution of requested `max_tokens` vs actual output tokens | Enforce per-tier `max_prompt_tokens` and `max_completion_tokens` at edge; charge VTC on actual weighted tokens + active KV duration |
+
+---
+
+## Security & hardening
+
+> **The short version.** A multi-tenant fair-sharing pool puts competing tenants on the **same GPUs, weights, and KV allocator**. Fairness is a **security boundary** as much as a performance feature: if a tenant can spoof its priority tier, mint its own `Critical` `InferenceObjective`, launch an economic sponge DoS, poison shared weights/images, or probe another tenant's prefix cache, your isolation collapses.
+
+### Threat table
+
+| Asset | Attack path | Control (this lesson) |
+|---|---|---|
+| **Priority & quota integrity** | Client injects `x-inference-objective: critical-interactive` or forges `x-tenant-id` to hijack `Critical` capacity | Edge proxy strips all client-supplied `x-inference-*` / `x-tenant-*` headers; `ext_authz` injects verified claims from signed JWT or SPIFFE SVID ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)) |
+| **Control-plane admission** | App team creates an `InferenceObjective` with `priority: 1000` in a tenant namespace to starve peers | RBAC restricts `InferenceObjective` write access to platform GitOps; Kubernetes `ValidatingAdmissionPolicy` enforces namespace + priority ceilings |
+| **Availability (economic / sponge DoS)** | Adversarial prompts force maximal decode (`max_tokens=32768`, repetition triggers) or cache-busting 128K prefills to exhaust HBM/KV | Per-tier prompt/output caps at edge, VTC weighted token accounting (1:2+ decode penalty), per-tenant concurrency caps, and deadline-based aborts |
+| **Model weights & container images** | Unverified or tampered weights/checkpoint or mutated container image deployed into a shared multi-tenant pool, compromising all tenants simultaneously | Digest-pinned engine images verified with Cosign + SLSA provenance; `safetensors`-only weights signed via `model_signing` in Object Lock + KMS read-only buckets; no `--trust-remote-code` ([L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening), [L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate)) |
+| **Cross-tenant KV prefix cache** | Tenant A probes TTFT differences to infer Tenant B's cached system prompts or documents (timing side channel) | Gateway injects HMAC-derived per-tenant `cache_salt` and strips client-supplied salt ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)) |
+| **EPP control & telemetry plane** | Compromised tenant pod scrapes EPP/vLLM `/metrics` (leaking tenant/model labels) or talks directly to vLLM port 8000 bypassing EPP flow control | Default-deny `NetworkPolicy`: vLLM port 8000 accepts traffic **only** from the Envoy/Gateway + EPP pods; `/metrics` restricted to Prometheus scraper identity; Secrets mounted read-only via short-lived workload identity |
+
+### Kubernetes `ValidatingAdmissionPolicy`: guard `InferenceObjective` priority & pool binding
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: inference-objective-priority-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["inference.networking.x-k8s.io"]
+        apiVersions: ["v1alpha2"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["inferenceobjectives"]
+  validations:
+    - expression: "object.metadata.namespace == 'ai-serving'"
+      message: "InferenceObjective resources may only be created in the platform-owned ai-serving namespace."
+    - expression: "!has(object.spec.priority) || object.spec.priority <= 100"
+      message: "Priority above 100 is reserved; use standard bands (Critical=100, Standard=10, Sheddable=-10)."
+    - expression: "has(object.spec.poolRef) && object.spec.poolRef.name.matches('^[a-z0-9-]+-pool$')"
+      message: "InferenceObjective must reference a platform-managed InferencePool."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: inference-objective-priority-guard-binding
+spec:
+  policyName: inference-objective-priority-guard
+  validationActions: ["Deny"]
+```
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+For multi-tenant fairness and flow control, **average pool latency hides starvation**. Watch **per-priority-tier goodput**, **early shedding vs engine 5xx**, **KV preemptions**, **zombie GPU waste**, and **cross-tenant fairness among backlogged clients**. Cross-reference [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub](/sre-slis-slos-slas).
+
+*(Metric names prefixed with `epp_` / `inference_` below are illustrative gateway/EPP telemetry names; pair them with standard `vllm:*` engine metrics.)*
+
+```promql
+# 1. SLO-attainment goodput by priority tier (requests meeting BOTH TTFT and TPOT targets)
+sum by (priority_tier) (rate(inference_requests_slo_met_total[5m]))
+/
+sum by (priority_tier) (rate(inference_requests_total[5m]))
+
+# 2. Critical-tier p99 TTFT (must stay flat even while Sheddable traffic is being dropped)
+histogram_quantile(
+  0.99,
+  sum by (le) (rate(inference_request_ttft_seconds_bucket{priority_tier="critical"}[5m]))
+)
+
+# 3. Early load-shedding rate by priority tier (healthy 429s at EPP vs unhealthy 5xx at engine)
+sum by (priority_tier) (rate(epp_requests_shed_total[5m]))
+/
+sum by (priority_tier) (rate(epp_requests_received_total[5m]))
+
+# 4. KV-cache preemption rate (leading indicator that saturation thresholds are too loose)
+sum by (pool) (rate(vllm:num_preemptions_total[5m]))
+
+# 5. Zombie / client-aborted GPU waste ratio (requests cancelled before first token or mid-decode)
+sum by (pool) (rate(inference_requests_client_aborted_total[5m]))
+/
+sum by (pool) (rate(inference_requests_admitted_total[5m]))
+
+# 6. Cross-tenant fairness ratio (max-to-min weighted token service among currently backlogged tenants)
+max(rate(epp_tenant_weighted_tokens_served_total{backlogged="true"}[5m]))
+/
+clamp_min(min(rate(epp_tenant_weighted_tokens_served_total{backlogged="true"}[5m])), 1)
+```
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** — calibrate to your model size, GPU SKU, and contracted traffic envelopes.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **`Critical` tier availability & goodput** | **99.9%** availability; **99.5%** of requests meet TTFT < 500 ms & TPOT < 40 ms over 28d | **99.9%** monthly availability with service credits, **scoped to contracted weighted-TPM envelope** | Contractual SLAs must bound burst volume; unbounded bursts cannot carry financial credits |
+| **`Standard` tier goodput** | **99.0%** meet TTFT < 1.5 s & TPOT < 60 ms over 28d | Best-effort latency target; availability SLA **99.5%** | Gives the platform room to absorb regional failover or noisy-neighbor spikes |
+| **`Sheddable` tier shed rate** | **< 10%** shed over 28d (shedding expected during peak surges) | **No latency or zero-shedding SLA** (async / retryable contract only) | Sheddable traffic is the fleet's shock absorber; promising zero 429s breaks overload protection |
+| **Backlogged tenant fairness ratio** | **≤ 2.0×** max-to-min weighted service ratio (VTC theoretical bound) | **Never in SLA** | Internal scheduler health metric; varies briefly on short bursts |
+| **KV-cache preemption rate** | **< 0.5%** of admitted requests | **Never in SLA** | Internal capacity/watermark tuning signal |
+
+**Safe vs unsafe promises:**
+- **Safe:** "For `Critical` requests within your contracted weighted-token envelope and prompt/output bounds, 99.9% availability and p95/p99 TTFT targets."
+- **Unsafe:** Promising zero 429s on `Sheddable` tiers, promising flat TTFT under unbounded 128K-context bursts, or putting internal fairness/preemption metrics into a credit-bearing SLA.
+
+### Error-budget burn-rate alerting & toil reduction
+
+```yaml
+# Sloth multi-window burn-rate spec for Critical-tier SLO-attainment goodput (example)
+version: "prometheus/v1"
+service: "inference-fairness-gateway"
+labels:
+  tier: "critical-interactive"
+slos:
+  - name: "critical-goodput"
+    objective: 99.5
+    description: "99.5% of Critical-tier inference requests meet TTFT and TPOT SLOs"
+    sli:
+      events:
+        error_query: |
+          sum(rate(inference_requests_total{priority_tier="critical"}[{{.window}}]))
+          - sum(rate(inference_requests_slo_met_total{priority_tier="critical"}[{{.window}}]))
+        total_query: |
+          sum(rate(inference_requests_total{priority_tier="critical"}[{{.window}}]))
+    alerting:
+      name: CriticalInferenceGoodputBurn
+      page_alert:
+        labels:
+          severity: page
+        annotations:
+          summary: "Critical inference goodput burning fast (check double-queueing, KV watermarks, noisy neighbor, or shed failure)"
+          runbook_url: "https://runbooks.internal/ai/inference-fairness-shedding-triage"
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+**Toil & on-call signals:**
+- **Never page on normal `Sheddable` shedding:** Shedding `Sheddable` traffic during a 10-minute peak is the control plane *working as designed*. Track it in dashboards and capacity-planning tickets, not pagers.
+- **Page on premature or inverted shedding:** Alert if `Critical` requests are being shed while `Sheddable` requests are still being admitted, or if shedding triggers while pool KV utilization is < 70% (misconfigured threshold or hot-spotting).
+- **Automate noisy-neighbor containment:** Pair per-tenant weighted-token dashboards with automated temporary throttling on anomalous sponge patterns so on-call engineers don't manually hunt down offending API keys ([L35 — Fleet incident response](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks)).
+
+---
+
+## Interview soundbites
+
+- *"RPM and raw TPM lie for LLMs because output length is unknown at admission and decode costs HBM bandwidth plus KV-block-seconds — two 10 RPM tenants can differ by 48× in weighted token cost."*
+- *"Hard quotas waste idle GPUs and still fail under synchronized bursts. Virtual Token Counter (VTC) gives us work-conserving fairness with a 2× service bound — and lift-to-min stops returning idle tenants from starving active ones."*
+- *"Never double-queue: keep vLLM's internal waiting queue shallow and hold backlog in EPP's priority queues so `Critical` requests can always jump ahead of `Sheddable` ones."*
+- *"Under FCFS overload, 100% GPU utilization can mean 0% Etalon goodput. Shed `Sheddable` traffic early at the gateway before prefill, return `Retry-After` with jitter, and propagate client cancellations so zombies don't burn GPUs."*
+- *"Fairness is a security boundary: strip client priority headers at the edge, lock down `InferenceObjective` with RBAC + ValidatingAdmissionPolicy, inject per-tenant `cache_salt`, and serve only signed weights and digest-pinned images."*
+- *"I never promise zero 429s on `Sheddable` traffic — `Sheddable` is our fleet's shock absorber so `Critical` interactive chat stays flat through traffic storms."*
+
+---
+
+## Watch (talks & demos)
+
+### 1. OSDI '24 — Fairness in Serving Large Language Models (Ying Sheng, UC Berkeley / Stanford)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/-i5DlYMZjo8" title="OSDI '24 - Fairness in Serving Large Language Models" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* The original OSDI '24 presentation of Virtual Token Counter (VTC), walking through why LLM cost functions require weighted input/output accounting, lift-to-min, and continuous-batching fairness proofs.
+
+### 2. Keynote: LLM-Aware Load Balancing in Kubernetes — A New Era of Efficiency (Clayton Coleman & Jiaxin Shan, KubeCon)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/BBqDpqATcI0" title="Keynote: LLM-Aware Load Balancing in Kubernetes: A New Era of Efficiency" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Clear architectural motivation for Gateway API Inference Extension (`InferencePool`, EPP, KV-aware routing, and priority-aware load shedding) over traditional L7 Kubernetes Services.
+
+### 3. Route, Serve, Adapt, Repeat: Adaptive Routing for AI Inference Workloads (Nir Rozenbaum & Kellen Swain, KubeCon)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/DxWAsFl9EAA" title="Route, Serve, Adapt, Repeat: Adaptive Routing for AI Inference Workloads" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Practical deep dive into EPP scoring plugins, balancing prefix-cache affinity against queue/KV saturation, and adapting routing policies under multi-tenant bursts.
+
+---
+
+## References
+
+- [Fairness in Serving Large Language Models (Sheng et al., OSDI '24)](https://www.usenix.org/conference/osdi24/presentation/sheng) — Virtual Token Counter (VTC), weighted input/output token cost, lift-to-min invariant, and 2× service-difference upper bound.
+- [Kubernetes Gateway API Inference Extension](https://gateway-api-inference-extension.sigs.k8s.io/) — `InferencePool` (GA v1), `InferenceObjective` priority bands, Endpoint Picker (EPP), and saturation-based flow control.
+- [llm-d — Distributed LLM Inference on Kubernetes](https://github.com/llm-d/llm-d) — Prefix-cache-aware routing, composite scorers, and disaggregated serving on Kubernetes.
+- [Etalon (Agrawal et al.)](https://arxiv.org/html/2407.07000) — TTFT, TPOT, and SLO-attainment goodput definitions for generative-model serving.
+- [Clockwork (Gujarati et al., OSDI '20)](https://www.usenix.org/conference/osdi20/presentation/gujarati) — Predictable model serving via centralized admission and fine-grained scheduling.
+- [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Curated inference performance engineering bibliography (Sections 4 & 5).
+- Related lessons: [L13 — Weights & checkpoint hardening](/lessons/13-ml-weights-checkpoint-hardening), [L14 — Deploy hardening](/lessons/14-ml-inference-training-deploy-hardening), [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L24 — Multi-cluster inference routing](/lessons/24-multi-cluster-inference-routing-capacity), [L25 — Multi-tenant GPU isolation & quota economics](/lessons/25-multi-tenant-gpu-isolation-quota-economics), [L35 — Fleet incident response](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks), [L48 — Workload identity, secrets & PKI](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L72 — KV-cache tiering & prefix routing](/lessons/72-kv-cache-tiering-prefix-aware-routing), [L74 — Multi-LoRA serving](/lessons/74-multi-lora-adapter-serving-platform), [L81 — Batch & offline inference](/lessons/81-batch-offline-inference-platforms-scale), [L83 — Long-context & reasoning serving](/lessons/83-long-context-reasoning-model-serving), [L87 — Inference correctness & SDC](/lessons/87-inference-correctness-batch-invariance-sdc), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. Why do **RPM and raw TPM** fail to prevent noisy-neighbor latency spikes in LLM serving, and how does VTC's weighted cost (`w_p * n_p + w_q * n_q`) fix it?
+2. What happens in a naive virtual token scheduler if you omit **lift-to-min** when an idle tenant returns?
+3. What is the **double-queueing anti-pattern** between EPP and vLLM, and how do you tune saturation watermarks to avoid it?
+4. Why can 100% GPU utilization produce **0% Etalon goodput** under FCFS overload, and how do early shedding + deadline propagation restore goodput?
+5. How do you stop a tenant from **spoofing `Critical` priority** at the gateway or via Kubernetes API admission, and why does a shared fair-sharing pool still require per-tenant `cache_salt` and signed weights?
