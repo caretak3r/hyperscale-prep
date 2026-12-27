@@ -1,0 +1,432 @@
+# Lesson 89 — Model weight distribution & inference cold-start engineering at fleet scale
+
+*Track: AI/ML platform (advanced — `fastsafetensors`/GDS, Model Streamer, `ImageVolume`/Dragonfly P2P, RDMA weight broadcast & scale-from-zero cold-start engineering)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 4: Inference engines; Section 5: Production systems — ServerlessLLM, BlitzScale, vLLM/SGLang fast loaders)*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI platform interviewer asks *"We host 40 frontier and fine-tuned models (14 GB to 700 GB each) across 3,000 GPUs. Traffic is spiky and diurnal: keeping every model hot burns millions in idle HBM, but when we scale from zero or burst 30 replicas of a 70B FP8 model, cold starts take 4–7 minutes, S3 and our OCI registry throttle, and p99 TTFT blows past SLO before new pods go Ready. How do you engineer model weight distribution and sub-15-second inference cold starts across the fleet?"*, they are testing four architectural instincts:
+
+- **Decomposing the full cold-start waterfall (not just weight download):** Weight bytes are only one leg of startup latency. A cold replica traverses **(1) GPU scheduling/node provisioning**, **(2) container image pull**, **(3) weight distribution to node + HBM load**, **(4) engine init, JIT compilation, and CUDA Graph capture ([L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches))**, and **(5) readiness warmup + EPP registration**. Shaving weight load from 45 s to 4 s buys nothing if uncached Triton/FlashInfer JIT still burns 90 s.
+- **Why `mmap` + naive POSIX fails modern NVMe and HBM:** Default `safetensors` uses `mmap`, which triggers synchronous page faults, pollutes Linux page cache (causing cgroup OOMKills under tight container memory limits), copies bytes twice (NVMe → page cache → host RAM → PCIe → HBM), and runs TP slicing on the host CPU. Modern loaders (**`fastsafetensors`** with GPUDirect Storage / `cuFile`, and **Model Streamer** with distributed S3/GCS streaming) saturate NVMe/NIC bandwidth and offload TP sharding onto GPUs over NVLink.
+- **Eliminating origin storms with tiered fan-out:** 30 pods pulling a 140 GB BF16 checkpoint from S3 or an OCI registry simultaneously demand **4.2 TB** of egress in seconds—tripping S3 prefix limits, NAT gateways, and registry rate limits. Production fleets decouple **immutable weight artifacts** from engine images using **Kubernetes `ImageVolume` (GA in K8s 1.36, [L68](/lessons/68-k8s-136-138-gpu-ai-platforms))** + **CNCF Dragonfly P2P** (graduated Jan 2026) or **cell-local RDMA/NIXL peer broadcast (BlitzScale, OSDI '25)** so origin sees O(1) pulls per cell.
+- **Right-sizing the warm-standby vs scale-from-zero frontier:** Pure scale-from-zero cannot meet interactive TTFT SLOs for 70B+ models without a memory tier between HBM and object storage. Combining **pinned host-DRAM caching (ServerlessLLM, OSDI '24)** with **vLLM Sleep Mode (`--enable-sleep-mode`)** lets standby replicas vacate HBM in seconds and wake back to Ready in **~1–3 s**, reserving cold object-store streaming for long-tail models and catastrophic failover.
+
+---
+
+## Core diagram
+
+![Model weight distribution and inference cold-start architecture at fleet scale](/model-weight-distribution-inference-cold-start.png)
+
+*How to read the diagram (top to bottom):* **Signed Weight Origin & Registry** (Stage 1) stores immutable, digest-pinned `safetensors` artifacts in both object storage (S3/GCS behind a VPC endpoint) and an OCI registry (ModelPack for `ImageVolume`). **Fleet Distribution & P2P Fan-Out** (Stage 2) fans bytes out inside each cell via Dragonfly P2P or RDMA/NIXL peer broadcast into local NVMe RAID and pinned host DRAM so burst scale-ups never melt origin. **Fast HBM Loader & Warm Standby** (Stage 3) moves weights into GPU HBM via `fastsafetensors` + GPUDirect Storage (`cuFile`), distributed Model Streamer, or 1–3 s sleep/wake from host DRAM. **Engine Ready & Cold-Start Gate** (Stage 4) pairs fast weight load with pre-warmed AOT kernel caches and CUDA Graphs ([L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)) before passing readiness to EPP. **Security & SRE Control Plane** (Stage 5) enforces digest-only admission, P2P integrity, and cold-start SLIs/burn-rate alerts.
+
+```mermaid
+flowchart TB
+    subgraph Origin["1. Signed Weight Origin & Registry"]
+        direction LR
+        ART["Immutable Safetensors<br/>SHA-256 + Cosign / in-toto<br/>No pickle / .pt"]
+        OBJ["Object Store (S3 / GCS)<br/>VPC Endpoint + KMS CMK<br/>Per-model IAM prefix"]
+        OCI["OCI Registry (ModelPack)<br/>Digest-pinned @sha256<br/>K8s ImageVolume GA"]
+        ART --> OBJ
+        ART --> OCI
+    end
+
+    subgraph Dist["2. Fleet Distribution & P2P Fan-Out"]
+        direction LR
+        DF["Dragonfly P2P / Seed Peers<br/>mTLS + chunk SHA-256<br/>Prevents registry meltdown"]
+        NVME["Node Local NVMe RAID<br/>Contiguous aligned layout<br/>Read-only mount"]
+        RDMA["Cell P2P / RDMA Broadcast<br/>NIXL / IB / RoCE (BlitzScale)<br/>O(1) host DRAM cache"]
+        DF --> NVME
+        NVME -->|"host DRAM"| RDMA
+    end
+
+    subgraph Load["3. Fast HBM Loader & Warm Standby"]
+        direction LR
+        GDS["fastsafetensors + GDS<br/>cuFile Direct NVMe -> HBM<br/>GPU-offloaded TP shard"]
+        STR["Model Streamer (distributed)<br/>S3/GCS -> bounded CPU ring<br/>1x pull + NVLink broadcast"]
+        WAKE["Warm Pool / Sleep-Wake<br/>Weights in pinned Host DRAM<br/>1-3s wake vs 60s hydrate"]
+    end
+
+    subgraph Ready["4. Engine Ready, Security & SRE Control Plane"]
+        direction LR
+        COMP["AOT Kernel Cache + CUDA Graphs<br/>Pre-warmed FlashInfer / Triton<br/>No JIT stall (L84)"]
+        EPP["Readiness Probe -> EPP<br/>Serve only after weights +<br/>graphs + warmup pass"]
+        VAP["VAP / RBAC + NetworkPolicy<br/>Digest-only ImageVolume<br/>Loopback-only /sleep /wake_up"]
+        SRE["Cold-Start SLIs & Burn Alerts<br/>p99 hydrate, GDS fallback,<br/>P2P hit ratio, scale-up TTFT"]
+        COMP --> EPP
+    end
+
+    OCI --> DF
+    OBJ -->|"stream"| STR
+    NVME -->|"cuFile O_DIRECT"| GDS
+    RDMA --> WAKE
+    GDS --> COMP
+    STR --> COMP
+    WAKE --> COMP
+    VAP -.->|"enforce"| Load
+    EPP -.-> SRE
+    GDS -.-> SRE
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. The cold-start waterfall: exact math for a 70B FP8 model (~70 GB) on 4× H100 (TP=4)
+
+| Stage | Naive Cold Start | Engineered Fleet Path | Dominant Bottleneck & Lever |
+|---|---|---|---|
+| **1. Pod schedule & GPU bind** | 30–180 s (new VM) | **< 2 s** (warm node pool, [L28](/lessons/28-inference-autoscaling-scale-to-zero)) | Cloud VM boot + NVIDIA driver init; keep warm node headroom |
+| **2. Engine image pull** | 40–90 s (18 GB CUDA image) | **< 2 s** (DaemonSet pre-pull + SOCI/Nydus) | Containerd unpack CPU; never bundle weights into the engine image |
+| **3. Weight distribution to node** | 60–180 s (S3/registry storm) | **0 s** (NVMe/DRAM hit) or **4–10 s** (Dragonfly/RDMA P2P) | Cross-rack egress & registry 429s; O(1) origin pull per cell |
+| **4. Weight load into HBM** | 35–60 s (`safetensors` `mmap`) | **2.5–5 s** (`fastsafetensors` GDS) or **6–12 s** (Model Streamer) | Page faults, double-copy, CPU TP slicing; use `cuFile` + GPU shard |
+| **5. Compile & CUDA Graphs** | 45–120 s (cold JIT + capture) | **3–8 s** (AOT cache `ImageVolume`, [L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)) | Triton/FlashInfer JIT + graph capture; mount AOT cache RO |
+| **6. Warmup & EPP register** | 5–10 s | **1–2 s** (1-token dummy prefill + decode) | First-request latency spike if probe marks Ready before warmup |
+| **Total cold-to-Ready** | **~3.5–10 min** | **~10–25 s** (cold NVMe/P2P) / **1–3 s** (Sleep/Wake DRAM) | Always optimize the *slowest remaining leg* |
+
+### 2. `fastsafetensors` + GPUDirect Storage (`cuFile`) vs default `mmap`
+
+- **Why `fastsafetensors` beats `mmap` by 4.8×–7.5×:** Published in CLOUD 2025 (`arXiv:2505.23072`), `fastsafetensors` abandons `mmap` entirely. It issues batched asynchronous parallel reads via NVIDIA **GPUDirect Storage (`cuFile`)** directly from local NVMe (or 3FS/Lustre/Weka) into GPU HBM, lazily instantiates PyTorch tensors via **DLPack**, and **offloads tensor-parallel sharding, dtype conversion, and pointer alignment onto the GPUs** using `torch.distributed` `broadcast`/`scatter` collectives.
+- **Measured throughput:** Reaches **26.4 GB/s** NVMe-to-HBM read throughput for Llama-70B on 4× GPUs with GDS (and even on `nogds` / AMD ROCm, its parallel async reader beats `mmap` by 2.6×–4.7×).
+- **The silent `cuFile` trap:** If `nvidia_fs` is not loaded, the filesystem is not GDS-capable (e.g., overlayfs or non-`O_DIRECT` mount), or `/etc/cufile.json` has `allow_compat_mode: true`, `cuFile` **silently falls back to POSIX bounce buffers** in host RAM—halving throughput and re-introducing host memory pressure with zero error log. Verify with `gdscheck -p` during node burn-in ([L39](/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma), [L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)).
+
+### 3. Model Streamer (formerly Run:ai Model Streamer) for direct object-store streaming
+
+- **2026 naming note:** In September 2026, Run:ai Model Streamer was renamed to **Model Streamer** and moved to `dsx-ai-factory/model-streamer`; the PyPI package (`runai-model-streamer`) and vLLM flag (`--load-format runai_streamer`) remain unchanged.
+- **How it works:** Streams safetensors directly from **S3 / S3 Express One Zone / GCS / Azure Blob / POSIX** into a bounded CPU ring buffer (`memory_limit`) with concurrent C++ readers while overlapping H2D copies into HBM—no local NVMe staging required.
+- **The `distributed: true` multiplier:** In TP=4 or TP=8 serving, naive streaming causes **all 8 ranks to download the same 140 GB from S3** (8× egress, 8× S3 throttling). Setting `--model-loader-extra-config '{"distributed":true}'` partitions shard reads across ranks (1× S3 pull total) and broadcasts tensors over **NVLink/NCCL** at hundreds of GB/s.
+- **Concurrency tuning (v0.17.0+):** `RUNAI_STREAMER_OBJ_CONCURRENCY` (default `8`) opens one S3 client per unit, each targeting ~10 Gbps (~80 Gbps at default 8). Raise to `16–32` on 200–400 Gbps NICs, and always bound `memory_limit` so the ring buffer never triggers a Kubernetes cgroup OOMKill.
+
+### 4. Kubernetes `ImageVolume` (GA) + Dragonfly P2P vs Peer-to-Peer RDMA (ServerlessLLM / BlitzScale)
+
+- **`ImageVolume` + OCI ModelPack:** Since Kubernetes 1.36 GA ([L68](/lessons/68-k8s-136-138-gpu-ai-platforms)), pods can mount an OCI weight artifact directly as a read-only volume (`volumes[].image.reference`) without baking weights into the inference engine image or running sidecar downloaders. Engine upgrades no longer re-pull 140 GB of weights.
+- **Stopping registry meltdowns with Dragonfly P2P:** CNCF **Dragonfly** (graduated Jan 2026) sits behind containerd as a mirror/proxy: the first node in a cell pulls chunks from the registry into a seed peer, and the next 29 bursting nodes pull chunks peer-to-peer over rack-local 100/400 GbE—turning a 30× origin storm into a 1× pull.
+- **ServerlessLLM (OSDI '24) & BlitzScale (OSDI '25):**
+  - *ServerlessLLM* repacks checkpoints into a **loading-optimized layout** (contiguous tensor data aligned for large `O_DIRECT` sequential reads + compact offset index) and pipelines multi-tier loading (NVMe RAID → pinned host DRAM → HBM) with live decode migration.
+  - *BlitzScale* goes further for autoscaling bursts: an already-hot peer node broadcasts weights directly over **InfiniBand/RoCE RDMA (or NIXL)** into the scaling replica's HBM/host DRAM using a chain/multicast schedule, achieving **O(1) host-memory footprint** and sub-second-to-few-second live scale-up.
+
+### 5. Warm pools & vLLM Sleep Mode (`--enable-sleep-mode`)
+
+- **Why Sleep Mode changes scale-from-zero economics:** When a model goes quiet for 5 minutes, tearing down the pod throws away engine init, CUDA Graphs, and weights. With vLLM `--enable-sleep-mode`, sending `POST /sleep?level=1` offloads model weights to **CPU RAM** and frees KV-cache HBM (returning ~90%+ of GPU memory to a co-located batch/RL job or another waking model, [L80](/lessons/80-post-training-rl-infrastructure-scale)). `POST /wake_up` copies weights back over PCIe/NVLink-C2C and restores serving in **~1–3 seconds**—10×–30× faster than cold NVMe/S3 hydrate.
+- **Watch host DRAM budgets:** A 70B FP8 sleeping replica holds ~70 GB in host RAM. On a 1 TB host with 8 GPUs, sleeping more than ~10–12 replicas simultaneously exhausts host memory and invokes the Linux OOM killer unless your warm-pool controller enforces a strict **per-node sleeping-bytes budget**.
+
+---
+
+## Concrete commands & config
+
+### 1. vLLM with `fastsafetensors` + GPUDirect Storage (`cuFile`) verification
+
+```bash
+# 1. Verify GPUDirect Storage is actually active (NOT silently falling back to compat POSIX)
+/usr/local/cuda/gds/tools/gdscheck -p | grep -Ei "NVMe|nvidia_fs|compat"
+grep -n "allow_compat_mode" /etc/cufile.json   # Should be false in strict GDS pools
+
+# 2. Launch vLLM TP=4 with fastsafetensors directly from local NVMe RAID (/mnt/nvme-weights)
+vllm serve /mnt/nvme-weights/llama-3.3-70b-fp8@sha256-9a3f... \
+  --tensor-parallel-size 4 \
+  --load-format fastsafetensors \
+  --enable-sleep-mode \
+  --host 0.0.0.0 --port 8000
+```
+
+### 2. vLLM with Model Streamer (distributed S3 Express / GCS streaming, bounded host buffer)
+
+```bash
+# Distributed streaming: each TP rank reads 1/4 of shards from S3 and broadcasts over NVLink
+# Bound CPU ring buffer to 6 GiB per rank so container memory limits are never breached
+export RUNAI_STREAMER_OBJ_CONCURRENCY=16
+export RUNAI_STREAMER_MEMORY_LIMIT=6442450944
+
+vllm serve s3://ml-weights-us-east-1/models/llama-3.3-70b-fp8/sha256-9a3f.../ \
+  --tensor-parallel-size 4 \
+  --load-format runai_streamer \
+  --model-loader-extra-config '{"distributed":true,"concurrency":16,"memory_limit":6442450944}' \
+  --host 0.0.0.0 --port 8000
+```
+
+### 3. Kubernetes `ImageVolume` (GA) pod spec — digest-pinned weights + AOT kernel cache
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vllm-70b-fp8-cell-a
+  namespace: inference-prod
+spec:
+  serviceAccountName: vllm-llama70b-ro   # Scoped IRSA / Workload Identity (read-only)
+  automountServiceAccountToken: false
+  containers:
+    - name: vllm
+      image: registry.internal/inference/vllm@sha256:4b8e2c1a...
+      args:
+        - "serve"
+        - "/models/weights"
+        - "--tensor-parallel-size=4"
+        - "--load-format=fastsafetensors"
+      env:
+        - name: VLLM_CACHE_ROOT
+          value: "/cache/vllm-aot"       # Pre-warmed AOT kernel cache (L84)
+      volumeMounts:
+        - name: model-weights
+          mountPath: /models/weights
+          readOnly: true
+        - name: aot-kernel-cache
+          mountPath: /cache/vllm-aot
+          readOnly: true
+      securityContext:
+        runAsNonRoot: true
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      readinessProbe:
+        httpGet:
+          path: /health
+          port: 8000
+        initialDelaySeconds: 5
+        periodSeconds: 2
+      resources:
+        limits:
+          nvidia.com/gpu: "4"
+          memory: "160Gi"
+  volumes:
+    - name: model-weights
+      image:
+        reference: registry.internal/models/llama-3.3-70b-fp8@sha256:9a3f8c21...
+        pullPolicy: IfNotPresent         # Served via node cache / Dragonfly P2P
+    - name: aot-kernel-cache
+      image:
+        reference: registry.internal/caches/vllm-h100-cu128-llama70b@sha256:7d12e4b0...
+        pullPolicy: IfNotPresent
+```
+
+### 4. Warm-standby Sleep/Wake control & cold-start waterfall diagnostics
+
+```bash
+# 1. Offload idle replica weights to host DRAM (admin endpoint bound to loopback/sidecar ONLY)
+curl -sf -X POST "http://127.0.0.1:8000/sleep?level=1"
+curl -sf "http://127.0.0.1:8000/is_sleeping"
+
+# 2. Wake replica back into HBM in ~1-3s before registering in InferencePool / EPP
+curl -sf -X POST "http://127.0.0.1:8000/wake_up"
+
+# 3. Decompose cold-start leg timings from Kubernetes Pod conditions + vLLM startup logs
+kubectl -n inference-prod get pod vllm-70b-fp8-cell-a -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.lastTransitionTime}{"\n"}{end}'
+kubectl -n inference-prod logs vllm-70b-fp8-cell-a | grep -Ei "Loading model weights took|init engine|Graph capturing|Application startup complete"
+```
+
+---
+
+## Failures & fixes
+
+| Failure Mode | Symptom / Telemetry | Root Cause | Concrete Fix |
+|---|---|---|---|
+| **Silent GDS compat fallback** | `fastsafetensors` runs at 6 GB/s instead of 24+ GB/s; host page-cache spikes | `nvidia_fs` missing, non-GDS filesystem, or `allow_compat_mode: true` in `cufile.json` | Enforce `allow_compat_mode: false` on GDS pools; gate nodes on `gdscheck -p` in burn-in ([L39](/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma)) |
+| **`mmap` cgroup OOMKill** | Pod killed with exit `137` mid-load despite 100 GiB free host RAM | Linux counts `mmap` file page cache against container `memory.current` | Switch to `fastsafetensors` (`O_DIRECT`/GDS) or Model Streamer with explicit `memory_limit` |
+| **Origin hydrate storm on burst** | 30 scaling pods stall for 6+ min; S3 `503 SlowDown` or OCI registry `429` | Every pod pulls full checkpoint from origin simultaneously | Deploy Dragonfly P2P seed peers per cell + `ImageVolume`, or RDMA peer broadcast from hot replicas |
+| **8× duplicate S3 pulls on TP=8** | S3 egress bill & load time scale linearly with TP size | `runai_streamer` launched without `"distributed":true` | Enable `"distributed":true` so each rank streams 1/TP shards and broadcasts over NVLink |
+| **Mutable tag drift across pods** | Random pods return subtly different logprobs or crash on shape mismatch | `ImageVolume` or S3 path uses `:latest` instead of immutable `@sha256:` digest | Block mutable references via `ValidatingAdmissionPolicy`; pin exact `@sha256:` digest in GitOps |
+| **Fast weight load, still 90 s cold start** | Weight load finishes in 4 s, but `/health` stays red for 90 s | Uncached Triton/FlashInfer JIT + cold CUDA Graph capture | Mount pre-warmed AOT kernel cache `ImageVolume` alongside weights ([L84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)) |
+| **Sleep-mode host-DRAM OOM** | Sleeping pods evicted or kernel OOM-kills active serving pod | Too many level-1 sleeping replicas exceed node host RAM | Enforce a per-node sleeping-weight byte budget in the warm-pool controller; evict LRU sleepers first |
+| **Cold first-request TTFT spike** | Pod passes `/health`, receives live traffic, first request takes 4 s | Readiness probe returns 200 before allocator/CUDA Graph warmup | Run a 1-token synthetic warmup request inside startup gate before opening readiness to EPP |
+
+---
+
+## Security & hardening
+
+Fast weight distribution expands the **supply-chain, lateral-movement, and data-exfiltration attack surface**: P2P caches, shared NVMe tiers, object-store streaming credentials, and live `/sleep`/`/wake_up` control endpoints all sit on the critical trust boundary of a multi-tenant GPU fleet ([L12](/lessons/12-node-container-hardening-supply-chain), [L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening), [L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)).
+
+### Threat table
+
+| Surface | Attack / Failure Vector | Concrete Control |
+|---|---|---|
+| **Model weights & checkpoints** | Malicious pickle (`.pt`/`.bin`) RCE during load; silent weight tampering or backdoored LoRA/base shard | **Safetensors-only policy** (reject `.bin`/`.pt` in CI & admission); sign every artifact with **Cosign + in-toto provenance**; verify SHA-256 digest before HBM load |
+| **Container images & OCI registries** | Mutable `:latest` tag swap; pulling unverified public Hugging Face / Docker Hub images onto GPU nodes | Mirror approved engine & weight OCI artifacts into a **private internal registry**; enforce `@sha256:` digest pinning and Cosign signature verification at admission |
+| **P2P distribution (Dragonfly / RDMA)** | Compromised peer node injects poisoned weight chunks into rack-local P2P or RDMA broadcast | Require **mTLS (SPIFFE/SPIRE)** between Dragonfly peers and seed nodes; verify **per-chunk SHA-256 hashes** against the signed OCI manifest before mounting; isolate RDMA weight-broadcast queues per trust zone |
+| **Bucket IAM & encryption** | Over-privileged node IAM role lets a compromised inference pod read *all* proprietary models or training checkpoints | Disable IMDS/node-wide IAM; use **per-model Workload Identity / IRSA** scoped strictly to `s3:GetObject` on `arn:aws:s3:::weights/<model-id>/*` + **KMS CMK** `kms:Decrypt` via **VPC Gateway Endpoint** only |
+| **Secrets handling** | Static `HF_TOKEN` or `AWS_SECRET_ACCESS_KEY` leaked in pod env vars, crash dumps, or logs | Zero static keys in pods; short-lived OIDC/SPIFFE tokens projected via CSI/ServiceAccount; block public Hugging Face egress from production inference namespaces |
+| **Network isolation** | Exfiltration of 100 GB proprietary weights out of a compromised pod to external internet | Default-deny egress `NetworkPolicy` allowing only VPC endpoint / internal registry / cell Dragonfly seed peers / EPP control plane; monitor anomalous east-west/egress byte spikes |
+| **Admission, RBAC & admin endpoints** | Unauthenticated caller hits `/sleep` or `/wake_up` to DoS a live replica; pod writes to shared NVMe weight cache | Bind vLLM dev/sleep endpoints to `127.0.0.1` behind an authenticated sidecar or strict RBAC; mount all weight `ImageVolume` / NVMe paths **`readOnly: true`**; enforce via `ValidatingAdmissionPolicy` |
+
+### Kubernetes `ValidatingAdmissionPolicy`: enforce digest-pinned `ImageVolume` & approved registry
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: enforce-signed-digest-image-volumes
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        !has(object.spec.volumes) ||
+        object.spec.volumes.all(v,
+          !has(v.image) ||
+          (v.image.reference.startsWith('registry.internal/models/') ||
+           v.image.reference.startsWith('registry.internal/caches/')) &&
+          v.image.reference.contains('@sha256:')
+        )
+      message: "All ImageVolume references must come from registry.internal/(models|caches) and be pinned by @sha256: digest."
+    - expression: >-
+        object.spec.containers.all(c,
+          !has(c.volumeMounts) ||
+          c.volumeMounts.all(m,
+            !m.mountPath.startsWith('/models/') || (has(m.readOnly) && m.readOnly == true)
+          )
+        )
+      message: "Model weight mounts under /models/ must be readOnly: true."
+```
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+For weight distribution and cold-start engineering, **average startup time hides tail hydrate storms**. Track **end-to-end scale-up cold-to-Ready p99**, **HBM load throughput**, **P2P/local-cache hit ratio**, **GDS fallback rate**, and **scale-from-zero first-token TTFT**. Cross-reference [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub](/sre-slis-slos-slas).
+
+*(Metric names prefixed with `weight_loader_`, `dragonfly_`, and `inference_scaleup_` below are illustrative platform telemetry names; pair them with `kube_pod_status_ready_time` and standard `vllm:*` engine metrics.)*
+
+```promql
+# 1. End-to-end cold-to-Ready latency p99 by model tier (Pod created -> Ready condition)
+histogram_quantile(
+  0.99,
+  sum by (le, model_tier) (rate(inference_scaleup_cold_to_ready_seconds_bucket[15m]))
+)
+
+# 2. Weight-load HBM throughput (GB/s) — catches silent GDS compat-mode regressions
+sum by (cluster, loader) (rate(weight_loader_bytes_loaded_total[5m]))
+/
+clamp_min(sum by (cluster, loader) (rate(weight_loader_duration_seconds_sum[5m])), 0.001)
+/ 1e9
+
+# 3. Cell P2P / local-NVMe cache hit ratio (1.0 = zero origin storm during bursts)
+sum by (cell) (rate(dragonfly_peer_bytes_served_total{source=~"local|peer"}[5m]))
+/
+clamp_min(sum by (cell) (rate(dragonfly_peer_bytes_served_total[5m])), 1)
+
+# 4. Silent GDS fallback rate (must be 0 on GDS-certified node pools)
+sum by (cluster) (rate(weight_loader_gds_compat_fallback_total[15m]))
+
+# 5. Sleep-to-wake latency p99 for warm-standby replicas
+histogram_quantile(
+  0.99,
+  sum by (le, model) (rate(inference_sleep_wake_duration_seconds_bucket[15m]))
+)
+
+# 6. Scale-up readiness success ratio (pods reaching Ready within cold-start budget without OOM/CrashLoop)
+sum by (model_tier) (rate(inference_scaleup_ready_within_budget_total[15m]))
+/
+clamp_min(sum by (model_tier) (rate(inference_scaleup_attempts_total[15m])), 1)
+```
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** — calibrate to checkpoint size, GPU interconnect, and contracted traffic profiles.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **Hot / warm-standby TTFT (sleep/wake)** | **99.5%** of wake-ups Ready in **< 5 s**; interactive p99 TTFT **< 1.5 s** (28d) | **99.9%** monthly API availability; p95 TTFT SLA **only for provisioned/warm tiers** | Contractual SLAs cannot promise sub-second TTFT on cold scale-from-zero endpoints |
+| **Cold-to-Ready (70B FP8 on warm GPU node)** | **99.0%** Ready in **< 30 s** over 28d (NVMe/P2P + AOT cache) | **Never in SLA as a raw startup timer**; reflected indirectly via burst capacity/availability SLA | Node provisioning, cloud APIs, and first-pull misses create correlated tail variance |
+| **Cell P2P / local cache hit ratio** | **≥ 95%** bytes served from local NVMe or cell peers during scale-ups | **Never in SLA** | Internal infrastructure efficiency and origin-protection signal |
+| **Scale-up OOM / hydrate failure rate** | **< 0.5%** of scale-up attempts fail before Ready | **Never in SLA** | Internal deployment/autoscaler reliability metric; retries mask single-pod failures |
+| **Silent GDS fallback count** | **0** on GDS-certified pools | **Never in SLA** | Hardware/driver health indicator, not a customer-visible contract term |
+
+**Safe vs unsafe promises:**
+- **Safe:** "Provisioned-throughput endpoints maintain 99.9% monthly availability; serverless/scale-to-zero endpoints carry an availability SLA with documented cold-start latency envelopes excluded from p99 TTFT credits."
+- **Unsafe:** Promising sub-2-second p99 TTFT on true scale-from-zero 70B+ models, or tying SLA credits to OCI registry / object-store first-pull latency during unforecasted 10× traffic spikes.
+
+### Error-budget burn-rate alerting & toil reduction
+
+```yaml
+# Sloth multi-window burn-rate spec for scale-up cold-to-Ready SLO (example)
+version: "prometheus/v1"
+service: "inference-weight-distribution"
+labels:
+  tier: "platform-scaleup"
+slos:
+  - name: "cold-to-ready-within-budget"
+    objective: 99.0
+    description: "99.0% of inference scale-up pods reach Ready within the 30s cold-start budget"
+    sli:
+      events:
+        error_query: |
+          sum(rate(inference_scaleup_attempts_total[{{.window}}]))
+          - sum(rate(inference_scaleup_ready_within_budget_total[{{.window}}]))
+        total_query: |
+          sum(rate(inference_scaleup_attempts_total[{{.window}}]))
+    alerting:
+      name: InferenceColdStartBudgetBurn
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+**Paging hygiene & toil signals:**
+- **Page immediately:** Fast burn (14.4× / 1h & 5m) on `cold-to-ready-within-budget` during live traffic bursts, or cell P2P hit ratio dropping below 50% while S3/registry 429s climb (imminent hydrate storm).
+- **Ticket, don't page:** Single-node GDS compat fallback (auto-taint + cordon node via Node Problem Detector), or long-tail model taking 45 s on its first pull of the week.
+- **Toil killer:** Automate **pre-heating** of newly promoted `@sha256:` weight digests into cell Dragonfly seed peers and AOT kernel caches inside the GitOps release pipeline ([L51](/lessons/51-gitops-progressive-delivery-fleet-scale)) *before* shifting canary traffic.
+
+---
+
+## Interview soundbites
+
+- *"Optimizing weight download without pre-warming AOT kernel caches and CUDA Graphs just moves the 90-second bottleneck one stage down the cold-start waterfall."*
+- *"Default `safetensors` `mmap` is a double trap in Kubernetes: synchronous page faults starve Gen5 NVMe queues, and Linux charges the file page cache against the container's cgroup memory limit—causing mysterious OOMKills."*
+- *"With `fastsafetensors` and GPUDirect Storage (`cuFile`), we bypass host page cache entirely and offload TP sharding onto the GPUs over NVLink—hitting 25+ GB/s on local NVMe, provided we disable `allow_compat_mode` so silent POSIX fallbacks never slip into production."*
+- *"When running TP=8 with Model Streamer against S3, forgetting `distributed: true` turns one 140 GB load into 1.1 TB of redundant egress; partitioning shards across ranks and broadcasting over NVLink cuts origin load by 8×."*
+- *"Kubernetes `ImageVolume` GA lets us ship immutable, digest-pinned weights independently of the vLLM image, and CNCF Dragonfly P2P turns a 30-replica autoscaling storm into a single O(1) pull per cell."*
+- *"True scale-from-zero from S3 can't meet interactive TTFT SLOs for 70B+ models; pinned host-DRAM warm pools with vLLM Sleep Mode (`level=1`) give us 1–3 second wake-ups while returning GPU HBM to batch or RL jobs."*
+- *"P2P weight distribution is a lateral-movement risk if left unauthenticated: every peer transfer needs SPIFFE mTLS and per-chunk SHA-256 verification against a Cosign-signed manifest."*
+
+---
+
+## Watch (talks & demos)
+
+### 1. OSDI '24 — ServerlessLLM: Low-Latency Serverless Inference for Large Language Models (USENIX)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/beBTI7oyleg" title="OSDI '24 - ServerlessLLM: Low-Latency Serverless Inference for Large Language Models" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* The foundational OSDI '24 talk explaining why standard checkpoint formats bottleneck NVMe/PCIe pipelines, how loading-optimized contiguous layouts and multi-tier storage (NVMe → pinned DRAM → HBM) cut cold-start latency by an order of magnitude, and how live migration preserves in-flight decode state.
+
+### 2. OSDI '25 — BlitzScale: Fast and Live Large Model Autoscaling with O(1) Host Caching (USENIX)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/pS5ofuHOVes" title="OSDI '25 - BlitzScale: Fast and Live Large Model Autoscaling with O(1) Host Caching" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Shows how peer-to-peer RDMA weight broadcast across GPU nodes plus live layer-wise autoscaling eliminates origin storage bottlenecks and keeps host-memory caching overhead O(1) during fleet bursts.
+
+### 3. KubeCon — Streamlined Efficiency: Unshackling Kubernetes Image Volumes for Rapid AI Model Distribution (CNCF)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/nHGzMmstR0E" title="Streamlined Efficiency: Unshackling Kubernetes Image Volumes for Rapid AI Model Distribution" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+*Why watch:* Practical Kubernetes platform walkthrough of decoupling model weights from inference engine images using `ImageVolume`, digest pinning, and cloud-native distribution without sidecar download bloat.
+
+---
+
+## References
+
+- [fastsafetensors (IBM / Foundation Model Stack, CLOUD 2025 — arXiv:2505.23072)](https://github.com/foundation-model-stack/fastsafetensors) — Non-`mmap` async GPUDirect Storage (`cuFile`) safetensors loader with GPU-offloaded TP sharding (up to 26.4 GB/s on 4× GPU NVMe).
+- [Model Streamer (formerly Run:ai Model Streamer — `dsx-ai-factory/model-streamer`)](https://github.com/dsx-ai-factory/model-streamer) — Concurrent S3/GCS/Azure/POSIX safetensors streaming into GPU HBM with `distributed: true` NVLink broadcast and `RUNAI_STREAMER_OBJ_CONCURRENCY`.
+- [ServerlessLLM (Fu et al., OSDI '24)](https://www.usenix.org/conference/osdi24/presentation/fu) — Loading-optimized checkpoint format, multi-tier pipelined loading, and live migration for serverless LLM inference.
+- [BlitzScale (OSDI '25)](https://www.usenix.org/conference/osdi25) — Fast, live LLM autoscaling via RDMA peer-to-peer weight broadcast and O(1) host caching.
+- [CNCF Dragonfly (Graduated Jan 2026)](https://www.cncf.io/announcements/2026/01/14/cloud-native-computing-foundation-announces-dragonflys-graduation/) — Peer-to-peer OCI image and AI model weight distribution at fleet scale.
+- [vLLM Fast Weight Loading & Sleep Mode Docs](https://github.com/vllm-project/vllm/tree/main/docs/models/extensions) — `--load-format fastsafetensors`, `--load-format runai_streamer`, and `--enable-sleep-mode`.
+- [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Curated GPU and inference performance engineering bibliography (Sections 4 & 5).
+- Related lessons: [L12 — Node & supply-chain provenance](/lessons/12-node-container-hardening-supply-chain), [L13 — Weights & checkpoint hardening](/lessons/13-ml-weights-checkpoint-hardening), [L14 — Deploy hardening](/lessons/14-ml-inference-training-deploy-hardening), [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L27 — GPU supply chain & weight registries](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L28 — Inference autoscaling & scale-to-zero](/lessons/28-inference-autoscaling-scale-to-zero), [L36 — Multi-region DR & cross-region hydrate](/lessons/36-multi-region-dr-failover-inference), [L37 — Chaos & hydrate storm game days](/lessons/37-chaos-engineering-dr-game-days-gpu-inference), [L39 — GPU fleet burn-in & lifecycle](/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma), [L48 — Workload identity, secrets & PKI](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L51 — GitOps & progressive delivery](/lessons/51-gitops-progressive-delivery-fleet-scale), [L68 — K8s 1.36–1.38 (`ImageVolume` GA)](/lessons/68-k8s-136-138-gpu-ai-platforms), [L72 — KV-cache tiering & GDS/NIXL](/lessons/72-kv-cache-tiering-prefix-aware-routing), [L80 — Post-training & RL sleep/wake](/lessons/80-post-training-rl-infrastructure-scale), [L84 — Compilation, CUDA Graphs & AOT caches](/lessons/84-inference-compilation-cudagraphs-kernel-caches), [L88 — Multi-tenant fairness & flow control](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. Why does default `safetensors` `mmap` underperform on Gen5 NVMe and trigger cgroup OOMKills in Kubernetes, and how do `fastsafetensors` + `cuFile` fix both?
+2. What goes wrong when you run vLLM TP=8 with `--load-format runai_streamer` against S3 without `"distributed":true`, and how does distributed streaming eliminate the waste?
+3. How do Kubernetes `ImageVolume` (GA) and CNCF Dragonfly P2P work together to stop a 30-replica autoscaling burst from melting your OCI registry?
+4. Why is vLLM Sleep Mode (`level=1`) dramatically faster than cold NVMe/S3 hydrate, and what host-level resource ceiling must your warm-pool controller enforce?
+5. Walk through three security controls required on a P2P + `ImageVolume` + S3 weight-distribution pipeline so a compromised pod cannot poison peers, read other teams' models, or DoS live replicas via `/sleep`.
