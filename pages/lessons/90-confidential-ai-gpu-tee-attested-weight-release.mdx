@@ -1,0 +1,787 @@
+# Lesson 90 — Confidential AI computing at fleet scale: GPU TEEs & attested model-weight release
+
+*Track: AI/ML platform (advanced — NVIDIA Hopper/Blackwell Confidential Computing, Intel TDX / AMD SEV-SNP, nvTrust/NRAS attestation, Confidential Containers + Trustee key release)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 3: Profiling and benchmarking; Section 5: Distributed inference — NCCL, ServerlessLLM, serving benchmarks; Section 6: Current hardware). The list has no dedicated confidential-computing section; those sections supply the transfer, collective, and benchmarking baseline this lesson compares against.*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI platform interviewer asks *"A model owner will only deploy its 400 GB proprietary model on our GPU fleet if neither our host operators nor a compromised Kubernetes control plane can read the weights. We run thousands of H100, H200, and B200 GPUs across bare metal and managed Kubernetes. Design confidential inference with attested key release, and tell me what it costs and what it still doesn't protect."*, they are testing four architectural instincts:
+
+- **Separating hardware mode from cryptographic trust:** Switching a GPU to CC mode changes the hardware boundary; it does not prove to the model owner what is running. The key broker must appraise **composite evidence**: the CPU confidential VM (AMD SEV-SNP or Intel TDX), every attached GPU (and NVSwitches where applicable), and the measured initdata that fixes the Kata agent policy. A valid CPU report with an unverified GPU, or a valid GPU report from a guest that allows `kubectl exec`, must not release a key.
+- **Moving the trust anchor out of the cluster:** If the cluster admin controls Trustee, the cluster admin controls the weights. The model owner (or a separately administered security domain) runs **Trustee KBS / Attestation Service / RVPS**, and the measured guest pins that KBS endpoint and certificate. Kubernetes admission is defense in depth; the **KBS resource policy is the actual release gate**.
+- **Treating CC as a whole-node capacity and performance SKU:** NVIDIA's Confidential Containers reference architecture requires every GPU on a host to be in a confidential mode. Hopper multi-GPU uses **Protected PCIe (PPCIe)**, Blackwell multi-GPU encrypts NVLink in normal CC mode, and the documented CC configurations do not support MIG, MPS, or GPUDirect RDMA. That invalidates several optimizations from [L89](/lessons/89-model-weight-distribution-inference-cold-start) and changes bin-packing ([L18](/lessons/18-gpu-node-pools-mig-timeslicing)).
+- **Making attestation a production dependency that fails closed:** NRAS, RIM distribution, OCSP, AMD/Intel collateral, and KBS all sit on the cold-start path. A driver rollout without matching RIMs, or an OCSP outage, stops new replicas fleet-wide. The right response is redundancy, caching within validity windows, and warm attested replicas — never a fallback to non-CC serving.
+
+---
+
+## Core diagram
+
+![Confidential AI computing with GPU TEEs and attested model-weight release](/confidential-ai-gpu-tee-attestation.png)
+
+*How to read the diagram (top to bottom):* **Trusted Release Pipeline** (Stage 1) signs the engine image and weights, encrypts weights under a per-model data key, and deposits that key only in the model owner's KBS. **Untrusted Infrastructure** (Stage 2) stores and schedules the workload but sees only ciphertext. **Confidential Kata Pod** (Stage 3) boots a measured CPU CVM with GPUs passed through in CC mode. **Model-Owner Trustee** (Stage 4) appraises composite evidence against reference values and NVIDIA attestation data, then releases the data key only to the approved guest, which decrypts and verifies the weights internally.
+
+```mermaid
+flowchart TB
+    subgraph Pub["1. Trusted Release Pipeline"]
+        direction LR
+        CI["Signed build + SLSA provenance<br/>Cosign images, model_signing weights"]
+        ENC["Envelope-encrypt weights<br/>Per-model AES-256-GCM DEK"]
+        CI --> ENC
+    end
+
+    subgraph Untrusted["2. Untrusted Infrastructure"]
+        direction LR
+        K8S["Kubernetes + GPU Operator<br/>cc-manager, VFIO, Kata shim"]
+        STORE["Private bucket + OCI registry<br/>Ciphertext only"]
+    end
+
+    subgraph TEE["3. Confidential Kata Pod"]
+        direction LR
+        CPU["AMD SEV-SNP or Intel TDX<br/>Measured guest + initdata"]
+        GPU["NVIDIA GPUs in CC mode<br/>SPDM session, protected HBM"]
+        LOAD["Decrypt + verify weights<br/>Load into GPU memory"]
+        CPU --> GPU --> LOAD
+    end
+
+    subgraph Trust["4. Model-Owner Trustee"]
+        direction LR
+        KBS["KBS<br/>Resource policy per key"]
+        AS["Attestation Service + RVPS<br/>CPU, GPU, initdata appraisal"]
+        NV["NRAS or local verifier<br/>RIMs + OCSP"]
+        KBS --> AS --> NV
+    end
+
+    ENC -->|"ciphertext"| STORE
+    K8S -->|"launch measured VM"| CPU
+    STORE -->|"guest pull"| LOAD
+    CPU -->|"composite evidence"| KBS
+    KBS -.->|"release DEK if approved"| LOAD
+    ENC -.->|"provision DEK"| KBS
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. GPU modes: `on`, `off`, `devtools`, and PPCIe
+
+- **Mode is persistent host state.** `nvidia_gpu_tools.py` from **NVIDIA GPU admin tools** (`gpu-admin-tools`) sets `--set-cc-mode=<on|off|devtools>` or `--set-ppcie-mode=<on|off>`. CC and PPCIe are mutually exclusive, and the mode **persists across reboots and power cycles**. A node returned to a general pool without reverting its mode is still a CC node. The current VM guide also warns that the host cannot set GPU mode when it boots with Secure Boot enabled; follow the documented guest-side or pre-provisioning path rather than casually disabling host Secure Boot across the fleet.
+- **`devtools` is not a production mode.** In CC-On, performance counters are blocked and management paths expose limited health information. **CC-DevTools** keeps the encryption paths but unblocks performance counters for profiling. Profile with public or synthetic models in a separate pool, and make the release policy reject any GPU whose debug state is not `dbgstat == "disabled"`.
+- **The GPU does not accept work until it is marked ready.** After attestation, the guest runs `nvidia-smi conf-compute -srs 1`; successful attestation does **not** set readiness automatically. Readiness is a driver state, not proof that a key-release policy passed. AKS docs warn not to toggle readiness as a per-workload gate: unsetting it makes the GPU unusable until the VM restarts.
+- **Persistence mode is mandatory.** The guest driver establishes an **SPDM** session and ephemeral keys when it loads. If the last user exits and the driver tears down, those keys are destroyed, and the GPU refuses a new SPDM session until a function-level reset scrubs it. Run `nvidia-persistenced` with `--uvm-persistence-mode`. The driver also needs the Linux Kernel Crypto API modules (`ecdsa_generic`, `ecdh`).
+- **Licensing:** NVIDIA documents Confidential Computing as a **licensed feature for production use**. Include license and attestation-service onboarding in capacity planning.
+
+### 2. Hopper vs Blackwell: what is actually encrypted
+
+| Configuration | CPU-to-GPU | GPU-to-GPU | Scheduling consequence |
+|---|---|---|---|
+| **Single-GPU CC, Hopper or Blackwell** | Encrypted | N/A | One GPU per CVM |
+| **Multi-GPU Hopper PPCIe** | Encrypted | **Unencrypted NVLink**; NVSwitches are inside the TCB | Whole HGX node: 8 GPUs + 4 NVSwitches in one CVM |
+| **Multi-GPU Blackwell CC** | Encrypted | **Encrypted NVLink**; switches are outside the TCB | Whole node in one CVM on NVIDIA's CoCo reference architecture |
+
+- **Hopper PPCIe changes the physical threat model.** NVIDIA's threat model says Hopper PPCIe NVLink traffic is unencrypted, so the assessment must include fabric protection and physical access. Do not describe every "confidential multi-GPU" SKU to a customer as end-to-end encrypted.
+- **Inside GPU memory, access controls protect plaintext.** NVIDIA states that GPU memory itself relies on hardware access controls; the encrypted parts are the transfer paths. Don't claim that HBM is encrypted the way CVM memory is.
+- **Blackwell TEE-I/O removes bounce buffers only when the whole path supports it.** Blackwell can use **TDISP** (TEE Device Interface Security Protocol) with PCIe **IDE** (Integrity and Data Encryption) for direct access with inline encryption. This requires a compatible CPU and GPU, supported firmware and drivers, and IDE support through any intervening PCIe switch. Otherwise Blackwell still uses software bounce buffers. NVIDIA's September 2026 B200 benchmark below used the bounce-buffer path, and the AKS H100 example output shows `TDISP Mode: Disabled`. Check the actual state instead of assuming TEE-I/O from the GPU generation.
+
+### 3. Performance: transfers pay first, steady-state decode pays less
+
+- **Bounce buffers add copies and crypto.** The CVM encrypts data from private memory into shared, host-visible bounce buffers; the GPU decrypts and authenticates it, and the reverse path does the same. Every H2D and D2H transfer pays extra copies, encryption, and authentication. NVIDIA reports that on B200 CC, pinned memory loses its usual asynchronous-transfer advantage and some copies block the caller. TensorRT LLM adapted by using pageable memory on affected paths and moving token readback to an asynchronous worker.
+- **Published numbers are workload-specific.** In NVIDIA's controlled 8× B200 test (Intel TDX, DeepSeek-R1-0528-NVFP4, TensorRT LLM, 32K input / 1K output, concurrency 1–16), CC retained **96.1–98.2%** of CC-off output-token throughput and added **1.2–4.3%** mean TPOT. That is a tuned result. Small-batch, transfer-heavy, multimodal, or cold-start-heavy workloads can be much worse.
+- **Collectives differ.** NVLink SHARP (**NVLS**) multicast is unavailable in the documented B200 CC configuration, so NCCL takes other collective paths ([L19](/lessons/19-gpu-topology-nvlink-rdma-nccl)). The same NVIDIA post found CUDA-event timestamps unstable for autotuning under CC.
+- **Re-baseline the [L89](/lessons/89-model-weight-distribution-inference-cold-start) loader.** NVIDIA's VM threat model lists **MIG, MPS, and GPUDirect RDMA as unsupported** in the CC configurations it describes. Don't carry over GPUDirect Storage, RDMA peer broadcast, or host-DRAM sleep/offload designs without validating them in CC. Plaintext weights must never land in host page cache, host NVMe, or an unencrypted offload tier ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)). Distribute **ciphertext** through P2P caches and decrypt only inside the guest.
+- **Cold start gains new serial stages:** CVM boot, GPU SPDM setup, CPU + GPU evidence collection, RIM/OCSP lookups, KBS release, guest image pull and signature verification, then authenticated weight decryption. An 8-GPU guest multiplies device evidence. Keep attested warm replicas for latency-sensitive models.
+
+### 4. CPU CVMs across clouds: the trust boundary differs by deployment model
+
+| Platform | What you deploy | Operator notes |
+|---|---|---|
+| **Bare-metal Kubernetes + CoCo** | Kata CVM per pod on AMD SEV-SNP or Intel TDX | NVIDIA CoCo reference architecture **1.1.0**: Kubernetes 1.32+, containerd 2.3.x, Kata 4.0.0, GPU Operator v26.3.1+, Trustee v0.21.0. Nested virtualization is unsupported |
+| **GKE Confidential GKE Nodes** | The whole worker node is a confidential VM | `--confidential-node-type` (for example `TDX`); GPU doc lists Spot/preemptible/flex-start options and no time-sharing or MIG |
+| **AKS confidential GPUs** | Node pool of `NCCads_H100_v5` (AMD SEV-SNP) | Ubuntu 24.04, `--gpu-driver none`, GPU Operator installs signed drivers; no node auto-provisioning |
+| **EKS / AWS** | Peer pods through Cloud API Adaptor, or Nitro-based designs | AWS documents AMD SEV-SNP only for listed M6a/C6a/R6a CPU instances; don't assume an EKS GPU node gives you a TDX/SNP + NVIDIA CC GPU. Verify the exact instance and attestation path before promising it |
+
+- **A confidential worker node is not a confidential pod.** On GKE and AKS confidential node pools, the node OS, kubelet, and every pod on that node share one CVM. That protects against the cloud host, but not against a malicious cluster operator who can schedule another pod or exec into the node. Per-pod CoCo with a restrictive agent policy is the stronger boundary between tenants.
+- **Peer pods** use the **Cloud API Adaptor** and the `kata-remote` runtime to create a separate PodVM through the cloud API, beside the worker node. This avoids nested virtualization on managed clusters. Startup now includes cloud VM provisioning time and quota, and the CAA credentials that create those VMs become a sensitive control-plane identity. Check GPU support per provider.
+- **TDX vs SNP appraisal:** SNP evidence carries a launch measurement, guest policy, and reported TCB; TDX evidence carries MRTD, RTMRs, TD attributes, and TCB status. Trustee's default CPU policy rejects SNP guests that allow debug or migration and TDX guests with debug enabled. TDX also checks `tcb_status == "UpToDate"` and collateral expiration, so stale Intel collateral becomes an availability problem.
+
+### 5. Attestation services: nvTrust, NRAS, RIMs, and OCSP
+
+- **NVIDIA Remote Attestation Service (NRAS)** verifies GPU evidence remotely and returns signed EAT claims. The **local verifier** in nvTrust checks evidence itself but still normally fetches **RIMs** (Reference Integrity Measurements, the signed golden measurements for driver and VBIOS) from `rim.attestation.nvidia.com` and revocation status from OCSP at `ocsp.ndis.nvidia.com`. "Local" therefore does not automatically mean air-gapped.
+- **Tooling moved.** The nvTrust README marks the **Python attestation SDK and standalone Local GPU Verifier as deprecated** in favor of the C++ SDK and the `nvattest` CLI. Use `nvattest` for new automation.
+- **Trustee verifier modes depend on version.** Trustee **v0.21.0**, the version validated by NVIDIA CoCo 1.1.0, documents `Remote` (NRAS) and `Local`. Trustee **v0.23.0** adds NVAT-based `NvRemote` and `NvLocal`; its `Local` mode supports only Hopper and has no revocation checking. Don't copy a v0.23.0 verifier config into v0.21.0.
+- **A missing RIM is a rollout failure.** Trustee's `Remote` verifier still issues claims when NRAS has no matching RIM, leaving the policy to reject them; the NVAT verifiers fail earlier. Gate every driver and VBIOS rollout on a canary attestation that confirms the new RIMs are published.
+- **Freshness and binding:** the verifier supplies the nonce, and the relying party checks `eat_nonce`, issuer, signature, expiry, and the digest links between the overall token and per-GPU tokens. Never accept a token just because a guest presented it.
+
+### 6. Confidential Containers policy layers and defaults
+
+- **Three different policies:** the **Kata agent policy** (inside the guest, delivered in initdata) limits what the untrusted host shim can ask the guest to do; the **Attestation Service policy** turns evidence into EAR trust claims; the **KBS resource policy** decides which secret goes to which guest.
+- **Initdata is supplied by the host and therefore must be measured.** Kata binds the initdata digest into launch evidence (SNP `HOST_DATA`; TDX configuration fields). Changing one byte of the agent policy changes the digest, so every policy change is a release that needs a new approved reference value.
+- **Trustee's default resource policy is too broad for model weights.** It releases `resource` items to any attester that is not the `sample` TEE. It does not require an affirming TCB, a specific workload, or a specific resource. Replace it before storing production keys, and never use `allow_all.rego` outside a disposable lab.
+- **Checking only `cpu0` or only `gpu0` is a common bug.** Require the exact number of GPUs and switches, and require every submodule to be affirming. Trustee names submodules by device class and index: `cpu0`, `gpu0`…`gpu7`, `switch0`….
+
+---
+## Concrete commands & config
+
+### 1. Inspect and set GPU mode (bare-metal host and guest CVM)
+
+```bash
+# Host: query GPU 0, then enable CC mode and reset. Mode persists across reboots.
+# Drain the node first. Run from a checkout of NVIDIA/gpu-admin-tools.
+sudo python3 ./nvidia_gpu_tools.py --query-cc-settings --gpu=0
+sudo python3 ./nvidia_gpu_tools.py --set-cc-mode=on --reset-after-cc-mode-switch --gpu=0
+
+# Guest CVM: inspect state
+nvidia-smi conf-compute -q      # CC state, multi-GPU mode, CPU/GPU capabilities, ready state
+nvidia-smi conf-compute -f      # CC status
+nvidia-smi conf-compute -d      # DevTools mode; production must show OFF
+nvidia-smi conf-compute -mgm    # Multi-GPU mode
+
+# Attest from the guest with the current nvattest CLI.
+# Supply NV_ATTESTATION_SERVICE_KEY from a secret store, not from shell history.
+nvattest attest --device gpu --verifier local
+nvattest attest --device gpu --verifier remote \
+  --nras-url https://nras.attestation.nvidia.com --format json
+nvattest attest --device nvswitch --verifier remote   # Hopper PPCIe switches
+
+# Only after attestation succeeds:
+nvidia-smi conf-compute -srs 1
+```
+
+In production CoCo, the guest components perform attestation automatically and the agent policy should deny interactive exec. Use these guest commands on a standalone CVM or a qualification node.
+
+### 2. GPU Operator CC manager and node modes
+
+Install Kata with the `kata-deploy` chart and enable the `qemu-nvidia-gpu-snp` and `qemu-nvidia-gpu-tdx` shims (with the Nydus snapshotter for guest pull), using the values file from NVIDIA's quickstart. Then install GPU Operator:
+
+```bash
+helm repo add nvidia https://helm.ngc.nvidia.com/nvidia && helm repo update nvidia
+
+helm install --wait --timeout 10m gpu-operator \
+  -n gpu-operator --create-namespace \
+  nvidia/gpu-operator \
+  --set sandboxWorkloads.enabled=true \
+  --set sandboxWorkloads.defaultWorkload=vm-passthrough \
+  --set sandboxWorkloads.mode=kata \
+  --set nfd.enabled=true \
+  --set nfd.nodefeaturerules=true \
+  --version=v26.3.1
+
+kubectl get runtimeclass | grep kata-qemu-nvidia-gpu
+
+# Cluster-wide default (on or off). ppcie is node-label only.
+kubectl patch clusterpolicies.nvidia.com/cluster-policy \
+  --type=merge -p '{"spec": {"ccManager": {"defaultMode": "on"}}}'
+
+# Node overrides: cordon and drain user workloads BEFORE changing mode.
+kubectl cordon "$NODE_NAME"
+kubectl drain "$NODE_NAME" --ignore-daemonsets --timeout=15m
+kubectl label node "$NODE_NAME" nvidia.com/cc.mode=ppcie --overwrite   # Hopper multi-GPU
+# kubectl label node "$NODE_NAME" nvidia.com/cc.mode=on --overwrite    # Blackwell, or single-GPU CC
+
+kubectl get node "$NODE_NAME" -o json | \
+  jq '.metadata.labels | with_entries(select(.key | startswith("nvidia.com/cc")))'
+# Converged when cc.mode == cc.mode.state and nvidia.com/cc.ready.state == "true"
+```
+
+The CC manager evicts other GPU Operator operands and resets the GPUs, but **it does not drain user workloads**. The quickstart install above configures the whole cluster; use the detailed guide's node-label flow for mixed clusters.
+
+### 3. Confidential pod with a sealed weight key
+
+Create the signed sealed secret in the trusted release pipeline. The Kubernetes Secret then holds only a signed reference; CDH verifies it and fetches the key inside the guest.
+
+```bash
+# secret CLI from confidential-containers guest-components
+secret seal \
+  --signing-kid kbs:///default/signing-key/llama-v3 \
+  --signing-jwk-path ./llama-v3-sealed-private.json \
+  vault \
+  --resource-uri kbs:///default/weights-dek/llama-v3 \
+  --provider kbs > weights-dek.sealed
+```
+
+```toml
+# initdata.toml -- input to genpolicy, which adds policy.rego
+version = "0.1.0"
+algorithm = "sha256"
+
+[data]
+"aa.toml" = """
+[token_configs]
+[token_configs.kbs]
+url = "https://kbs.model-owner.internal:8080"
+cert = '''
+-----BEGIN CERTIFICATE-----
+REPLACE_WITH_KBS_CERTIFICATE
+-----END CERTIFICATE-----
+'''
+"""
+
+"cdh.toml" = """
+[kbc]
+name = "cc_kbc"
+url = "https://kbs.model-owner.internal:8080"
+kbs_cert = '''
+-----BEGIN CERTIFICATE-----
+REPLACE_WITH_KBS_CERTIFICATE
+-----END CERTIFICATE-----
+'''
+
+[image]
+authenticated_registry_credentials_uri = "kbs:///default/credentials/registry"
+image_security_policy_uri = "kbs:///default/security-policy/llama-v3"
+"""
+```
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: confidential-llama-v3
+  namespace: inference-confidential
+spec:
+  runtimeClassName: kata-qemu-nvidia-gpu-snp   # or kata-qemu-nvidia-gpu-tdx
+  automountServiceAccountToken: false
+  nodeSelector:
+    nvidia.com/cc.ready.state: "true"
+  containers:
+    - name: engine
+      image: registry.internal/inference/confidential-vllm@sha256:4b8e2c1a...   # replace with full digest
+      env:
+        - name: WEIGHTS_DEK
+          valueFrom:
+            secretKeyRef:
+              name: llama-v3-weights-sealed
+              key: dek
+      ports:
+        - containerPort: 8000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        limits:
+          nvidia.com/pgpu: "8"          # Blackwell: all 8 GPUs on the node
+          # nvidia.com/nvswitch: "4"    # add for Hopper PPCIe
+          cpu: "64"
+          memory: "512Gi"
+      volumeMounts:
+        - name: scratch
+          mountPath: /scratch
+      startupProbe:
+        httpGet:
+          path: /health
+          port: 8000
+        periodSeconds: 10
+        failureThreshold: 120
+  volumes:
+    - name: scratch
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Gi
+```
+
+The entrypoint baked into the signed image fetches ciphertext, decrypts it in memory, verifies the signed model manifest, and starts vLLM; it must not log `WEIGHTS_DEK`. Store this DEK in KBS as base64 text, because a raw binary key cannot safely be passed through an environment variable, and have the loader decode it. A read-only sealed Secret volume is preferable to an environment variable, since environment variables are inherited by child processes. Size guest memory for the decrypted model or stream decryption shard by shard — the 64 GiB scratch volume above is only a bounded staging area, not room for a full 400 GB model.
+
+```bash
+# Generate the agent policy and attach io.katacontainers.config.hypervisor.cc_init_data
+genpolicy -u -y confidential-llama-v3.yaml --initdata-path=initdata.toml
+# Review the generated policy: deny exec, arbitrary writes, and host log streaming.
+# Then record the final initdata digest for the KBS policy.
+```
+
+### 4. Trustee KBS resource policy (Rego)
+
+```rego
+package policy
+import rego.v1
+
+default allow = false
+
+cpu := input.submods.cpu0
+
+# One entry per approved workload release. Replace placeholder digests.
+# SNP: hex SHA-256 of the final initdata (including policy.rego).
+# TDX: capture the exact init_data value from a known-good attestation.
+releases := {
+  "llama-v3": {
+    "init_data": {"REPLACE_WITH_APPROVED_INIT_DATA_HEX"},
+    "gpus": 8,
+    "switches": 0,   # 4 for an 8-GPU Hopper PPCIe node
+    "resources": {
+      ["default", "weights-dek", "llama-v3"],
+      ["default", "image-key", "llama-v3"],
+      ["default", "signing-key", "llama-v3"],
+      ["default", "credentials", "registry"],
+      ["default", "security-policy", "llama-v3"],
+      ["default", "cosign-public-key", "llama-v3"],
+    },
+  },
+}
+
+devices(prefix) := {name |
+  some name, _ in input.submods
+  regex.match(concat("", ["^", prefix, "[0-9]+$"]), name)
+}
+
+allow if {
+  data.plugin == "resource"
+  some _, rel in releases
+  data["resource-path"] in rel.resources
+
+  cpu.ear_status == "affirming"
+  cpu.ear_attester_claims.tee in {"snp", "tdx"}
+  cpu.ear_attester_claims.init_data in rel.init_data
+  cpu.ear_trustworthiness_vector.configuration == 2
+
+  gpus := devices("gpu")
+  count(gpus) == rel.gpus
+  every g in gpus {
+    input.submods[g].ear_status == "affirming"
+    input.submods[g].ear_trustworthiness_vector.configuration == 2
+  }
+  switches := devices("switch")
+  count(switches) == rel.switches
+  every s in switches {
+    input.submods[s].ear_status == "affirming"
+  }
+  every _, m in input.submods {
+    m.ear_status == "affirming"
+  }
+}
+```
+
+The extra `configuration == 2` checks make the version requirements explicit: in Trustee's default policies, GPU configuration is 2 only when secure boot is on, debug is disabled, **and** the VBIOS and driver are in the `allowed_vbios_versions` and `allowed_driver_versions` reference values. CPU configuration 2 similarly requires the full SNP or TDX platform reference values. Populate those RVPS values before enforcing this policy. This policy passed OPA unit checks for the approved case and for wrong resource, sample attester, changed initdata, missing GPU, and debug or non-affirming devices; re-test it against your Trustee version's policy engine.
+
+```bash
+# Admin operations from the model owner's release environment
+kbs-client --cert-file ./kbs-cert.pem --url https://kbs.model-owner.internal:8080 \
+  config --admin-token-file ./admin-token \
+  set-resource-policy --policy-file ./resource-policy.rego
+
+kbs-client --cert-file ./kbs-cert.pem --url https://kbs.model-owner.internal:8080 \
+  config --admin-token-file ./admin-token \
+  set-resource --path default/weights-dek/llama-v3 --resource-file ./llama-v3.dek.base64
+
+# Negative test from a non-TEE machine: must fail with PolicyDeny
+kbs-client --cert-file ./kbs-cert.pem --url https://kbs.model-owner.internal:8080 \
+  get-resource --path default/weights-dek/llama-v3
+```
+
+```toml
+# kbs-config.toml excerpt: built-in Attestation Service using NRAS
+[attestation_service.verifier_config.nvidia_verifier]
+    type = "Remote"
+```
+
+### 5. Encrypted images and signing
+
+```bash
+# CoCo encrypted image layers, using the coco-keyprovider image built from
+# guest-components attestation-agent/docker/Dockerfile.keyprovider
+skopeo copy docker://registry.internal/inference/confidential-vllm:build dir:./oci/input
+docker run -v "$PWD/oci:/oci" coco-keyprovider /encrypt.sh \
+  -k "$KEY_B64" -i "kbs:///default/image-key/llama-v3" \
+  -s dir:/oci/input -d dir:/oci/output
+skopeo copy dir:./oci/output docker://registry.internal/inference/confidential-vllm:encrypted
+
+# Sign the encrypted artifact by digest, after encryption
+cosign sign --key ./cosign.key "registry.internal/inference/confidential-vllm@$ENCRYPTED_DIGEST"
+
+# Sign weights before encryption; verify inside the guest after decryption
+model_signing sign key ./llama-v3 --private-key ./model-signing.priv
+model_signing verify key ./llama-v3 --signature model.sig --public-key ./model-signing.pub
+```
+
+The documented key-provider command passes the key as an argument, which can expose it in process listings. Run this step only in an isolated release builder, and use the same key-handling precautions for signing keys, preferably keeping those in KMS.
+
+### 6. Runnable lab: envelope encryption and gated release
+
+This offline simulation uses real AES-256-GCM but **simulates** hardware attestation with an HMAC. It demonstrates the release and integrity checks without a TEE.
+
+```python
+#!/usr/bin/env python3
+# Offline simulation of attested weight release. No TEE is involved.
+# Requires: pip install cryptography
+import hashlib, hmac, json, secrets
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+MODEL = "llama-v3"
+CHUNK = 8  # tiny chunks for the demo; use MiB-sized chunks in production
+
+def aad(model, index, final):
+    return json.dumps([model, index, final], separators=(",", ":")).encode()
+
+def encrypt(dek, model, plaintext):
+    aes = AESGCM(dek)
+    parts = [plaintext[i:i + CHUNK] for i in range(0, len(plaintext), CHUNK)] or [b""]
+    out = []
+    for i, part in enumerate(parts):
+        nonce = secrets.token_bytes(12)  # never reuse a nonce under one DEK
+        out.append(nonce + aes.encrypt(nonce, part, aad(model, i, i == len(parts) - 1)))
+    return out
+
+def decrypt(dek, model, chunks):
+    aes = AESGCM(dek)
+    if not chunks:
+        raise ValueError("empty artifact")
+    plain = []
+    for i, c in enumerate(chunks):
+        plain.append(aes.decrypt(c[:12], c[12:], aad(model, i, i == len(chunks) - 1)))
+    return b"".join(plain)
+
+# Simulated hardware root: a MAC stands in for SNP/TDX/NVIDIA signatures.
+hw_root = secrets.token_bytes(32)
+def sign(body):
+    return hmac.new(hw_root, json.dumps(body, sort_keys=True).encode(), hashlib.sha256).hexdigest()
+
+APPROVED = {"cpu": "measured-guest-v1", "init_data": "policy-v1", "gpus": 8, "mode": "on"}
+
+class KBS:
+    def __init__(self, dek):
+        self.dek, self.nonces = dek, set()
+    def challenge(self):
+        n = secrets.token_hex(16); self.nonces.add(n); return n
+    def release(self, ev, mac):
+        if not hmac.compare_digest(sign(ev), mac):
+            raise PermissionError("bad evidence signature")
+        if ev["nonce"] not in self.nonces:
+            raise PermissionError("stale or replayed nonce")
+        self.nonces.remove(ev["nonce"])
+        if ev["resource"] != f"default/weights-dek/{MODEL}":
+            raise PermissionError("resource not allowed")
+        for k, v in APPROVED.items():
+            if ev.get(k) != v:
+                raise PermissionError(f"appraisal failed: {k}")
+        return self.dek
+
+def evidence(kbs, **override):
+    ev = dict(APPROVED, nonce=kbs.challenge(), resource=f"default/weights-dek/{MODEL}")
+    ev.update(override)
+    return ev, sign(ev)
+
+def expect_fail(label, fn):
+    try:
+        fn()
+    except (PermissionError, InvalidTag, ValueError) as e:
+        print(f"denied: {label} ({type(e).__name__}: {e or 'authentication failed'})")
+        return
+    raise AssertionError(f"unexpected success: {label}")
+
+dek = AESGCM.generate_key(bit_length=256)
+weights = b"fake-safetensors-weights-for-demo"
+artifact = encrypt(dek, MODEL, weights)       # publisher; only ciphertext leaves
+kbs = KBS(dek)
+
+ev, mac = evidence(kbs)
+released = kbs.release(ev, mac)
+assert decrypt(released, MODEL, artifact) == weights
+print("released: approved guest decrypted", len(weights), "bytes")
+
+expect_fail("replay", lambda: kbs.release(ev, mac))
+expect_fail("devtools", lambda: kbs.release(*evidence(kbs, mode="devtools")))
+expect_fail("changed initdata", lambda: kbs.release(*evidence(kbs, init_data="allow-all")))
+expect_fail("missing GPU", lambda: kbs.release(*evidence(kbs, gpus=7)))
+expect_fail("other model key", lambda: kbs.release(*evidence(kbs, resource="default/weights-dek/other")))
+expect_fail("tampered chunk", lambda: decrypt(released, MODEL, [artifact[0][:-1] + bytes([artifact[0][-1] ^ 1])] + artifact[1:]))
+expect_fail("reordered chunks", lambda: decrypt(released, MODEL, [artifact[1], artifact[0]] + artifact[2:]))
+expect_fail("truncated artifact", lambda: decrypt(released, MODEL, artifact[:-1]))
+```
+
+---
+## Failures & fixes
+
+| Failure Mode | Symptom / Telemetry | Root Cause | Concrete Fix |
+|---|---|---|---|
+| **CC mode transition stuck** | `nvidia.com/cc.mode` differs from `nvidia.com/cc.mode.state`; VFIO manager stuck in `Terminating` | CC manager does not drain user workloads; a pod still holds a passthrough GPU | Cordon and drain before changing the label; remove remaining GPU pods; watch `nvidia-cc-manager` logs |
+| **CC mode transition failed** | `nvidia.com/cc.mode.state=failed` | Unsupported GPU, hardware error, or BIOS virtualization / ACS not enabled | Check CC manager logs and BIOS settings; re-apply the label to retry; quarantine the node if it persists |
+| **Pod Pending** | `Insufficient nvidia.com/pgpu` | Pod requests `nvidia.com/gpu`, GPUs are not bound to `vfio-pci`, or the node is not CC-ready | Request `nvidia.com/pgpu` (plus `nvidia.com/nvswitch` on Hopper PPCIe); check VFIO binding and CC labels |
+| **Cold plug failure** | `ContainerCreating`, `device cold plug failed`, `PodResources API Get method disabled` | Kubelet `KubeletPodResourcesGet` feature gate is disabled | Enable the feature gate per NVIDIA prerequisites and roll the node |
+| **CUDA fails after driver reload** | Guest shows `CC GPUs Ready State: Not Ready`, or driver cannot reinitialize | GPU never marked ready, or persistence mode was off and the SPDM session was torn down | Attest, then set readiness once; enable `--uvm-persistence-mode`; recover a lost session with GPU FLR or reboot |
+| **Hopper multi-GPU misconfigured** | Multi-GPU pod fails or NVLink peers unavailable | Hopper node left in single-GPU `on` mode, NVSwitches not requested, or Fabric Manager not running in a standalone guest | Use `ppcie` for Hopper multi-GPU, assign all GPUs and switches, and check `nvidia-smi topo -m`; use `on` for Blackwell |
+| **KBS denies every new replica after a release** | `PolicyDeny`; `kbs_policy_violations_total` jumps; old replicas keep serving | New guest image, driver, or regenerated initdata changed measurements; RVPS or KBS allowlist not updated | Compare evidence with approved reference values; publish new reference values through review **before** rollout; keep the previous release allowed during rollback window |
+| **Attestation breaks after driver or VBIOS upgrade** | Driver or VBIOS RIM claims false; `measres` not `success` | RIM for the new version not yet published, or version missing from the allowlist | Canary-attest the new driver/VBIOS; block fleet rollout until RIMs resolve and allowlists are updated |
+| **Attestation dependency outage** | Attestation latency and errors rise across many cells at once | NRAS, RIM, OCSP, or CPU vendor collateral unreachable; guest clock skew causing token validity failures | Fail closed; serve from warm replicas; restore egress or use a preconfigured alternate verifier; check time sync |
+| **Image pull or decryption failure** | Pod stuck starting; guest reports signature or decryption error | Unsigned or re-tagged image, wrong `image_security_policy_uri`, missing registry credential, or KBS policy omits an auxiliary resource | Sign by digest after encryption; allow every auxiliary KBS resource the same workload needs; verify guest egress to registry and KBS |
+| **Guest OOM during weight load** | CVM killed while decrypting a large checkpoint | Ciphertext, plaintext, and staging copies all consume guest private memory | Stream and decrypt per shard; size the CVM for peak memory; avoid duplicating the full model in tmpfs |
+
+---
+
+## Security & hardening
+
+**The host, hypervisor, kubelet, and Kubernetes control plane are outside the confidential trust boundary.** Anything they can change must either be measured and appraised or treated as untrusted input. The model owner's release pipeline and Trustee deployment become the highest-value targets ([L13](/lessons/13-ml-weights-checkpoint-hardening), [L64](/lessons/64-mock-security-deep-dive-weights-platform)).
+
+### Threat table
+
+| Surface | Attack / Failure Vector | Concrete Control |
+|---|---|---|
+| **Model weights & checkpoints at rest** | Plaintext checkpoint copied from a bucket, snapshot, or node cache | Envelope-encrypt every weight and checkpoint with a unique **AES-256-GCM DEK** per model version; bind model ID, chunk index, and final-chunk marker as AAD; store DEKs only in the model-owner KBS backed by KMS/HSM. Encrypt new fine-tuning checkpoints inside the TEE before writing them out |
+| **Key release** | Genuine TEE running an attacker-chosen workload requests another model's key | Default-deny KBS policy binding **each resource path** to CPU type, affirming CPU and all GPUs, debug-off state, and exact initdata; rotate DEKs by re-encrypting and retiring old resources |
+| **Container images & registries** | Malicious or unsigned engine image; registry leaks proprietary inference code | Private mirrored registry; **guest pull** of encrypted images; in-guest signature verification with a default-`reject` policy; scan images and produce SBOMs before release |
+| **Signing & provenance** | Compromised build publishes a correctly signed but malicious loader | Build in isolated CI with **SLSA** provenance; sign images with **Cosign** and weights with **OpenSSF `model_signing`**; verify plaintext weights against the signed manifest inside the guest; use safetensors and reject pickle ([L12](/lessons/12-node-container-hardening-supply-chain)) |
+| **Bucket IAM** | Broad node role reads or overwrites every model; public bucket exposure | Block public access; per-model prefixes; guest gets short-lived read-only credentials through KBS; only the release pipeline can write; enable versioning/Object Lock and audit data access; restrict to private endpoints |
+| **Secrets & identity** | Plaintext Kubernetes Secret, host-injected env var, or node metadata credential | Use **signed CoCo sealed secrets**; treat ordinary env vars and ConfigMaps as untrusted; disable service-account token automount; block cloud metadata endpoints; issue workload identity only after attestation and bind it to a key generated inside the TEE ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)) |
+| **Host-to-guest control** | Host uses Kata agent API to exec, copy files, or change the process | Measured agent policy generated in the trusted release pipeline; deny exec, debug containers, and unnecessary host mounts; KBS approves only reviewed initdata digests |
+| **Network isolation** | Compromised or curious workload exfiltrates weights or prompts; TLS terminated outside the TEE | Default-deny ingress and egress; terminate client TLS **inside the guest** and bind the TLS certificate to attestation evidence so clients can verify the endpoint; encrypt cross-node KV or activation traffic between attested peers |
+| **Trustee administration** | Attacker uploads an allow-all policy or malicious reference values | Run Trustee outside the workload cluster's admin domain; separate admin and guest endpoints; require dual approval for policy changes; audit every resource read; keep `/metrics` and admin APIs off tenant networks |
+
+### Kubernetes `ValidatingAdmissionPolicy`: require confidential runtime and measured initdata
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-confidential-inference
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        has(object.spec.runtimeClassName) &&
+        object.spec.runtimeClassName in ['kata-qemu-nvidia-gpu-snp', 'kata-qemu-nvidia-gpu-tdx']
+      message: "Confidential inference pods must use a confidential Kata GPU runtime class."
+    - expression: >-
+        has(object.metadata.annotations) &&
+        'io.katacontainers.config.hypervisor.cc_init_data' in object.metadata.annotations
+      message: "Confidential inference pods must carry measured cc_init_data."
+    - expression: >-
+        !has(object.metadata.annotations) ||
+        object.metadata.annotations.all(k,
+          !k.startsWith('io.katacontainers.config.') ||
+          k == 'io.katacontainers.config.hypervisor.cc_init_data')
+      message: "Kata configuration overrides other than cc_init_data are not allowed."
+    - expression: >-
+        object.spec.containers.all(c,
+          c.image.startsWith('registry.internal/') && c.image.contains('@sha256:')) &&
+        (!has(object.spec.initContainers) ||
+         object.spec.initContainers.all(c,
+          c.image.startsWith('registry.internal/') && c.image.contains('@sha256:')))
+      message: "All containers must use digest-pinned images from registry.internal."
+    - expression: >-
+        (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+        (!has(object.spec.hostPID) || !object.spec.hostPID) &&
+        (!has(object.spec.hostIPC) || !object.spec.hostIPC) &&
+        (!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))) &&
+        (!has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0)
+      message: "Host namespaces, hostPath volumes, and ephemeral containers are forbidden."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: require-confidential-inference
+spec:
+  policyName: require-confidential-inference
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        confidential-inference: enforced
+```
+
+Label the namespace `confidential-inference: enforced` and restrict who can change namespace labels; otherwise removing the label disables this policy. Pair the VAP with an image-signature admission controller and Pod Security **restricted** ([L11](/lessons/11-cluster-security-pss-admission-rbac), [L14](/lessons/14-ml-inference-training-deploy-hardening)).
+
+**RBAC and network controls:**
+- Limit write access to `RuntimeClass`, GPU Operator `ClusterPolicy`, and node labels to the platform team. A node label such as `nvidia.com/cc.mode=off` changes hardware mode, so audit node-label changes.
+- Deny `pods/exec`, `pods/attach`, and `pods/ephemeralcontainers` in confidential namespaces, and deny access to Secrets there except for the sealed references the workload needs. The guest agent policy remains the enforcement point if cluster RBAC is bypassed.
+- Apply a default-deny `NetworkPolicy`: ingress only from the client gateway, egress only to Trustee, the private registry, the weight-bucket endpoint, and approved telemetry. Enforce equivalent egress at the cloud firewall, because a hostile host can ignore Kubernetes NetworkPolicy; the guest itself must also avoid sending plaintext anywhere else.
+- Use dedicated, tainted CC node pools. Reset and scrub GPUs through the supported teardown flow before reassignment to another tenant.
+
+### What confidential computing does **not** protect
+
+- **Side channels and physical attacks:** traffic sizes, timing, memory-access patterns, and power or cache side channels can leak information. NVIDIA excludes invasive probing and fault injection from its GPU threat model. Hopper PPCIe also leaves NVLink traffic unencrypted.
+- **Debug and development modes:** CC-DevTools, SNP debug or migration policy, and TDX debug weaken the boundary. They are safe only if policy rejects them.
+- **Host denial of service:** the host can stop, throttle, or disconnect the CVM, or withhold attestation traffic. Availability comes from replication across hosts, zones, and providers.
+- **A measured but buggy workload:** attestation proves *which* code is running, not that the code is safe. An approved server with RCE, prompt-injection-driven tool abuse, verbose logging, or an unsafe debug endpoint can leak weights and prompts perfectly legitimately.
+- **Data leaving the TEE:** model outputs, logs, metrics, KV transfers, and checkpoints need their own controls. Model extraction through repeated inference queries is still possible.
+- **Trusted vendors and the key broker:** CPU vendors, NVIDIA firmware, and whoever administers Trustee remain trusted. Revoking a key stops **future** releases; it cannot erase a key or plaintext already inside a running CVM.
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+For confidential inference, **a fail-closed security dependency is also an availability dependency**. Track **attestation success**, **attestation and key-release latency**, **CC overhead against a matched non-CC baseline**, **cold-start delta**, **RIM/OCSP dependency health**, and **GPU capacity actually ready in CC mode**. Cross-reference [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub](/sre-slis-slos-slas).
+
+*(The `kbs_*` metrics are documented by Trustee and exposed on KBS `/metrics`. `vllm:*`, `kube_*`, and `probe_success` are standard engine, kube-state-metrics, and blackbox-exporter metrics. Metrics prefixed `cc_` and the `cc_mode` label are **custom** telemetry you add yourself. NVIDIA's CoCo reference architecture does not list DCGM Exporter among the components on confidential nodes, and CC-On blocks performance counters, so don't assume host DCGM series exist there. If the guest exports DCGM data, use the names matching your exporter version, such as `DCGM_FI_DEV_XID_ERROR` on 4.9.0+ versus `DCGM_FI_DEV_XID_ERRORS` on ≤ 4.8.4.)*
+
+```promql
+# 1. Attestation success ratio (Trustee KBS)
+sum(rate(kbs_attestation_successes_total[15m]))
+/
+clamp_min(
+  sum(rate(kbs_attestation_successes_total[15m]))
+  + sum(rate(kbs_attestation_failures_total[15m]))
+  + sum(rate(kbs_attestation_errors_total[15m])),
+  0.000001
+)
+
+# 2. KBS policy denials: separate expected negative canaries from production denials
+sum(rate(kbs_policy_violations_total[15m]))
+
+# 3. Share of KBS HTTP requests handled within 1 s
+# (the documented histogram's largest finite bucket is 1 s)
+sum(rate(kbs_http_request_duration_seconds_bucket{le="1"}[15m]))
+/
+sum(rate(kbs_http_request_duration_seconds_count[15m]))
+
+# 4. End-to-end attestation and key-release latency p99, measured by the guest (custom)
+histogram_quantile(0.99, sum by (le, phase) (rate(cc_startup_phase_seconds_bucket{phase=~"attestation|key_release"}[30m])))
+
+# 5. TTFT and TPOT p99 by CC mode (cc_mode added by scrape relabeling or recording rules)
+histogram_quantile(0.99, sum by (le, model_name, cc_mode) (rate(vllm:time_to_first_token_seconds_bucket[15m])))
+histogram_quantile(0.99, sum by (le, model_name, cc_mode) (rate(vllm:request_time_per_output_token_seconds_bucket[15m])))
+
+# 6. Output throughput by CC mode
+sum by (model_name, cc_mode) (rate(vllm:generation_tokens_total[15m]))
+
+# 7. RIM / OCSP / NRAS dependency availability from blackbox probes
+avg by (dependency) (avg_over_time(probe_success{job="cc-attestation-deps"}[30d]))
+
+# 8. GPU availability in CC mode
+# Requires kube-state-metrics to allow the nvidia.com/cc.ready.state node label.
+sum by (cluster) (
+  kube_node_status_allocatable{resource="nvidia_com_pgpu"}
+  * on (cluster, node) group_left()
+    max by (cluster, node) (kube_node_labels{label_nvidia_com_cc_ready_state="true"})
+)
+/
+sum by (cluster) (
+  kube_node_status_capacity{resource="nvidia_com_pgpu"}
+)
+```
+
+Measure the **cold-start delta** with a custom histogram or with `kube_pod_status_ready_time - kube_pod_created`, comparing the same model, GPU type, and load on CC and non-CC pools. Run the non-CC baseline only with non-sensitive models. For low-traffic attestation, use a synthetic canary so the SLI still has data; label canary denials separately.
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** — calibrate to GPU generation, model size, and attestation topology.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **Attestation success for approved releases** | **99.5%** of legitimate attempts succeed over 28d | **99.9%** monthly availability of the confidential inference API | Warm replicas absorb individual failed starts; correct denials of unapproved guests are security successes |
+| **Attestation latency** | **99%** of 8-GPU composite attestations complete in **< 10 s** | **Never in SLA as a separate timer** | Depends on NRAS, RIM, and OCSP services and on burst size |
+| **Key-release latency** | **99%** of authorized key requests, including any required attestation, complete in **< 12 s** | **Never in SLA** | Internal control-plane step; customers see only readiness and API availability |
+| **CC throughput overhead** | **≥ 95%** of matched non-CC output throughput; p99 TTFT and TPOT increase **≤ 10%** | p95 TTFT target **only for a named provisioned confidential tier** | Overhead varies with batch size, sequence length, and transfer intensity |
+| **Cold-start delta** | p90 CC cold start adds **≤ 60 s** over the non-CC baseline | **No cold-start SLA**; offer provisioned warm capacity | Includes CVM boot, attestation, guest pull, and decryption |
+| **RIM / OCSP dependency availability** | **99.9%** of synthetic probes succeed; cached collateral remains within its validity period | **Never in SLA** | Third-party dependency; mitigate with redundancy and warm capacity, not by failing open |
+| **GPU availability in CC mode** | **≥ 98%** of confidential-pool GPUs allocatable and CC-ready | Availability measured at the service, not per GPU | Mode changes and firmware maintenance temporarily remove whole nodes |
+| **Unauthorized key release** | **0** releases to unapproved workloads | **Security and confidentiality terms**, breach notification; not a latency or uptime credit | Confidentiality failures are handled as security incidents under the contract |
+
+**How SLAs differ:** an SLA is a contract defining the measurement point, monthly window, exclusions, and remedy. A typical remedy is tiered **service credits**, for example (illustrative) 10% of the monthly fee below 99.9%, 25% below 99.0%, and 50% below 95.0%, usually as the sole remedy if the customer files a claim in time. Decide explicitly whether downtime caused by an attestation-service outage counts; to the customer it is still downtime.
+
+**Safe vs unsafe promises:**
+- **Safe:** "The provisioned confidential endpoint maintains 99.9% monthly availability. Model weights are released only to workloads that pass our documented attestation policy, and we do not fall back to non-confidential serving."
+- **Unsafe:** Promising zero CC overhead, promising that confidential computing prevents all data leakage, promising availability during a malicious host's denial of service, or offering an automatic non-CC failover to protect an uptime SLA.
+
+### Error-budget burn-rate alerting & toil reduction
+
+```yaml
+# Sloth multi-window burn-rate spec for attestation success (example)
+version: "prometheus/v1"
+service: "confidential-inference-attestation"
+labels:
+  tier: "platform-security"
+slos:
+  - name: "attestation-success"
+    objective: 99.5
+    description: "99.5% of Trustee attestation attempts succeed"
+    sli:
+      events:
+        error_query: |
+          sum(rate(kbs_attestation_failures_total[{{.window}}]))
+          + sum(rate(kbs_attestation_errors_total[{{.window}}]))
+        total_query: |
+          sum(rate(kbs_attestation_successes_total[{{.window}}]))
+          + sum(rate(kbs_attestation_failures_total[{{.window}}]))
+          + sum(rate(kbs_attestation_errors_total[{{.window}}]))
+    alerting:
+      name: ConfidentialAttestationBudgetBurn
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+With a 99.5% objective, the error budget is 0.5%. Page when the error ratio exceeds **14.4 × 0.5% = 7.2%** over both 1 h and 5 m, or **6 × 0.5% = 3%** over both 6 h and 30 m. Open a ticket at **3×** over 1 d and 2 h, or **1×** over 3 d and 6 h. If some counters have no series until the first event, initialize them or use `or vector(0)` so the alert expression doesn't disappear.
+
+**Paging hygiene & toil signals:**
+- **Page immediately:** fast burn on attestation or key release while replicas are failing to start, a regional Trustee outage, or any release of a production key to an unapproved measurement (treat the last as a security incident).
+- **Ticket, don't page:** one node with `cc.mode.state=failed` that automation has cordoned, gradual TPOT drift after a driver upgrade, or certificates and reference collateral approaching expiry.
+- **Security signal, separate route:** a burst of policy denials from one workload for a resource it never uses can indicate probing. Route it to security monitoring rather than tuning it out of the availability SLO silently.
+- **Toil killer:** make the release pipeline automatically run a canary attestation for each new guest image, driver, and VBIOS, collect proposed reference values, and open a reviewed change for RVPS and KBS policy. Alert on certificate and OCSP-collateral expiry well ahead of time. Repeated manual `nvidia-smi conf-compute -srs 1` or node-reset work is a sign that node lifecycle automation is incomplete.
+
+---
+## Interview soundbites
+
+- *"CC mode creates the hardware boundary; attestation plus a key-release policy decides whether that boundary gets the model. I require affirming evidence for the CPU, every GPU, and the measured initdata before KBS releases a per-model key."*
+- *"Trustee's default resource policy only rejects the sample attester. For model weights I write a default-deny policy that binds each key to approved initdata and the exact GPU topology."*
+- *"Hopper multi-GPU uses PPCIe, where NVLink traffic is unencrypted and NVSwitches are in the TCB. Blackwell encrypts NVLink in CC mode. Blackwell TEE-I/O can remove bounce buffers, but only if the CPU, GPU, and PCIe path all support TDISP and IDE."*
+- *"The Kubernetes control plane is untrusted in this design. Admission policies reduce mistakes, but the measured Kata agent policy and the model owner's KBS are what stop a malicious cluster admin."*
+- *"I distribute ciphertext through the same caches and decrypt only inside the guest. The confidential cold-start path adds CVM boot, attestation, key release, and decryption, so I keep attested warm replicas."*
+- *"If NRAS or OCSP goes down, new confidential replicas fail closed and existing ones keep serving. Falling back to non-CC GPUs would turn an availability incident into a confidentiality incident."*
+- *"Attestation tells me which code is running, not that the code is free of bugs. I still need egress controls, minimal guest images, and protection for anything the model emits."*
+
+---
+
+## Watch (talks & demos)
+
+### 1. The Linux Foundation — NVIDIA Confidential Computing Attestation for Next-Generation AI
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/hTCHZTdVV5Y" title="NVIDIA Confidential Computing Attestation for Next-Generation AI - R. Nertney &amp; S. Gilson, NVIDIA" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=hTCHZTdVV5Y)
+
+*Why watch:* NVIDIA engineers explain how GPU attestation establishes trust before sensitive AI workloads receive data or models.
+
+### 2. CNCF — Hybrid-Confidential-Cloud: Democratize Secure AI With GPUs and Confidential Containers
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/afL3PqVEzVo" title="Hybrid-Confidential-Cloud: Democratize Secure AI With GPUs and Confidential Containers" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=afL3PqVEzVo)
+
+*Why watch:* Connects Confidential Containers and GPU hardware to running secure AI across different cloud environments.
+
+### 3. CNCF — Fortifying AI Security in Kubernetes with Confidential Containers (CoCo)
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/Ko0o5_hpmxI" title="Fortifying AI Security in Kubernetes with Confidential Containers (CoCo)" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=Ko0o5_hpmxI)
+
+*Why watch:* A Kubernetes-focused view of using CoCo to protect AI workloads from the underlying infrastructure.
+
+---
+
+## References
+
+- [NVIDIA Confidential VMs — Configuring the GPUs](https://docs.nvidia.com/confidential-computing/virtual-machines/deployment-guide/gpu-mode), [Configuring the Guest](https://docs.nvidia.com/confidential-computing/virtual-machines/deployment-guide/guest), and [Attesting the GPU](https://docs.nvidia.com/confidential-computing/virtual-machines/deployment-guide/attest) — CC and PPCIe modes, persistence, readiness, and attestation order.
+- [NVIDIA Confidential VMs — Trust and Threat Model](https://docs.nvidia.com/confidential-computing/virtual-machines/threat-model) — What each mode encrypts and the limits of the protection.
+- [NVIDIA Secure AI with Blackwell and Hopper GPUs (whitepaper)](https://docs.nvidia.com/nvidia-secure-ai-with-blackwell-and-hopper-gpus-whitepaper.pdf) — Bounce buffers, TDISP/IDE, NVLink protection, and CC-DevTools.
+- [NVIDIA — Enabling Private High-Performance Production AI Inference (Sep 2026)](https://developer.nvidia.com/blog/enabling-private-high-performance-production-ai-inference-with-nvidia-confidential-computing/) — Measured B200 CC overhead and TensorRT LLM adaptations.
+- [NVIDIA Confidential Containers — Quickstart Install](https://docs.nvidia.com/confidential-computing/containers/install-quickstart), [Managing the Confidential Computing Mode](https://docs.nvidia.com/confidential-computing/containers/configure-cc-mode), and [Configuring Confidential Container Workloads](https://docs.nvidia.com/confidential-computing/containers/configure-workloads) — GPU Operator, CC manager, RuntimeClasses, and agent policies.
+- [NVIDIA nvTrust](https://github.com/NVIDIA/nvtrust) and [nvattest CLI command reference](https://docs.nvidia.com/attestation/nv-attestation-sdk-cpp/latest/sdk-cli/command-reference.html) — Local and remote attestation; Python SDK deprecation.
+- [Trustee NVIDIA verifier](https://github.com/confidential-containers/trustee/blob/main/deps/verifier/src/nvidia/README.md), [Trustee KBS metrics](https://github.com/confidential-containers/trustee/blob/main/kbs/docs/metrics.md), and [Confidential Containers policies](https://confidentialcontainers.org/docs/attestation/policies/) — Verifier modes, telemetry, and policy inputs.
+- [Confidential Containers — NVIDIA NIM confidential GPU attestation](https://confidentialcontainers.org/docs/examples/nvidia-nim-confidential-gpu-attestation/) — End-to-end initdata, sealed secrets, image signature policy, and KBS policy.
+- [Confidential Containers — Encrypted images](https://confidentialcontainers.org/docs/features/encrypted-images) and [Cloud providers](https://confidentialcontainers.org/docs/cloud-providers/) — Encrypted OCI layers and peer pods.
+- [GKE — Confidential GKE Nodes with GPUs](https://cloud.google.com/kubernetes-engine/docs/how-to/gpus-confidential-nodes), [AKS — Confidential GPUs](https://learn.microsoft.com/en-us/azure/aks/use-confidential-gpus), and [AWS — AMD SEV-SNP for Amazon EC2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/sev-snp.html) — Managed cloud options.
+- [OpenSSF Model Signing](https://github.com/sigstore/model-transparency) — Signing and verifying model artifacts.
+- [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Curated GPU and inference performance bibliography (Sections 3, 5, and 6).
+- Related lessons: [L11 — Cluster security & admission](/lessons/11-cluster-security-pss-admission-rbac), [L12 — Node & supply-chain provenance](/lessons/12-node-container-hardening-supply-chain), [L13 — Weights & checkpoint hardening](/lessons/13-ml-weights-checkpoint-hardening), [L14 — Deploy hardening](/lessons/14-ml-inference-training-deploy-hardening), [L18 — GPU node pools & MIG](/lessons/18-gpu-node-pools-mig-timeslicing), [L19 — GPU topology & NVLink](/lessons/19-gpu-topology-nvlink-rdma-nccl), [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L48 — Workload identity, secrets & PKI](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L64 — Mock security deep dive](/lessons/64-mock-security-deep-dive-weights-platform), [L72 — KV-cache tiering](/lessons/72-kv-cache-tiering-prefix-aware-routing), [L89 — Weight distribution & cold start](/lessons/89-model-weight-distribution-inference-cold-start), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. Why is a KBS policy that checks only that `cpu0` is an SNP or TDX guest insufficient to release model weights? Which additional claims do you require?
+2. How do Hopper PPCIe and Blackwell multi-GPU CC differ in NVLink protection and TCB, and when does Blackwell avoid bounce buffers?
+3. A driver upgrade completes successfully, but no new confidential replicas receive keys. Which attestation dependencies and reference values do you check, and how do you prevent this in the next rollout?
+4. Why does a confidential GKE or AKS worker node provide a different trust boundary from a per-pod CoCo deployment, and when would you use peer pods?
+5. Which parts of the Lesson 89 weight-distribution design must change when weights are confidential, and what remains exposed even when attestation succeeds?
