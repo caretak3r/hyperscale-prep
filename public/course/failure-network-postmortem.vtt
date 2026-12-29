@@ -1,0 +1,373 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:04.507
+This lecture covers the rest of Failure Day: cutting the network,
+
+2
+00:00:04.507 --> 00:00:08.550
+the optional drill that evicts the vLLM pod, restoring the stack
+
+3
+00:00:08.550 --> 00:00:11.899
+and verifying audit logs, and writing the postmortem.
+
+4
+00:00:12.179 --> 00:00:15.464
+As before, the drill outputs on the page are illustrative.
+
+5
+00:00:16.844 --> 00:00:19.340
+Step 4 is drill 3: cut the network.
+
+6
+00:00:19.620 --> 00:00:22.649
+Network failure is not the same as process failure.
+
+7
+00:00:22.929 --> 00:00:26.215
+A process can be running and healthy while packets are dropped.
+
+8
+00:00:26.495 --> 00:00:29.854
+Readiness probes, client timeouts, and retries decide
+
+9
+00:00:29.854 --> 00:00:33.087
+whether users see errors, delays, or silent stalls.
+
+10
+00:00:33.367 --> 00:00:37.804
+Hypothesis: with 100 percent packet loss on the Lab 1 node's network
+
+11
+00:00:37.804 --> 00:00:41.981
+interface, the node may stop reporting to the control plane, and
+
+12
+00:00:41.981 --> 00:00:45.505
+requests that cross the node network fail or time out.
+
+13
+00:00:45.785 --> 00:00:50.138
+Traffic inside the same pod may still work, because Lab 1 runs its
+
+14
+00:00:50.138 --> 00:00:54.425
+services as containers in one pod that share a network namespace.
+
+15
+00:00:54.705 --> 00:00:57.287
+After the rule is removed, requests recover.
+
+16
+00:00:57.567 --> 00:01:00.353
+Failure mode: the demo still passes because the
+
+17
+00:01:00.353 --> 00:01:02.665
+runner and gateway are in the same pod.
+
+18
+00:01:02.945 --> 00:01:07.447
+That is still a useful result: it shows which calls depend on the node network.
+
+19
+00:01:07.727 --> 00:01:10.596
+Failure mode: the node is marked NotReady and
+
+20
+00:01:10.596 --> 00:01:13.273
+stays unhealthy after the rule is removed.
+
+21
+00:01:13.553 --> 00:01:17.461
+What just happened: tc with netem loss 100 percent made
+
+22
+00:01:17.461 --> 00:01:20.871
+the node's kernel drop outgoing packets on eth0.
+
+23
+00:01:21.151 --> 00:01:24.095
+If tc wasn't installed in the node, the script
+
+24
+00:01:24.095 --> 00:01:26.719
+installed iproute2 inside that kind node.
+
+25
+00:01:28.099 --> 00:01:32.899
+NetworkPolicy is enforced by the CNI, not by the API server.
+
+26
+00:01:33.179 --> 00:01:37.589
+A policy can be accepted and stored even if the cluster's network
+
+27
+00:01:37.589 --> 00:01:41.456
+plugin doesn't enforce it. kind's default CNI is kindnet.
+
+28
+00:01:41.736 --> 00:01:43.997
+Test enforcement instead of assuming it.
+
+29
+00:01:44.277 --> 00:01:47.505
+Make network policy applies a deny-all ingress
+
+30
+00:01:47.505 --> 00:01:50.592
+policy to the Lab 1 pod and reruns the demo.
+
+31
+00:01:50.872 --> 00:01:54.925
+If the demo still succeeds, the CNI isn't enforcing the policy.
+
+32
+00:01:55.205 --> 00:01:56.400
+Record that result.
+
+33
+00:01:56.680 --> 00:01:58.984
+Don't treat a stored policy as protection.
+
+34
+00:01:59.264 --> 00:02:03.829
+If NetworkPolicy isn't enforced, don't rely on it for tenant isolation.
+
+35
+00:02:04.109 --> 00:02:08.611
+Keep Lab 1's identity and authorization checks as the enforcement point.
+
+36
+00:02:08.891 --> 00:02:12.765
+SLO impact: measure failed or timed-out demos during the
+
+37
+00:02:12.765 --> 00:02:16.571
+cut and the time to recovery after the rule is removed.
+
+38
+00:02:16.851 --> 00:02:21.160
+Remove netem rules and NetworkPolicies after drills with make cleanup.
+
+39
+00:02:22.540 --> 00:02:26.572
+Step 5 is optional drill 4: evict the vLLM pod.
+
+40
+00:02:26.852 --> 00:02:31.503
+Hypothesis: deleting the vLLM pod interrupts in-flight requests.
+
+41
+00:02:31.783 --> 00:02:36.457
+The queue requeues jobs that fail, KEDA keeps the deployment at one replica
+
+42
+00:02:36.457 --> 00:02:40.508
+while jobs remain, and jobs complete after the model loads again.
+
+43
+00:02:40.788 --> 00:02:45.179
+Watch queue status, vLLM pod restarts, KEDA replica count,
+
+44
+00:02:45.179 --> 00:02:49.343
+and Grafana panels for queue depth and GPU utilization.
+
+45
+00:02:49.623 --> 00:02:52.908
+Expected: jobs are retried and eventually marked done.
+
+46
+00:02:53.188 --> 00:02:56.722
+Failure mode: jobs stay in processing if the queue process
+
+47
+00:02:56.722 --> 00:02:59.524
+stops between claiming a job and finishing it.
+
+48
+00:02:59.804 --> 00:03:03.175
+On startup the queue resets processing jobs to queued.
+
+49
+00:03:03.455 --> 00:03:06.996
+Failure mode: vLLM fails to restart because of
+
+50
+00:03:06.996 --> 00:03:10.153
+GPU memory still held by the old process.
+
+51
+00:03:10.433 --> 00:03:14.487
+What just happened: the deployment controller replaced the deleted pod.
+
+52
+00:03:14.767 --> 00:03:17.834
+The queue worker caught request failures, set the job
+
+53
+00:03:17.834 --> 00:03:20.612
+back to queued, and retried after a short delay.
+
+54
+00:03:20.892 --> 00:03:24.692
+SLO impact: measure the time from deletion until the queue
+
+55
+00:03:24.692 --> 00:03:28.295
+is drained, and compare it with normal processing time.
+
+56
+00:03:29.675 --> 00:03:32.960
+Step 6 restores the stack and verifies audit logs.
+
+57
+00:03:33.240 --> 00:03:35.914
+A drill isn't finished until the system is back
+
+58
+00:03:35.914 --> 00:03:38.531
+to its baseline and the audit trail is intact.
+
+59
+00:03:38.811 --> 00:03:41.584
+Compare the new baseline with the one from step 1.
+
+60
+00:03:41.864 --> 00:03:44.944
+All nodes should be Ready, lab pods should be Running,
+
+61
+00:03:44.944 --> 00:03:47.112
+and audit verification should succeed.
+
+62
+00:03:47.392 --> 00:03:52.374
+What just happened: cleanup started stopped nodes, removed netem rules, deleted the
+
+63
+00:03:52.374 --> 00:03:57.056
+NetworkPolicy and the failure day namespace, and waited for nodes to be Ready.
+
+64
+00:03:57.336 --> 00:04:00.341
+If audit verification fails after recovery, save
+
+65
+00:04:00.341 --> 00:04:03.096
+the output and include it in the postmortem.
+
+66
+00:04:03.376 --> 00:04:05.808
+Verify audit logs after every drill.
+
+67
+00:04:06.088 --> 00:04:10.029
+A recovery that loses or corrupts audit records is a security
+
+68
+00:04:10.029 --> 00:04:12.872
+incident, not only an availability incident.
+
+69
+00:04:14.252 --> 00:04:16.151
+Step 7 writes the postmortem.
+
+70
+00:04:16.431 --> 00:04:18.841
+Postmortems turn incidents into changes.
+
+71
+00:04:19.121 --> 00:04:24.450
+A good postmortem has a timeline, impact measured against SLOs, contributing
+
+72
+00:04:24.450 --> 00:04:28.167
+causes, what went well, and action items with owners.
+
+73
+00:04:28.447 --> 00:04:29.599
+It avoids blame.
+
+74
+00:04:29.879 --> 00:04:32.567
+The postmortem is the portfolio artifact.
+
+75
+00:04:32.847 --> 00:04:35.983
+It shows that you can operate the system, not only build it.
+
+76
+00:04:36.263 --> 00:04:40.252
+Every impact number points to a saved baseline, log, or metric.
+
+77
+00:04:40.532 --> 00:04:41.769
+Label estimates.
+
+78
+00:04:42.049 --> 00:04:46.948
+An action item might be adding client timeouts, enforcing NetworkPolicy with
+
+79
+00:04:46.948 --> 00:04:51.201
+a CNI that supports it, or alerting when the queue stops draining.
+
+80
+00:04:51.481 --> 00:04:55.812
+Don't include secrets, real alerts, or employer data in the postmortem.
+
+81
+00:04:56.092 --> 00:04:59.961
+Example SLOs on the page include audit integrity:
+
+82
+00:04:59.961 --> 00:05:02.961
+100 percent verified after each drill.
+
+83
+00:05:03.241 --> 00:05:06.591
+Recovery times are recorded and compared with your target.
+
+84
+00:05:07.971 --> 00:05:08.845
+To recap.
+
+85
+00:05:09.125 --> 00:05:13.684
+I start failure drills with a hypothesis and a baseline, and I measure
+
+86
+00:05:13.684 --> 00:05:17.787
+recovery against an SLO instead of saying it recovered quickly.
+
+87
+00:05:18.067 --> 00:05:21.482
+I test whether NetworkPolicy is enforced, because an
+
+88
+00:05:21.482 --> 00:05:24.765
+accepted policy isn't necessarily an enforced one.
+
+89
+00:05:25.045 --> 00:05:28.547
+After recovery I verify the audit chain, because a service
+
+90
+00:05:28.547 --> 00:05:31.083
+can be up while its audit trail is broken.
+
+91
+00:05:31.363 --> 00:05:32.771
+Then write the postmortem.
+
+92
+00:05:33.051 --> 00:05:36.379
+It becomes your story for the mock interviews in the next section.
+
+93
+00:05:36.659 --> 00:05:40.989
+Next, do hands-on steps 4 through 7 and take the Failure Day quiz.
