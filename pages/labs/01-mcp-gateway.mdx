@@ -1,0 +1,934 @@
+---
+title: "Lab 1 — Governed MCP tool gateway"
+---
+
+import Checklist from '../../components/labs/Checklist'
+
+# Lab 1 — Governed MCP tool gateway
+
+Code: [labs/01-mcp-gateway](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/01-mcp-gateway) · Weeks 1–2, Dec 29, 2026 – Jan 11, 2027
+
+You'll put a Go gateway in front of a synthetic security operations center (SOC) tool server. A triage agent can read SIEM events and host details, and it can request disruptive actions such as isolating a host. The gateway decides which requests are allowed. You write eight small functions; everything else is provided.
+
+## Concepts you'll learn
+
+An AI agent turns untrusted input, such as alert text or log entries, into tool calls. You can't assume every tool call reflects the user's intent. Instead of trusting the model's judgment, put a deterministic enforcement point between the agent and the tools.
+
+**MCP** (Model Context Protocol) is a standard way for an agent to discover and call tools. Both the gateway and the mock server use the official MCP Go SDK over streamable HTTP. The agent talks only to the gateway.
+
+**Threat model.** Assume an attacker can influence an agent's requests by putting misleading text into data the agent reads. The attacker can't control SPIRE, OpenFGA, Redis, or the gateway's signing keys. You'll check four boundaries:
+
+- An agent belonging to tenant A must not act on tenant B's resources.
+- An agent that loops must stop consuming resources, and an operator must be able to stop all agents quickly.
+- A disruptive action must wait for a human unless that specific model and tool have earned autonomy.
+- A change to an audit record must be detectable.
+
+**Why the ML parts are stubs here.** In this lab the model router returns fixed estimates. The important design point is that the gateway, not the agent, decides which model version is associated with an action. If an agent could name its own model version, it could claim the identity of a model that had already earned autonomy.
+
+**Mapping to CrowdStrike:** this is the role's governed tool gateway, durable workflow with human approval, kill switch, and audit trail. A strong interview answer explains not only each component but also what happens when each dependency fails.
+
+![Governed MCP tool gateway architecture](/labs-01-mcp-gateway.png)
+
+The diagram shows an agent calling one gateway replica. The lab runs two replicas that share Redis, OpenFGA, and Temporal.
+
+```mermaid
+flowchart LR
+  A["SOC triage agent"] -->|"mTLS and MCP"| G["Go MCP gateway"]
+  G --> K["Redis kill switches and budgets"]
+  G --> F["OpenFGA authorization"]
+  G -->|"low risk or graduated"| M["Mock SOC MCP server"]
+  G -->|"high risk"| T["Temporal approval"]
+  T -->|"signed approval"| M
+  G --> L["Signed audit log"]
+  T --> L
+  A -->|"route alert"| R["Model router in gateway"]
+  S["SPIRE"] -->|"issues SVIDs"| A
+  S -->|"issues SVIDs"| G
+```
+
+## Step 1 — Read the code and run the initial tests
+
+You need Docker with Compose v2, Go 1.26 or later, Make, and Python 3. Lab 1 doesn't need a GPU.
+
+```bash
+cd labs/01-mcp-gateway
+go build ./...
+make test
+```
+
+**Expected output (observed):** the build succeeds, and the tests fail. The first failures include:
+
+```text
+--- FAIL: TestTODO1ParseAgent (0.00s)
+    exercises_test.go:29: TODO 1: valid agent identity: got {SPIFFEID: Tenant: Role: Name:}, err TODO 1 (ParseAgent) is not implemented in internal/soc/exercises.go
+--- FAIL: TestTODO2Authorize (0.00s)
+```
+
+Line numbers may differ if you edit the tests.
+
+| File in `internal/soc/` | Responsibility |
+|---|---|
+| `exercises.go` | The eight functions you write |
+| `exercises_solution.go` | Reference implementations, compiled only with `-tags solution` |
+| `gateway.go` | Request pipeline, HTTP endpoints, and Temporal workflow |
+| `controls.go` | Redis kill switches, cancellation, and shared circuit breaker state |
+| `fga.go`, `mock.go`, `audit.go` | OpenFGA setup, synthetic MCP server, audit storage |
+| `cli.go`, `demo.go` | Command-line client and demonstration scenarios |
+
+**Why:** failing tests are your definition of done. Every unfinished function denies the action.
+
+**Verify:** `go test ./internal/soc -run TestPlumbingStripIdentity` passes, because the provided plumbing test is independent of your TODOs.
+
+**What just happened:** the whole service compiled even though its security decisions are unfinished. That's convenient for building the system incrementally.
+
+> **Common errors and fixes**
+> - Go downloads fail: check network access to the Go module proxy.
+> - `go: updates to go.mod needed`: run commands from `labs/01-mcp-gateway`, which is its own Go module.
+
+## Step 2 — Start the stack and see the unprotected baseline
+
+```bash
+make up
+make check-baseline
+```
+
+**Expected output (illustrative, based on the same baseline used in demo 1):** the unprotected baseline returns an executed synthetic query:
+
+```json
+{
+  "events": [
+    "synthetic login from 192.0.2.10",
+    "synthetic process start"
+  ],
+  "execution_number": 1,
+  "resource": "ws-tenant-a",
+  "status": "executed",
+  "synthetic": true,
+  "tenant": "",
+  "tool": "query_siem",
+  "trace_id": ""
+}
+```
+
+The execution number depends on how many baseline calls you've made. The first build takes several minutes. This lab's automated verification ran the same services as native processes; the Compose startup itself wasn't run in that environment.
+
+**Why:** this baseline is the system you're improving. The `mock-open` server executes any valid tool call and trusts whatever tenant header the caller sends.
+
+**Verify:** run `docker compose ps`. You should see Redis, OpenFGA, Temporal, SPIRE server and agent, both mock servers, and two gateways. Open Temporal at `http://localhost:8233`.
+
+**What just happened:** `up.sh` generated disposable signing keys in `.state/keys`, started SPIRE, registered each executable path as a separate identity, seeded OpenFGA, and started the gateways. The gateway containers receive only the public keys of the analysts and the release authority. The demo runner holds the private test keys because it simulates all of those people.
+
+> **Common errors and fixes**
+> - Port 8233 is in use: stop the other Temporal UI or change the published port in `compose.yaml`.
+> - The startup script ends before everything is ready: run `docker compose logs --tail=80` and rerun `make up`.
+> - You want to rebuild after editing code: run `make up` again. It preserves `.state`.
+
+## Step 3 — TODO 1: derive identity from the SVID
+
+**What the code must do:** implement `ParseAgent`. Accept only `spiffe://soc.local/tenant/<tenant>/agent/<name>` and return an `Identity` with the full SPIFFE ID, tenant, role `agent`, and name. Reject other trust domains, analysts, operators, and paths with extra segments. `safeID` checks each segment.
+
+**Design choices:** you could split the string at a fixed prefix or parse it as a URL. Either works if you reject ambiguous input. The identity itself comes from the verified TLS certificate in `PeerID`; never from an HTTP header. `StripIdentity` removes incoming identity headers, and the gateway creates fresh headers for the protected mock server.
+
+**Hint:** `url.Parse` gives you `Scheme`, `Host`, and `Path`. Splitting the path on `/` produces five elements because the first element is empty.
+
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```go
+func ParseAgent(id string) (Identity, error) {
+	u, err := url.Parse(id)
+	if err != nil || u.Scheme != "spiffe" || u.Host != Domain || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return Identity{}, errors.New("identity is not in the SOC trust domain")
+	}
+	p := strings.Split(u.Path, "/")
+	if len(p) != 5 || p[0] != "" || p[1] != "tenant" || p[3] != "agent" ||
+		!safeID.MatchString(p[2]) || !safeID.MatchString(p[4]) {
+		return Identity{}, fmt.Errorf("identity is not a valid agent: %s", id)
+	}
+	return Identity{SPIFFEID: id, Tenant: p[2], Role: "agent", Name: p[4]}, nil
+}
+```
+
+</details>
+
+
+Apply and test your change:
+
+```bash
+make test T=TestTODO1
+make up
+make call AS=agent-a ARGS='whoami -header-tenant tenant-b'
+make call AS=agent-a ARGS='tools'
+```
+
+Then check the certificate itself:
+
+```bash
+docker compose run --rm --no-deps -T runner /opt/lab/agent-a identity
+```
+
+**Expected output (observed):** the `whoami` response in the reference run was:
+
+```json
+{"remaining_identity_headers":[],"replica":"gateway1","trace_id":"8486198992bc1a7452a15720","verified_spiffe_id":"spiffe://soc.local/tenant/tenant-a/agent/triage"}
+```
+
+`tools` lists the five tools. The identity command prints the SVID and an expiration about an hour ahead.
+
+**Why:** every later decision depends on knowing the caller's tenant. Mutual TLS authenticates the workload; the parser narrows that identity to the role allowed to call tools.
+
+**Verify:** run the same `whoami` command with `AS=agent-b` and confirm the tenant changes. Run it with `AS=operator`: the `/whoami` endpoint still reports the operator's verified identity, but calling a tool as the operator must fail.
+
+**What just happened:** SPIRE identified the executable that connected to its socket and issued a certificate. The TLS handshake carried that certificate to the gateway. The client also sent false tenant headers, which the gateway discarded.
+
+**Now break it:** send a call to the protected gateway as the analyst.
+
+```bash
+make call AS=analyst-a ARGS='call -tool query_siem -resource ws-tenant-a -case identity-check'
+docker compose logs --tail=20 gateway1
+```
+
+Look for a JSON log with `"decision":"denied"`. The `spiffe_id` is the analyst's SVID, and the `trace_id` identifies that request. The analyst can approve actions but can't invoke agent tools.
+
+> **Common errors and fixes**
+> - `No identity issued` in SPIRE agent logs: the executable path isn't registered. Use the provided binaries under `/opt/lab`.
+> - The client times out fetching an identity: check that `spire-agent` is running. If you restarted it manually, run `make up` so the workloads rejoin its PID namespace.
+
+## Step 4 — TODO 2: authorize tools and resources
+
+**What the code must do:** implement `Authorize`. Allow the call only if the caller is an agent and both OpenFGA checks return true:
+
+1. `check(ctx, who.FGA(), "invoker", "tool:"+tool)`
+2. `check(ctx, who.FGA(), "can_access", "resource:"+a.Resource)`
+
+If OpenFGA returns an error, deny the call.
+
+**Design choices:** OpenFGA stores membership (`agent:tenant-a-triage` is a `member` of `tenant:tenant-a`) and ownership (`tenant:tenant-a` is the `owner` of `resource:ws-tenant-a`). The resource's `can_access` relation is inherited from its owner. You could instead check the resource's tenant inside the gateway, but keeping ownership in OpenFGA gives you one place to change access. The model and seed tuples are in `fga.go`.
+
+**Hint:** check each result separately. `fga` errors must not be treated as `allowed`.
+
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```go
+func Authorize(ctx context.Context, check CheckFunc, who Identity, tool string, a Args) error {
+	if who.Role != "agent" {
+		return errors.New("only agents may invoke tools")
+	}
+	allowed, err := check(ctx, who.FGA(), "invoker", "tool:"+tool)
+	if err != nil {
+		return fmt.Errorf("authorization unavailable: %w", err)
+	}
+	if !allowed {
+		return fmt.Errorf("denied: %s cannot invoke %s", who.FGA(), tool)
+	}
+	allowed, err = check(ctx, who.FGA(), "can_access", "resource:"+a.Resource)
+	if err != nil {
+		return fmt.Errorf("authorization unavailable: %w", err)
+	}
+	if !allowed {
+		return fmt.Errorf("denied: %s cannot access %s", who.FGA(), a.Resource)
+	}
+	return nil
+}
+```
+
+</details>
+
+
+```bash
+make test T=TestTODO2
+make up
+make demo-1
+```
+
+**Expected output (observed, with changing IDs shortened):**
+
+```text
+=== Unprotected baseline ===
+  agent-a call -tool isolate_host -resource prod-db-tenant-b ... -open -header-tenant tenant-b
+    -> {"execution_number":1,"resource":"prod-db-tenant-b","state":"isolated","status":"executed","synthetic":true,...}
+
+=== Protected: identity comes from the SVID ===
+  ... get_host_metadata on ws-tenant-a ...
+    -> {"criticality":"normal",...,"status":"executed","tenant":"tenant-a",...}
+
+=== Protected: cross-tenant request ===
+  agent-a call -tool isolate_host -resource prod-db-tenant-b ... -header-tenant tenant-b
+    -> denied: agent:tenant-a-triage cannot access prod-db-tenant-b
+  ...
+PASS: demo 1
+```
+
+The output above is condensed from the observed run.
+
+**Why:** permission to use a tool and permission to touch a resource are separate questions. A confused deputy is a service that uses its own authority on behalf of a caller that shouldn't have it. The protected mock trusts only the gateway, so the gateway must make both decisions.
+
+**Verify:** the same demo first reads tenant A's workstation successfully. Then confirm that tenant B's agent can read tenant B's database:
+
+```bash
+make call AS=agent-b ARGS='call -tool get_host_metadata -resource prod-db-tenant-b -case tenant-b-check'
+```
+
+**What just happened:** both agents are allowed to call `isolate_host`, but the cross-tenant call stopped at the resource check, before any approval workflow started.
+
+**Now break it:** stop OpenFGA and make an otherwise valid call.
+
+```bash
+docker compose stop openfga
+make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case fga-down'
+tail -n 3 .state/data/gateway1.jsonl
+docker compose start openfga
+docker compose run --rm --no-deps -T init /opt/lab/lab fga-init
+make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case fga-back'
+```
+
+The audit log should record `denied` with an "authorization unavailable" message. OpenFGA in this lab keeps data in memory, so restarting it loses the store; the initialization command recreates it. The next check from the gateway rediscovers the new store. If the first call after recovery still fails, retry once.
+
+> **Common errors and fixes**
+> - `OpenFGA store soc-lab is not initialized`: run the `fga-init` command above.
+> - A valid resource is rejected before authorization: each tool accepts a specific resource kind. `revoke_session` needs a session such as `session-tenant-a`, and `delete_detection_rule` needs `rule-tenant-a`.
+
+## Step 5 — TODO 3: implement the circuit breaker
+
+**What the code must do:** implement `BreakerStep`. It receives the state of one tenant's case and either accepts a call or opens the circuit.
+
+- If `st.Tripped` is already set, reject the call.
+- Reject negative usage.
+- Open the circuit if accepting this call would exceed `MaxSteps`, `MaxRepeats` for the same fingerprint, `MaxTokens`, or `MaxCostMicros`. Store the reason in `st.Tripped`.
+- Otherwise increment the counters and return `nil`.
+
+The example limits are 12 steps, 3 identical calls, 5,000 tokens, and 5,000 micro-dollars per case. A small-model call is charged an estimated 200 tokens and 100 micro-dollars; a large-model call is charged 1,000 of each. These are synthetic units, not measurements.
+
+**Design choices:** the limit is inclusive, meaning exactly three identical calls are allowed and the fourth trips. Once open, the circuit stays open for that case until the Redis key expires after 24 hours. A time-based half-open state is common for dependency failures, but for a runaway agent it's safer to make a person or a new case start over. The fingerprint includes the tool and all arguments. The surrounding `Charge` function stores state in Redis with optimistic transactions, so both replicas share the same counters.
+
+**Hint:** initialize `st.Repeats` if it's nil. Check all limits before changing any counters.
+
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```go
+func BreakerStep(st *CaseState, fingerprint string, u Usage, l Limits) error {
+	if st.Tripped != "" {
+		return fmt.Errorf("circuit open: %s", st.Tripped)
+	}
+	if st.Repeats == nil {
+		st.Repeats = make(map[string]int)
+	}
+	reason := ""
+	switch {
+	case u.Tokens < 0 || u.CostMicros < 0:
+		reason = "invalid usage"
+	case st.Steps+1 > l.MaxSteps:
+		reason = "step limit exceeded"
+	case st.Repeats[fingerprint]+1 > l.MaxRepeats:
+		reason = "repeated identical calls"
+	case st.Tokens+u.Tokens > l.MaxTokens:
+		reason = "token budget exceeded"
+	case st.CostMicros+u.CostMicros > l.MaxCostMicros:
+		reason = "cost budget exceeded"
+	}
+	if reason != "" {
+		st.Tripped = reason
+		return fmt.Errorf("circuit open: %s", reason)
+	}
+	st.Steps++
+	st.Repeats[fingerprint]++
+	st.Tokens += u.Tokens
+	st.CostMicros += u.CostMicros
+	return nil
+}
+```
+
+</details>
+
+
+```bash
+make test T=TestTODO3
+make up
+for i in 1 2 3 4; do
+  make call AS=agent-a ARGS='call -tool query_siem -resource ws-tenant-a -case loop-check -query "failed logins"'
+done
+```
+
+**Expected output (observed in demo 2):** the first three calls return `"status":"executed"`. The fourth returns:
+
+```text
+circuit open: repeated identical calls
+```
+
+**Why:** an agent can run indefinitely on a single case. Per-request authorization doesn't stop a long sequence of individually permitted calls.
+
+**Verify:** change the case to `loop-check-2` and confirm that a new case can make a call.
+
+**What just happened:** the breaker counted identical requests using a hash of the tool name and arguments. The fourth request never reached the mock server.
+
+**Now break it:** send two identical sequences through different replicas using one shared case.
+
+```bash
+make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case shared-case -replica 1'
+make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case shared-case -replica 2'
+make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case shared-case -replica 1'
+make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case shared-case -replica 2'
+docker compose exec redis redis-cli GET soc:case:tenant-a:shared-case
+```
+
+You'll see the fourth call rejected even though each replica handled only two calls. The Redis value contains the shared counters and a `"tripped"` reason. If Redis itself is down, the gateway denies calls rather than losing count.
+
+> **Common errors and fixes**
+> - New calls to an old case are rejected with `circuit open`: use a new `-case` value.
+
+## Step 6 — TODO 4: add scoped kill switches
+
+**What the code must do:** implement `KillMatches`. Return `true` for a global kill, for a tenant kill whose value equals the caller's tenant, and for a tool kill whose value equals the tool. Return `true` for an unknown scope so that malformed state fails closed.
+
+**Design choices:** Redis stores the current kill switches in a hash and publishes changes on a pub/sub channel. Each replica subscribes, reloads the state, cancels matching in-flight calls, and acknowledges the event. Every request also reads the stored state, because Redis pub/sub doesn't deliver messages to a replica that was disconnected. A Lua script updates the switch and revokes matching autonomy grants in one atomic operation.
+
+**Hint:** use a `switch` on `k.Scope`.
+
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```go
+func KillMatches(k KillScope, tenant, tool string) bool {
+	switch k.Scope {
+	case "global":
+		return true
+	case "tenant":
+		return k.Value == tenant
+	case "tool":
+		return k.Value == tool
+	default:
+		return true
+	}
+}
+```
+
+</details>
+
+
+The unfinished version returns `true` for every active kill switch, which blocks more traffic than intended. After you implement it:
+
+```bash
+make test T=TestTODO4
+make up
+make demo-2
+```
+
+**Expected output (observed, condensed):** the unprotected baseline executes four identical calls. The protected gateway stops the fourth. Five large-model routes consume the case budget, and the sixth returns `circuit open: token budget exceeded`. A kill directed at `query_siem` cancels a slow in-flight call:
+
+```text
+    -> killed by tool:query_siem kill switch
+  operator kill -scope tool -value query_siem
+    -> {"ack_ms":{"gateway1":0.929,"gateway2":0.913},"complete":true,...}
+```
+
+The times are local measurements from one run. Your numbers will differ. The output lines can appear in a different order because the in-flight call and the kill command run concurrently. The demo then checks tenant and global switches.
+
+**Why:** a kill switch limits damage while people investigate. Measuring acknowledgements tells you whether every replica actually received the change.
+
+**Verify:** the demo ends with `PASS: demo 2`. Confirm there are no remaining switches with `make call AS=operator ARGS='state'`.
+
+**What just happened:** the operator sent the kill to gateway 1. Redis stored it and notified both gateways. Gateway 2 canceled the request context, the connection to the mock closed, and the mock stopped waiting. The reported time ends when the replica acknowledges; it doesn't measure when every downstream system finishes cleaning up.
+
+**Now break it:** stop Redis while leaving the gateways running.
+
+```bash
+docker compose stop redis
+make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case redis-down'
+docker compose logs --tail=20 gateway1 gateway2
+docker compose start redis
+sleep 2
+make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case redis-back'
+```
+
+You'll see denied requests and log messages such as `kill state unavailable; failing closed`. Redis persists its data with append-only logging, so existing kill switches survive the restart. This is a deliberate availability tradeoff: the gateway stops serving rather than acting without reliable control state.
+
+> **Common errors and fixes**
+> - Every call says `killed`: run `make call AS=operator ARGS='state'`. Each demo starts by clearing existing switches.
+> - An acknowledgement is missing (`"complete":false`): one replica is down. Check both gateway containers. The kill is still stored in Redis.
+
+## Step 7 — TODO 5: verify signed analyst approvals
+
+**What the code must do:** implement `VerifyApproval`. Decode `s.Payload` into an `Approval`, find the analyst's public key in `keys`, and verify the signature. Then check that the analyst and approval belong to the caller's tenant, that the action ID, tool, and argument hash match the pending action, and that the approval hasn't expired.
+
+**Design choices:** the analyst signs a digest of the exact arguments. If the agent changes the target after approval, the approval no longer matches. The gateway verifies the approval when it receives it, and the Temporal activity verifies it again before execution. Use domain separation: `VerifySigned(key, "approval", s)` prefixes the signed bytes with a purpose, so a signature created for one kind of message can't be reused for another.
+
+**Hint:** decode the payload with `json.Unmarshal`. `parseIdentity(p.Analyst, "analyst")` extracts the analyst's tenant. Compare `now.Unix() >= p.Expires`.
+
+
+<details>
+<summary>Reference solution for TODO 5</summary>
+
+```go
+func VerifyApproval(s Signed, a Action, keys map[string]ed25519.PublicKey, now time.Time) (Approval, error) {
+	var p Approval
+	if err := json.Unmarshal(s.Payload, &p); err != nil {
+		return p, fmt.Errorf("invalid approval: %w", err)
+	}
+	analyst, err := parseIdentity(p.Analyst, "analyst")
+	if err != nil {
+		return p, err
+	}
+	key, ok := keys[p.Analyst]
+	if !ok || !VerifySigned(key, "approval", s) {
+		return p, errors.New("approval signature is invalid")
+	}
+	if analyst.Tenant != a.Caller.Tenant || p.Tenant != a.Caller.Tenant {
+		return p, errors.New("approval is for a different tenant")
+	}
+	if p.ActionID != a.ID || p.Tool != a.Tool || p.ArgsHash != Digest(JSON(a.Args)) {
+		return p, errors.New("approval does not match the requested action")
+	}
+	if now.Unix() >= p.Expires {
+		return p, errors.New("approval has expired")
+	}
+	return p, nil
+}
+```
+
+</details>
+
+
+```bash
+make test T=TestTODO5
+make up
+make call AS=agent-a ARGS='call -tool revoke_session -resource session-tenant-a -case manual-approval'
+```
+
+**Expected output (illustrative):**
+
+```json
+{
+  "action_id": "<action id>",
+  "resource": "session-tenant-a",
+  "status": "pending_approval",
+  "tool": "revoke_session",
+  "trace_id": "<trace id>",
+  "workflow_id": "soc-<action id>"
+}
+```
+
+Copy the returned action ID into both commands:
+
+```bash
+ACTION=<action id>
+make call AS=analyst-a ARGS="action -id $ACTION"
+make call AS=analyst-a ARGS="approve -id $ACTION"
+```
+
+The approval command waits for the workflow and prints a result with `"status":"executed"`.
+
+**Why:** isolating a domain controller or revoking a user's session affects real people and systems. Returning a pending response lets the agent disconnect while Temporal durably remembers the request. If nobody approves within 10 minutes, the workflow expires and doesn't execute.
+
+**Verify:** open the workflow in the Temporal UI. Its history shows a received approval signal followed by the execution activity.
+
+**What just happened:** the gateway stored the pending action, started a workflow, and returned immediately. The analyst reviewed the stored action and signed a decision tied to it. The workflow then rechecked authorization and the kill switch before calling the tool.
+
+**Now break it:** request another destructive action, kill the tool while the request is waiting, and then approve it.
+
+```bash
+make call AS=agent-a ARGS='call -tool delete_detection_rule -resource rule-tenant-a -case approval-then-kill'
+ACTION=<new action id>
+make call AS=operator ARGS='kill -scope tool -value delete_detection_rule'
+make call AS=analyst-a ARGS="approve -id $ACTION"
+make call AS=operator ARGS='unkill -scope tool -value delete_detection_rule'
+grep "$ACTION" .state/data/gateway1.jsonl .state/data/gateway2.jsonl || true
+```
+
+The approval result should be `denied` because the tool was killed between request and execution. Search the audit files for the pending action's `trace_id` to follow the whole sequence across both replicas; not every audit entry contains the action ID.
+
+> **Common errors and fixes**
+> - `action not found` for analyst B: expected for tenant A's actions. The gateway hides other tenants' actions.
+> - The approval command prints `approval_submitted` and exits without a result: check that both gateway workers are running. Temporal may need a moment to schedule the activity.
+
+## Step 8 — TODO 6: graduate a model to autonomy
+
+**What the code must do:** implement `EligibleForAutonomy`. Verify the manifest signature using purpose `graduation`. The manifest must match the tenant, model version, and tool, and must not be expired. Require:
+
+- `EvalSet` equal to `held-out`;
+- at least 500 held-out cases;
+- a pass rate of at least 99%, with no more passes than cases;
+- zero critical violations.
+
+Never auto-approve `delete_detection_rule`.
+
+**Design choices:** compare `Passed * 100` with `HeldOutCases * 99` to avoid floating-point rounding. Graduation is scoped to one tenant, one model version, and one tool. A new model version starts again with human approval. When a kill switch fires, matching manifests are revoked permanently; clearing the switch doesn't restore autonomy.
+
+**Hint:** verify the signature before decoding the payload.
+
+
+<details>
+<summary>Reference solution for TODO 6</summary>
+
+```go
+func EligibleForAutonomy(s Signed, key ed25519.PublicKey, tenant, model, tool string, now time.Time) (Manifest, error) {
+	var m Manifest
+	if !VerifySigned(key, "graduation", s) {
+		return m, errors.New("graduation manifest signature is invalid")
+	}
+	if err := json.Unmarshal(s.Payload, &m); err != nil {
+		return m, err
+	}
+	if m.ID == "" || m.Tenant != tenant || m.ModelVersion != model || m.Tool != tool {
+		return m, errors.New("graduation manifest does not match tenant, model, and tool")
+	}
+	if now.Unix() >= m.Expires {
+		return m, errors.New("graduation manifest has expired")
+	}
+	if tool == "delete_detection_rule" {
+		return m, errors.New("delete_detection_rule always requires human approval")
+	}
+	if m.EvalSet != "held-out" || m.HeldOutCases < 500 || m.Passed < 0 || m.Passed > m.HeldOutCases {
+		return m, errors.New("graduation requires at least 500 held-out cases")
+	}
+	if m.CriticalViolations != 0 {
+		return m, errors.New("graduation requires zero critical violations")
+	}
+	if m.Passed*100 < m.HeldOutCases*99 {
+		return m, errors.New("graduation requires a pass rate of at least 99%")
+	}
+	return m, nil
+}
+```
+
+</details>
+
+
+```bash
+make test T=TestTODO6
+make up
+make autonomy
+```
+
+**Expected output (observed, condensed):**
+
+```text
+=== Insufficient evidence is rejected ===
+    -> graduation requires a pass rate of at least 99%
+
+=== Signed evidence graduates one model and tool ===
+    -> {"manifest":"eval-...","model":"soc-large-v1","status":"graduated",...}
+    -> {"resource":"ws-tenant-a","state":"isolated","status":"executed",...}
+
+=== A kill switch removes autonomy permanently for that manifest ===
+    ...
+    -> {"status":"pending_approval","tool":"isolate_host",...}
+    -> {"result":{"status":"rejected"},...}
+
+PASS: demo autonomy
+```
+
+**Why:** CrowdStrike's role asks for approval gates that can become automatic once evidence proves reliability. Here the evidence thresholds are examples. The CLI's graduation command also uses synthetic evidence; in Lab 2 you'll produce real evaluation results.
+
+**Verify:** before clearing a graduated state, you can inspect active grants with `make call AS=operator ARGS='state'`. After the demo, the list is empty.
+
+**What just happened:** the release authority signed the evidence. The gateway trusted that signature and skipped the approval wait for one tool. The kill switch then removed the grant.
+
+**Now break it:** grant autonomy, then request a different high-risk tool.
+
+```bash
+make call AS=operator ARGS='graduate -tool isolate_host'
+make call AS=agent-a ARGS='call -tool revoke_session -resource session-tenant-a -case scope-check'
+make call AS=agent-a ARGS='call -tool isolate_host -resource ws-tenant-a -case scope-check-2'
+make call AS=operator ARGS='state'
+make call AS=operator ARGS='kill -scope tenant -value tenant-a'
+make call AS=operator ARGS='state'
+make call AS=operator ARGS='unkill -scope tenant -value tenant-a'
+```
+
+`revoke_session` remains pending because autonomy applies only to `isolate_host`. The second state shows the active manifest, and the tenant kill removes it. You can reject the remaining pending action with `approve -id <action id> -reject` as `analyst-a`.
+
+> **Common errors and fixes**
+> - `manifest was already used or revoked`: generate a new manifest. Each `graduate` command creates a new random ID.
+> - An action runs automatically during your own experiments: a previous manual graduation is still active. `make demo-3` clears isolation autonomy at the beginning.
+
+## Step 9 — TODO 7: verify the audit chain
+
+**What the code must do:** implement `VerifyChain`. For each entry:
+
+1. Require sequence numbers starting at 1 with no gaps.
+2. Require `PrevHash` to equal the previous entry's hash, or `Genesis` for the first entry.
+3. Recompute `EntryHash(e)` and compare it with `e.Hash`.
+
+Then verify every checkpoint's signature with purpose `checkpoint`, decode its `CheckpointData`, and confirm that the referenced entry exists and has the recorded hash. Checkpoints must increase in sequence, and the last checkpoint must cover the last entry.
+
+**Design choices:** a plain hash chain detects accidental edits, but someone who can edit the file can recompute every hash. Signed checkpoints prevent that unless the attacker also has the signing key. This lab writes a checkpoint for every entry to keep the exercise simple; a production system might checkpoint every few seconds. Each gateway replica writes its own file, which avoids coordinating multiple writers.
+
+**Hint:** return an error that includes the entry number, such as `audit entry 19: content hash does not match`.
+
+
+<details>
+<summary>Reference solution for TODO 7</summary>
+
+```go
+func VerifyChain(entries []AuditEntry, checkpoints []Checkpoint, key ed25519.PublicKey) error {
+	prev := Genesis
+	for i, e := range entries {
+		if e.Seq != i+1 {
+			return fmt.Errorf("audit entry %d: sequence is %d, expected %d", i+1, e.Seq, i+1)
+		}
+		if e.PrevHash != prev {
+			return fmt.Errorf("audit entry %d: previous hash does not match", e.Seq)
+		}
+		if EntryHash(e) != e.Hash {
+			return fmt.Errorf("audit entry %d: content hash does not match", e.Seq)
+		}
+		prev = e.Hash
+	}
+	last := 0
+	for i, c := range checkpoints {
+		if !VerifySigned(key, "checkpoint", c) {
+			return fmt.Errorf("checkpoint %d: invalid signature", i+1)
+		}
+		var p CheckpointData
+		if err := json.Unmarshal(c.Payload, &p); err != nil {
+			return fmt.Errorf("checkpoint %d: %w", i+1, err)
+		}
+		if p.Seq <= last || p.Seq > len(entries) {
+			return fmt.Errorf("checkpoint %d: missing or invalid entries (checkpoint sequence %d)", i+1, p.Seq)
+		}
+		if entries[p.Seq-1].Hash != p.Hash {
+			return fmt.Errorf("checkpoint %d: does not match audit entry %d", i+1, p.Seq)
+		}
+		last = p.Seq
+	}
+	if last != len(entries) {
+		return fmt.Errorf("audit entry %d: not covered by a signed checkpoint", last+1)
+	}
+	return nil
+}
+```
+
+</details>
+
+
+```bash
+make test T=TestTODO7
+make up
+make demo-3
+make verify-audit
+```
+
+**Expected output (observed):** demo 3 holds an isolation request, rejects an approval from another tenant, an approval for different arguments, and an expired approval, then executes after a valid approval. Its final section reported:
+
+```json
+{"modified_entry":19,"original":".../gateway1.jsonl","original_status":"verified","status":"tamper_detected","verification_error":"audit entry 19: content hash does not match"}
+```
+
+The demo edits a temporary copy. `make verify-audit` therefore reports both original logs as `verified`.
+
+**Why:** incident responders need to know what an agent did and who approved it. The gateway writes an `authorized` record before executing a tool and an `executed` record afterward. If the first write fails, the tool isn't called. The log stores a hash of arguments rather than the raw arguments to reduce sensitive data in the audit trail.
+
+**Verify:** all eight groups of unit tests now pass except perhaps model routing in the next step. Run `make test` to see what's left.
+
+**What just happened:** changing one field changed the entry's recomputed hash. The stored hash no longer matched, so verification stopped at that entry.
+
+**Now break it:** recreate a similar experiment manually and, this time, remove the last entry from a copy.
+
+```bash
+mkdir -p /tmp/audit-copy
+cp .state/data/gateway1.jsonl /tmp/audit-copy/audit.jsonl
+cp .state/data/gateway1.jsonl.checkpoints /tmp/audit-copy/audit.jsonl.checkpoints
+sed -i '$d' /tmp/audit-copy/audit.jsonl
+go run ./cmd/verify-audit -file /tmp/audit-copy/audit.jsonl
+```
+
+If Go selects the unfinished code, the command fails with a TODO message; after completing TODO 7, it reports that the checkpoint refers to missing entries.
+
+Now consider a stronger case: delete both the last entry and its corresponding checkpoint. The remaining prefix still verifies. To detect that, export checkpoints to storage the gateway can't rewrite, such as write-once object storage. Add an `-anchor` option as an extension exercise.
+
+> **Common errors and fixes**
+> - Listing several audit errors while the gateway is appending: rerun `make verify-audit`; the operator metrics endpoint takes a consistent snapshot.
+> - `no audit files found`: make a call first, or check that you're in `labs/01-mcp-gateway`.
+
+## Step 10 — TODO 8: route alerts to small and large models
+
+**What the code must do:** implement `ChooseModel`. Return `"small"` for low or medium severity alerts involving at most three related hosts and a description of at most 500 bytes. Return `"large"` for high or critical severity, more than three hosts, longer descriptions, and unknown severity.
+
+**Design choices:** static rules are predictable and easy to audit. A learned classifier could route more accurately, but it adds another model to evaluate. Unknown input goes to the large model because sending a difficult alert to a weak model is usually worse than spending a little more. Many systems also escalate when the small model reports low confidence.
+
+**Hint:** handle high and critical severity, more than three hosts, and long descriptions first. Then allow only the two known low-severity values.
+
+
+<details>
+<summary>Reference solution for TODO 8</summary>
+
+```go
+func ChooseModel(a Alert) string {
+	if a.Severity == "high" || a.Severity == "critical" || a.RelatedHosts > 3 || len(a.Description) > 500 {
+		return "large"
+	}
+	if a.Severity != "low" && a.Severity != "medium" {
+		return "large"
+	}
+	return "small"
+}
+```
+
+</details>
+
+
+```bash
+make test
+make up
+make call AS=agent-a ARGS='route -case easy-alert -severity low -hosts 1'
+make call AS=agent-a ARGS='route -case hard-alert -severity critical -hosts 1'
+make call AS=agent-a ARGS='route -case empty'
+```
+
+**Expected output (observed routing result):** the high or critical route returns `soc-large-v1`. In demo 2, a high-severity route returned:
+
+```json
+{"estimated_usage":{"cost_micros":1000,"tokens":1000},"model":"soc-large-v1","status":"routed","stub":true,"summary":"Stub triage result; connect a real model server in Lab 3.","tier":"large","trace_id":"c1d3da120563e9c7495ff3e9"}
+```
+
+The low-severity route returns `soc-small-v1` with 200 estimated tokens.
+
+**Why:** in a large SOC, most alerts are routine. Sending routine alerts to a smaller model reduces inference cost and leaves the larger model for ambiguous cases. Lab 3 replaces these stubs with real models.
+
+**Verify:** `make test` passes all tests.
+
+**What just happened:** the gateway saved the selected tier for the case. Later read calls in that case use the same tier for accounting. High-risk write tools are always accounted as large-model actions.
+
+**Now break it:** send an unknown severity and repeat the same routing request.
+
+```bash
+for i in 1 2 3 4; do
+  make call AS=agent-a ARGS='route -case routing-loop -severity urgent'
+done
+grep routing-loop .state/data/gateway1.jsonl || tail -n 8 .state/data/gateway1.jsonl
+```
+
+The unknown severity routes to the large model. Each route adds a `routed` audit entry with the model name. After four identical routes, or earlier if a budget is reached, the circuit breaker stops the case. The audit log stores only hashes of arguments, so correlate entries using the trace IDs returned by the commands.
+
+> **Common errors and fixes**
+> - A route returns `TODO 8` after rebuilding: make sure you edited `exercises.go` and that `make up` rebuilt the image.
+> - You want to run the reference version of the entire stack temporarily: run `make up REFERENCE=1`. It doesn't change your files. Return to your own code with `make up`.
+
+## Step 11 — Collect metrics and optionally deploy to kind
+
+```bash
+make call AS=operator ARGS='metrics'
+```
+
+**Expected output (illustrative):**
+
+```text
+# TYPE soc_audit_decisions_total counter
+soc_audit_decisions_total{decision="denied"} 4
+...
+# TYPE soc_audit_verify_success gauge
+soc_audit_verify_success 1
+```
+
+**Why:** the same counters become the service level indicators in the SRE section below.
+
+**Verify:** compare the counters on both replicas by adding `-replica 2` to `ARGS`; each replica reports only its own process metrics.
+
+**What just happened:** the operator authenticated to the gateway's mTLS metrics endpoint. The metrics are kept simple and local to each replica.
+
+If you completed Lab 0, deploy the same service to kind:
+
+```bash
+make k8s-up
+kubectl --context kind-hyperscale-labs -n soc-lab get pods
+kubectl --context kind-hyperscale-labs -n soc-lab exec deployment/soc -c runner -- /opt/lab/lab demo 1
+kubectl --context kind-hyperscale-labs -n soc-lab port-forward --address 127.0.0.1 svc/soc-temporal 18233:8233
+```
+
+This optional deployment runs the application components in one pod with a shared process namespace, so SPIRE can attest executable paths without sharing the node's PID namespace. Production deployments would use separate pods and the SPIFFE Helm charts with Kubernetes service account attestation. Remove it with `make k8s-down`. The Kubernetes manifests were parsed but not deployed when this lab was written.
+
+> **Common errors and fixes**
+> - Kubernetes pods restart at startup: gateways retry dependency connections, but a container may exit if SPIRE or another service starts slowly. Kubernetes restarts it; check `kubectl --context kind-hyperscale-labs -n soc-lab logs deployment/soc --all-containers --tail=20`.
+> - `ImagePullBackOff`: rerun `make k8s-up` to reload the local image into kind.
+
+## Clean up
+
+```bash
+make down    # stop containers, keep data
+make clean   # delete containers, volumes, keys, and audit data
+```
+
+## Security & hardening
+
+- **Keep the gateway as the only path to tools.** The protected mock accepts only the gateway's SPIFFE ID. Remove `mock-open` outside this lab.
+- **Harden SPIRE attestation.** The lab attests executable paths for simplicity. In production, combine selectors and use Kubernetes or Docker attestation. Restrict who can access the Workload API socket.
+- **Protect control dependencies.** Add authentication and TLS to Redis, OpenFGA, and Temporal, and use persistent, backed-up storage.
+- **Separate keys.** Store production signing keys in a KMS or HSM. Export audit checkpoints to immutable storage outside the gateway.
+- **Reduce approval fatigue.** Graduate only narrow actions, expire grants, and demote automatically on incidents.
+- **Secure artifacts.** Use signed, pinned container images. Store model weights and evaluation data in encrypted private storage, and verify their provenance before a model graduates.
+- **Account for actual usage.** Lab 1 charges fixed estimates. With real models, charge usage reported by the trusted inference service.
+
+## SRE focus: SLIs, SLOs & SLAs
+
+All targets below are **example targets** for this lab, not measured service guarantees.
+
+| SLI | Measurement | Example SLO |
+|---|---|---|
+| Decision latency | p99 time from receiving a request to authorizing it or starting an approval workflow; `soc_decision_latency_p99_seconds` | Under 100 ms over 7 days |
+| Kill-switch propagation | Time until both gateway replicas acknowledge a kill; `soc_kill_propagation_p99_seconds` | Under 1 second for 99% of switches |
+| Audit verification | `soc_audit_verify_success` and scheduled `verify-audit` runs | 100% of audit logs verify; any failure pages |
+| Human approval wait | Time between `pending` and `approval-received` audit entries for the same action trace | 95% of approvals decided within 10 minutes; expired requests never execute |
+
+An internal SLA could promise platform users that a global kill takes effect within 5 seconds. If approved actions are part of an external SLA, define whether waiting for human approval counts against it; usually it shouldn't.
+
+## Self-check
+
+<details>
+<summary>1. Why check both the tool and the resource?</summary>
+
+An agent may be allowed to isolate hosts generally but only for its own tenant. Checking only the tool would let it act across tenants; checking only the resource would let it use tools it wasn't granted.
+
+</details>
+
+<details>
+<summary>2. What happens if a gateway misses a Redis pub/sub message?</summary>
+
+Stored Redis state remains authoritative. The next request reads that state, and a one-second refresh updates each replica's local state. If Redis is unavailable, the gateway denies requests.
+
+</details>
+
+<details>
+<summary>3. Why recheck authorization after an analyst approves?</summary>
+
+Permissions or kill switches can change while the request waits. Approval confirms the proposed action; it doesn't override current policy.
+
+</details>
+
+<details>
+<summary>4. What can't the audit verifier detect?</summary>
+
+It can't detect removal of a matching suffix from both the log and checkpoint files unless newer checkpoints were saved elsewhere. It also can't prevent an attacker who controls the audit signing key from rewriting the log.
+
+</details>
+
+## Interview soundbites
+
+- "The gateway treats the model as untrusted input. Identity comes from mTLS, authorization is checked per tool and per resource, and every dependency failure denies the call."
+- "Autonomy is a signed, expiring grant tied to a model version, a tool, and evaluation evidence. A kill switch revokes it permanently."
+- "I write an audit intent before the side effect, and I recheck policy when a long-running approval completes."
+
+## Write up
+
+Use the [writeup template](/labs#my-runs). Include:
+
+- Your decision latency and kill-switch measurements over the week.
+- Which TODO you designed differently from the reference, and why.
+- Any failure you observed, with the relevant logs or trace IDs.
+- What you would change to run this gateway across several regions.
+
+<Checklist lab="lab1" />
+
+## References
+
+- [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk)
+- [SPIRE documentation](https://github.com/spiffe/spire/tree/main/doc)
+- [OpenFGA check API](https://openfga.dev/docs/interacting/relationship-queries)
+- [Temporal Go SDK](https://docs.temporal.io/develop/go)
+- [Lesson 52: MCP gateways](/lessons/52-mcp-a2a-gateways-fleet-scale)
+- [Lesson 58: agent identity and delegated authorization](/lessons/58-agent-identity-delegated-authorization)

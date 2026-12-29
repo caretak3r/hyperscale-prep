@@ -1,0 +1,325 @@
+---
+title: "Lab 0 — Environment setup"
+---
+
+import Checklist from '../../components/labs/Checklist'
+
+# Lab 0 — Environment setup
+
+Code: [labs/00-env](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/00-env) · [Back to Labs](/labs)
+
+You'll create a three-node kind cluster in which one worker can use your RTX 3090, run a pod that asks that GPU who it is, and collect GPU metrics in Prometheus and Grafana. Allow about an hour, mostly for downloads.
+
+## Concepts you'll learn
+
+**A GPU reaches a pod through several layers.** The host's NVIDIA driver controls the hardware. The NVIDIA Container Toolkit injects GPU devices and driver libraries into containers. A kind node is itself a container, so the GPU has to be injected twice: once from your host into the kind worker, and again from the worker's containerd into your pod.
+
+**Kubernetes doesn't discover GPUs by itself.** The NVIDIA device plugin is a DaemonSet that reports `nvidia.com/gpu` to kubelet. The scheduler then treats that number as a resource. By default, a pod asking for one GPU gets it exclusively. The RTX 3090 has 24 GB of memory, but Kubernetes only counts devices; it doesn't schedule by memory.
+
+**Monitoring uses a separate path.** DCGM Exporter reads NVIDIA Data Center GPU Manager counters and exposes them as Prometheus metrics. Prometheus discovers the exporter through a `ServiceMonitor`, and Grafana queries Prometheus. Monitoring an idle GPU is still useful: it gives you the baseline you'll compare against in Lab 3.
+
+**Why this matters for CrowdStrike:** the role deploys models and agents across multi-cloud GPU workloads. An interviewer may ask how you would roll out a new GPU node pool, or how you would debug a model server stuck in `Pending`. Walking layer by layer, as in this lab, is the answer.
+
+**Threat model.** The host runtime change in this lab gives containers easier access to the GPU. That's acceptable on a personal lab machine. In a shared fleet, use a dedicated GPU node pool and restrict which workloads can request GPUs. Only the first worker in this cluster gets the GPU, so you can later see that other pods don't.
+
+```mermaid
+flowchart LR
+  H["Host driver and NVIDIA Container Toolkit"] --> W["kind GPU worker"]
+  W --> DP["NVIDIA device plugin"]
+  W --> P["gpu-smoke pod"]
+  W --> D["DCGM Exporter"]
+  D --> PR["Prometheus"]
+  PR --> G["Grafana"]
+```
+
+## Step 1 — Check the host
+
+Install Docker Engine, kind, kubectl, Helm 3, Go, Make, and Python 3. Your user needs to run `docker`. On Ubuntu or Debian:
+
+```bash
+nvidia-smi
+docker info --format '{{.DefaultRuntime}}'
+kind version
+kubectl version --client
+helm version
+```
+
+**Expected output (illustrative):** `nvidia-smi` shows `NVIDIA GeForce RTX 3090` and roughly 24576 MiB of memory. Docker's default runtime is probably `runc` before you configure it.
+
+**Why:** start at the lowest layer. If the host driver is broken, nothing above it will work.
+
+**Verify:** all five commands exit successfully. If you don't want to change your current Kubernetes context, the lab scripts still use the explicit context `kind-hyperscale-labs`, although creating a kind cluster switches your current context.
+
+**What just happened:** you established that the driver talks to the card. `nvidia-smi` on the host says nothing yet about containers.
+
+> **Common errors and fixes**
+> - `nvidia-smi` reports that it can't communicate with the driver: install or repair the host driver and reboot.
+> - Docker reports permission denied: fix Docker permissions for your user, for example by adding yourself to the `docker` group and logging in again. Membership in that group is effectively root on the host.
+
+## Step 2 — Configure the container toolkit
+
+```bash
+sudo apt-get update && sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg2
+curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
+  sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
+  sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+sudo apt-get update
+sudo apt-get install -y nvidia-container-toolkit
+
+sudo nvidia-ctk runtime configure --runtime=docker --set-as-default --cdi.enabled
+sudo nvidia-ctk config --set accept-nvidia-visible-devices-as-volume-mounts=true --in-place
+sudo systemctl restart docker
+
+docker run --rm -v /dev/null:/var/run/nvidia-container-devices/all ubuntu:24.04 nvidia-smi -L
+```
+
+**Expected output (illustrative):**
+
+```text
+GPU 0: NVIDIA GeForce RTX 3090 (UUID: GPU-...)
+```
+
+**Why:** kind can't pass `docker run --gpus` to its node containers. NVIDIA's documented workaround is to mount `/dev/null` at the special path `/var/run/nvidia-container-devices/all`. The NVIDIA runtime interprets that mount as a request for GPUs. The second `nvidia-ctk` command enables this behavior.
+
+**Verify:** the container prints the same GPU as the host.
+
+**What just happened:** Docker now uses the NVIDIA runtime by default. This is the setup described in the [NVIDIA nvkind README](https://github.com/NVIDIA/nvkind). Restarting Docker briefly stops running containers on your machine.
+
+> **Common errors and fixes**
+> - `nvidia-smi: not found` or exit code 127 in the container: check `docker info --format '{{.DefaultRuntime}}'` and `/etc/nvidia-container-runtime/config.toml`, then restart Docker.
+> - You run rootless Docker: rootless configuration lives in a different file. Use a standard Docker Engine setup for this lab, or follow NVIDIA's rootless instructions.
+
+**Windows with WSL2:** install the NVIDIA driver on Windows, not a separate Linux driver inside WSL. Use Docker Engine inside WSL2 Ubuntu with systemd enabled, run these commands in that distribution, and keep the repository on the Linux filesystem (for example under `~/`), not under `/mnt/c`. If Windows `nvidia-smi` works but WSL doesn't, update the Windows driver and run `wsl --update`. Recheck the container test above before continuing.
+
+## Step 3 — Read the cluster configuration and create the cluster
+
+From the root of your checkout:
+
+```bash
+cd labs/00-env
+cat kind.yaml
+```
+
+The file creates a control plane, a GPU worker, and a CPU worker. The GPU worker has the label `nvidia.com/gpu.present: "true"`, which matches the device plugin's default affinity, and the special mount from step 2. The extra CPU worker gives you somewhere to reschedule CPU workloads on Failure Day.
+
+Create only the cluster first if you want to inspect each layer. The full script in step 5 reuses an existing cluster:
+
+```bash
+kind create cluster --name hyperscale-labs --config kind.yaml --wait 120s
+kubectl --context kind-hyperscale-labs get nodes -L nvidia.com/gpu.present
+docker exec hyperscale-labs-worker nvidia-smi -L
+```
+
+**Expected output (illustrative):** three nodes are `Ready`. `hyperscale-labs-worker` has label `true`, and the last command prints the RTX 3090.
+
+**Why:** checking the worker container separates "the node can't see the GPU" from "the pod can't see the GPU."
+
+**Verify:** at this point the worker may already see the GPU, but the Kubernetes node won't advertise `nvidia.com/gpu` yet.
+
+**What just happened:** Docker injected the GPU into the worker container. Kubernetes still knows nothing about it.
+
+> **Common errors and fixes**
+> - Worker joins fail with `inotify` errors: raise `fs.inotify.max_user_instances` and `fs.inotify.max_user_watches`, as described in the troubleshooting section below.
+> - The GPU command fails inside the worker: delete the cluster with `make down`. Changing the host runtime doesn't update containers that were created earlier.
+
+## Step 4 — See what the setup does inside the worker
+
+Open `up.sh` and find the block that installs `nvidia-container-toolkit` inside `hyperscale-labs-worker`. It repeats the steps that NVIDIA's `nvkind` performs:
+
+1. Install the toolkit inside the worker.
+2. Run `nvidia-ctk runtime configure --runtime=containerd --config-source=file`.
+3. Restart the worker's containerd.
+4. Create a Kubernetes `RuntimeClass` named `nvidia`.
+
+**Expected output:** this is a reading step. In the next step you'll see `apt-get` output from the worker on the first run.
+
+**Why:** the worker's own container runtime launches pods. Configuring only the host doesn't configure that inner runtime.
+
+**Verify:** skip ahead to step 5, then return and run:
+
+```bash
+docker exec hyperscale-labs-worker grep -n nvidia /etc/containerd/config.toml
+kubectl --context kind-hyperscale-labs get runtimeclass
+```
+
+**What just happened:** the worker now has an inner NVIDIA runtime, and Kubernetes has a named way to select it.
+
+> **Common errors and fixes**
+> - The inner package installation fails behind a proxy: configure Docker and the worker network to reach Ubuntu and NVIDIA package servers.
+> - You prefer NVIDIA's tool: install `nvkind` with `go install github.com/NVIDIA/nvkind/cmd/nvkind@latest`, run `make down`, then `make up NVKIND=1`.
+
+## Step 5 — Install GPU scheduling and monitoring
+
+```bash
+make up
+```
+
+**Expected output (illustrative):** Helm reports each release as deployed, the smoke test prints an `nvidia-smi` table, and the last line is:
+
+```text
+Cluster hyperscale-labs is ready (kubectl context kind-hyperscale-labs).
+```
+
+**Why:** monitoring is installed before DCGM Exporter because the exporter creates a Prometheus Operator `ServiceMonitor`, and monitoring installs that custom resource definition. The device plugin and DCGM Exporter are pinned chart versions that were rendered and checked when this lab was written.
+
+**Verify:**
+
+```bash
+kubectl --context kind-hyperscale-labs get nodes -o custom-columns='NAME:.metadata.name,GPU:.status.allocatable.nvidia\.com/gpu'
+kubectl --context kind-hyperscale-labs -n nvidia get pods -o wide
+make smoke
+```
+
+The first worker should report `1` GPU. The finished smoke pod releases the GPU.
+
+**What just happened:** the device plugin registered the GPU with kubelet. The `gpu-smoke` pod requested it, the scheduler placed it on the GPU worker, and containerd started it with the `nvidia` runtime.
+
+> **Common errors and fixes**
+> - The device plugin DaemonSet has zero pods: the worker is missing the `nvidia.com/gpu.present=true` label.
+> - Smoke pod stays `Pending` with `Insufficient nvidia.com/gpu`: another pod is holding your only GPU. Run `make debug`.
+> - Helm reports an unknown field: you overrode a chart version. Rerun with the default versions.
+
+## Step 6 — Read GPU metrics
+
+```bash
+make metrics
+make prometheus
+```
+
+**Expected output (illustrative):** `make metrics` returns JSON with one result for `DCGM_FI_DEV_FB_USED_BYTES`. The second command forwards Prometheus to `http://127.0.0.1:9090` until you press Ctrl+C.
+
+Try these queries in Prometheus:
+
+| Query | Meaning |
+|---|---|
+| `DCGM_FI_DEV_GPU_UTIL_RATIO` | Fraction of time the GPU was doing work, from 0 to 1 |
+| `DCGM_FI_DEV_FB_USED_BYTES` | GPU framebuffer memory in use |
+| `DCGM_FI_DEV_GPU_TEMP_CELSIUS` | GPU temperature |
+| `DCGM_FI_DEV_BOARD_POWER_WATTS` | Board power draw |
+
+In another terminal, or after stopping Prometheus:
+
+```bash
+make grafana
+```
+
+Open `http://127.0.0.1:3000`, sign in as `admin` with the password printed by the command, and open **Labs - RTX 3090**.
+
+**Why:** GPU utilization and GPU memory are different signals. A model can occupy almost all GPU memory while doing no computation. You'll use both signals and power to calculate cost later.
+
+**Verify:** the four dashboard panels show data after a scrape or two.
+
+**What just happened:** Prometheus scraped the exporter every 15 seconds. The dashboard is a ConfigMap with the label `grafana_dashboard: "1"`, which Grafana's sidecar loads automatically. DCGM Exporter 4.10 changed several metric names to include units; older tutorials often use `DCGM_FI_DEV_GPU_UTIL` and `DCGM_FI_DEV_FB_USED`. The dashboard queries support both.
+
+> **Common errors and fixes**
+> - Prometheus returns an empty result: wait 15–30 seconds and check **Status → Target health** for the DCGM target.
+> - Grafana has no dashboard: check that the ConfigMap has `grafana_dashboard: "1"`.
+> - `address already in use`: stop your local process on that port or change the left-hand port in the Makefile.
+
+## Step 7 — Now break it: ask for two GPUs
+
+```bash
+cat <<'EOF' | kubectl --context kind-hyperscale-labs apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-too-big
+spec:
+  containers:
+    - name: test
+      image: ubuntu:24.04
+      command: ["nvidia-smi"]
+      resources:
+        limits:
+          nvidia.com/gpu: 2
+EOF
+sleep 5
+kubectl --context kind-hyperscale-labs describe pod gpu-too-big | tail -n 15
+kubectl --context kind-hyperscale-labs -n nvidia logs ds/nvidia-device-plugin --tail=20
+kubectl --context kind-hyperscale-labs delete pod gpu-too-big
+```
+
+**Expected output (illustrative):** the pod is `Pending`, and its events contain a `FailedScheduling` message mentioning insufficient `nvidia.com/gpu`. The device plugin logs shouldn't show a new device registration.
+
+**Why:** this is the most common GPU platform incident you'll triage. The event tells you whether the problem is capacity, affinity, or a missing device plugin.
+
+**Verify:** deleting the pod removes it, and the GPU remains allocatable.
+
+**What just happened:** Kubernetes rejected the request before starting a container because no single node has two GPUs. A pod can't combine fractions of separate GPUs or spread one request across nodes.
+
+> **Common errors and fixes**
+> - No events appear: wait a few more seconds and describe the pod again.
+> - You forgot to delete the pod: it never runs, but it remains in the cluster until deleted. Delete it or run `make down` later.
+
+## Tear down
+
+```bash
+make down
+```
+
+This deletes only the `hyperscale-labs` cluster and its monitoring data. Save any measurements you want to keep first. To practice without a GPU, use `make up GPU=0` after deleting any existing lab cluster; that mode installs Kubernetes and monitoring only.
+
+## Security & hardening
+
+- Restrict the privileged device plugin and DCGM DaemonSets to the `nvidia` namespace. DCGM Exporter needs `SYS_ADMIN` for profiling metrics.
+- Access Prometheus and Grafana through `kubectl port-forward` bound to localhost.
+- In production, pull device plugin, exporter, and workload images from a controlled registry, pin digests, and verify signatures with cosign.
+- Separate GPU pools for different tenants. This kind setup is not a tenant isolation boundary.
+- When you later store training data, weights, and checkpoints, use encrypted private storage with least-privilege access.
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `make up` says Docker's default runtime isn't `nvidia` | Host setup skipped or Docker not restarted | Repeat step 2 |
+| Worker sees no GPU | Cluster predates the host configuration | `make down && make up` |
+| Node sees GPU, pod can't run `nvidia-smi` | Inner containerd lacks NVIDIA runtime | Run `make up` again and inspect `docker exec hyperscale-labs-worker cat /etc/containerd/config.toml` |
+| Device plugin not scheduled | Missing node label | Label `hyperscale-labs-worker` with `nvidia.com/gpu.present=true` |
+| No DCGM metrics | ServiceMonitor missing or DCGM pod failing | Check `kubectl --context kind-hyperscale-labs -n nvidia get servicemonitor,pods` |
+| Worker fails with too many open files or inotify errors | Host watch limits too low | Run `sudo sysctl -w fs.inotify.max_user_instances=1024 fs.inotify.max_user_watches=524288` |
+| Monitoring pods pending or slow | Not enough memory assigned to Docker or WSL | Give Docker more memory and rerun `make up` |
+
+## Self-check
+
+<details>
+<summary>1. Why isn't the host's NVIDIA Container Toolkit enough for pods in kind?</summary>
+
+kind runs each node as a container. The host runtime injects the GPU into that node container, and the node's inner containerd must inject it again into pods.
+
+</details>
+
+<details>
+<summary>2. A pod is Pending and requests nvidia.com/gpu: 1. What do you check?</summary>
+
+Check the pod's events, the node's allocatable resources, and the device plugin DaemonSet. If the node advertises zero GPUs, inspect the device plugin logs and node labels. If it advertises one, another workload may already hold it.
+
+</details>
+
+<details>
+<summary>3. Can DCGM_FI_DEV_GPU_UTIL_RATIO be low while memory usage is high?</summary>
+
+Yes. Loaded model weights stay in GPU memory even when no requests are running.
+
+</details>
+
+## Interview soundbites
+
+- "I debug GPU nodes from the bottom up: host driver, container runtime, device plugin, allocatable resources, then the workload."
+- "Kubernetes schedules GPU devices as counts. Memory admission has to come from the serving configuration and from telemetry."
+
+## Write up
+
+Record your driver, toolkit, and chart versions, any setup error you hit, and the idle GPU memory and power you saw in Grafana. Use the [writeup template](/labs#my-runs).
+
+<Checklist lab="lab0" />
+
+## References
+
+- [NVIDIA nvkind](https://github.com/NVIDIA/nvkind)
+- [Installing the NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+- [NVIDIA device plugin for Kubernetes](https://github.com/NVIDIA/k8s-device-plugin)
+- [Install DCGM Exporter](https://docs.nvidia.com/datacenter/dcgm/latest/installation/install-dcgm-exporter.html)
+- [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack)
+
+Next: [Lab 1 — Governed MCP tool gateway](/labs/01-mcp-gateway).

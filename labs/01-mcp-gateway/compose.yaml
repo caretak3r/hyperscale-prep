@@ -1,0 +1,145 @@
+name: soc-mcp-gateway
+
+x-lab: &lab
+  image: soc-mcp-gateway:${BUILD_VARIANT:-current}
+  build:
+    context: .
+    args:
+      BUILD_TAGS: ${BUILD_TAGS:-}
+  user: "${LAB_UID:-1000}:${LAB_GID:-1000}"
+  pid: "service:spire-agent"
+  environment: &env
+    REDIS_ADDR: redis:6379
+    OPENFGA_URL: http://openfga:8080
+    TEMPORAL_ADDR: temporal:7233
+    MOCK_URL: https://mock:8444/mcp
+    OPEN_MOCK_URL: http://mock-open:8088/mcp
+    GATEWAY_URL: https://gateway1:8443
+    GATEWAY2_URL: https://gateway2:8443
+    GATEWAY_REPLICAS: gateway1,gateway2
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  depends_on:
+    - spire-agent
+  networks:
+    - lab
+
+services:
+  redis:
+    image: redis:7.4
+    command: ["redis-server", "--appendonly", "yes", "--dir", "/data"]
+    volumes:
+      - redis-data:/data
+    networks: [lab]
+
+  openfga:
+    image: openfga/openfga:v1.23.1
+    command: ["run"]
+    networks: [lab]
+
+  temporal:
+    image: temporalio/temporal:1.11.0
+    user: "${LAB_UID:-1000}:${LAB_GID:-1000}"
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/temporal/temporal.db"]
+    ports:
+      - "127.0.0.1:8233:8233"
+    volumes:
+      - ./.state/temporal:/temporal
+    networks: [lab]
+
+  spire-server:
+    image: ghcr.io/spiffe/spire-server:1.17.0
+    command: ["-config", "/etc/spire/server/server.conf"]
+    volumes:
+      - ./spire/server.conf:/etc/spire/server/server.conf:ro
+      - spire-server-data:/var/lib/spire/server
+    networks: [lab]
+
+  spire-agent:
+    image: ghcr.io/spiffe/spire-agent:1.17.0
+    command: ["-config", "/etc/spire/agent/agent.conf", "-joinTokenFile", "/etc/spire/agent/join-token"]
+    volumes:
+      - ./spire/agent.conf:/etc/spire/agent/agent.conf:ro
+      - ./.state/bootstrap/bundle.crt:/etc/spire/agent/bundle.crt:ro
+      - ./.state/bootstrap/join-token:/etc/spire/agent/join-token:ro
+      - spire-agent-data:/var/lib/spire/agent
+      - spire-socket:/run/spire/agent/public
+    depends_on:
+      - spire-server
+    networks: [lab]
+
+  mock:
+    <<: *lab
+    command: ["/opt/lab/mock", "mock"]
+    volumes:
+      - spire-socket:/run/spire/agent/public:ro
+    depends_on: [spire-agent]
+
+  mock-open:
+    <<: *lab
+    # Intentionally unauthenticated baseline. It contains only synthetic data.
+    environment:
+      <<: *env
+      LISTEN_ADDR: ":8088"
+    command: ["/opt/lab/lab", "mock-open"]
+    depends_on: [spire-agent]
+
+  gateway1:
+    <<: *lab
+    environment:
+      <<: *env
+      REPLICA: gateway1
+    command: ["/opt/lab/gateway", "gateway"]
+    volumes: &gateway-volumes
+      - spire-socket:/run/spire/agent/public:ro
+      - ./.state/data:/data
+      - ./.state/keys/audit.key:/keys/audit.key:ro
+      - ./.state/keys/audit.pub:/keys/audit.pub:ro
+      - ./.state/keys/analyst-a.pub:/keys/analyst-a.pub:ro
+      - ./.state/keys/analyst-b.pub:/keys/analyst-b.pub:ro
+      - ./.state/keys/release.pub:/keys/release.pub:ro
+    depends_on: [spire-agent, redis, openfga, temporal, mock]
+
+  gateway2:
+    <<: *lab
+    environment:
+      <<: *env
+      REPLICA: gateway2
+    command: ["/opt/lab/gateway", "gateway"]
+    volumes: *gateway-volumes
+    depends_on: [spire-agent, redis, openfga, temporal, mock]
+
+  init:
+    image: soc-mcp-gateway:${BUILD_VARIANT:-current}
+    profiles: ["tools"]
+    user: "${LAB_UID:-1000}:${LAB_GID:-1000}"
+    volumes:
+      - ./.state/keys:/keys
+    networks: [lab]
+    depends_on: [openfga]
+    environment:
+      OPENFGA_URL: http://openfga:8080
+
+  runner:
+    <<: *lab
+    profiles: ["tools"]
+    # The demo runner simulates the operator and both analysts with disposable lab keys.
+    volumes:
+      - spire-socket:/run/spire/agent/public:ro
+      - ./.state/data:/data:ro
+      - ./.state/keys:/keys:ro
+    depends_on: [spire-agent]
+
+networks:
+  lab:
+
+volumes:
+  redis-data:
+  spire-server-data:
+  spire-agent-data:
+  spire-socket:

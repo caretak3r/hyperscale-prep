@@ -1,0 +1,329 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: soc
+  namespace: soc-lab
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: soc
+  template:
+    metadata:
+      labels:
+        app: soc
+    spec:
+      nodeSelector:
+        labs.hyperscale-prep/role: cpu
+      automountServiceAccountToken: false
+      shareProcessNamespace: true
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: prepare
+          image: soc-mcp-gateway:current
+          imagePullPolicy: Never
+          command:
+            - /bin/sh
+            - -c
+            - mkdir -p /data/agent /data/data /data/redis /data/temporal &&
+              chown 1000:1000 /data/agent /data/data /data/temporal && chmod 777
+              /data/redis /public
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: spire-public
+              mountPath: /public
+      containers:
+        - name: redis
+          image: redis:7.4
+          command:
+            - redis-server
+            - --appendonly
+            - yes
+            - --dir
+            - /data
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              subPath: redis
+        - name: openfga
+          image: openfga/openfga:v1.23.1
+          args:
+            - run
+        - name: temporal
+          image: temporalio/temporal:1.11.0
+          args:
+            - server
+            - start-dev
+            - --ip
+            - 0.0.0.0
+            - --db-filename
+            - /data/temporal.db
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              subPath: temporal
+        - name: spire-agent
+          image: ghcr.io/spiffe/spire-agent:1.17.0
+          args:
+            - -config
+            - /etc/spire/agent/agent.conf
+            - -joinTokenFile
+            - /etc/spire/agent/join-token
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/spire/agent/agent.conf
+              subPath: agent.conf
+            - name: bootstrap
+              mountPath: /etc/spire/agent/bundle.crt
+              subPath: bundle.crt
+            - name: bootstrap
+              mountPath: /etc/spire/agent/join-token
+              subPath: join-token
+            - name: data
+              mountPath: /var/lib/spire/agent
+              subPath: agent
+            - name: spire-public
+              mountPath: /run/spire/agent/public
+        - name: mock
+          image: soc-mcp-gateway:current
+          imagePullPolicy: Never
+          command:
+            - /opt/lab/mock
+            - mock
+          env:
+            - name: REDIS_ADDR
+              value: 127.0.0.1:6379
+            - name: OPENFGA_URL
+              value: http://127.0.0.1:8080
+            - name: TEMPORAL_ADDR
+              value: 127.0.0.1:7233
+            - name: MOCK_URL
+              value: https://127.0.0.1:8444/mcp
+            - name: OPEN_MOCK_URL
+              value: http://127.0.0.1:8088/mcp
+            - name: GATEWAY_URL
+              value: https://127.0.0.1:8443
+            - name: GATEWAY2_URL
+              value: https://127.0.0.1:8445
+            - name: GATEWAY_REPLICAS
+              value: gateway1,gateway2
+            - name: LISTEN_ADDR
+              value: :8444
+          volumeMounts:
+            - name: spire-public
+              mountPath: /run/spire/agent/public
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+        - name: mock-open
+          image: soc-mcp-gateway:current
+          imagePullPolicy: Never
+          command:
+            - /opt/lab/lab
+            - mock-open
+          env:
+            - name: REDIS_ADDR
+              value: 127.0.0.1:6379
+            - name: OPENFGA_URL
+              value: http://127.0.0.1:8080
+            - name: TEMPORAL_ADDR
+              value: 127.0.0.1:7233
+            - name: MOCK_URL
+              value: https://127.0.0.1:8444/mcp
+            - name: OPEN_MOCK_URL
+              value: http://127.0.0.1:8088/mcp
+            - name: GATEWAY_URL
+              value: https://127.0.0.1:8443
+            - name: GATEWAY2_URL
+              value: https://127.0.0.1:8445
+            - name: GATEWAY_REPLICAS
+              value: gateway1,gateway2
+            - name: LISTEN_ADDR
+              value: :8088
+          volumeMounts:
+            - name: spire-public
+              mountPath: /run/spire/agent/public
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+        - name: gateway1
+          image: soc-mcp-gateway:current
+          imagePullPolicy: Never
+          command:
+            - /opt/lab/gateway
+            - gateway
+          env:
+            - name: REDIS_ADDR
+              value: 127.0.0.1:6379
+            - name: OPENFGA_URL
+              value: http://127.0.0.1:8080
+            - name: TEMPORAL_ADDR
+              value: 127.0.0.1:7233
+            - name: MOCK_URL
+              value: https://127.0.0.1:8444/mcp
+            - name: OPEN_MOCK_URL
+              value: http://127.0.0.1:8088/mcp
+            - name: GATEWAY_URL
+              value: https://127.0.0.1:8443
+            - name: GATEWAY2_URL
+              value: https://127.0.0.1:8445
+            - name: GATEWAY_REPLICAS
+              value: gateway1,gateway2
+            - name: REPLICA
+              value: gateway1
+            - name: LISTEN_ADDR
+              value: :8443
+          volumeMounts:
+            - name: spire-public
+              mountPath: /run/spire/agent/public
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: keys
+              mountPath: /keys
+              readOnly: true
+            - name: data
+              mountPath: /data
+              subPath: data
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+        - name: gateway2
+          image: soc-mcp-gateway:current
+          imagePullPolicy: Never
+          command:
+            - /opt/lab/gateway
+            - gateway
+          env:
+            - name: REDIS_ADDR
+              value: 127.0.0.1:6379
+            - name: OPENFGA_URL
+              value: http://127.0.0.1:8080
+            - name: TEMPORAL_ADDR
+              value: 127.0.0.1:7233
+            - name: MOCK_URL
+              value: https://127.0.0.1:8444/mcp
+            - name: OPEN_MOCK_URL
+              value: http://127.0.0.1:8088/mcp
+            - name: GATEWAY_URL
+              value: https://127.0.0.1:8443
+            - name: GATEWAY2_URL
+              value: https://127.0.0.1:8445
+            - name: GATEWAY_REPLICAS
+              value: gateway1,gateway2
+            - name: REPLICA
+              value: gateway2
+            - name: LISTEN_ADDR
+              value: :8445
+          volumeMounts:
+            - name: spire-public
+              mountPath: /run/spire/agent/public
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: keys
+              mountPath: /keys
+              readOnly: true
+            - name: data
+              mountPath: /data
+              subPath: data
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+        - name: runner
+          image: soc-mcp-gateway:current
+          imagePullPolicy: Never
+          command:
+            - sleep
+            - infinity
+          env:
+            - name: REDIS_ADDR
+              value: 127.0.0.1:6379
+            - name: OPENFGA_URL
+              value: http://127.0.0.1:8080
+            - name: TEMPORAL_ADDR
+              value: 127.0.0.1:7233
+            - name: MOCK_URL
+              value: https://127.0.0.1:8444/mcp
+            - name: OPEN_MOCK_URL
+              value: http://127.0.0.1:8088/mcp
+            - name: GATEWAY_URL
+              value: https://127.0.0.1:8443
+            - name: GATEWAY2_URL
+              value: https://127.0.0.1:8445
+            - name: GATEWAY_REPLICAS
+              value: gateway1,gateway2
+          volumeMounts:
+            - name: spire-public
+              mountPath: /run/spire/agent/public
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: runner-keys
+              mountPath: /keys
+              readOnly: true
+            - name: data
+              mountPath: /data
+              subPath: data
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: conf
+          configMap:
+            name: spire-conf
+        - name: data
+          persistentVolumeClaim:
+            claimName: soc-data
+        - name: spire-public
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: bootstrap
+          secret:
+            secretName: soc-spire-bootstrap
+        - name: keys
+          secret:
+            secretName: soc-gateway-keys
+            defaultMode: 288
+        - name: runner-keys
+          secret:
+            secretName: soc-runner-keys
+            defaultMode: 288
