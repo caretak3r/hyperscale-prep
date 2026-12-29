@@ -6,10 +6,441 @@ import Checklist from '../../components/labs/Checklist'
 
 # Failure Day
 
-Week 7, Feb 9–16, 2027. A full walkthrough and code are being prepared.
+Code: [labs/04-failure-day](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/04-failure-day) · Week 7, Feb 9–16, 2027
 
-## Plan
+Failure Day runs against the stack you built in Labs 1–3 on your kind cluster. You record a healthy baseline, then cause four failures: a stopped kind node, a full volume, a network cut, and optionally a deleted vLLM pod. For each drill you write a hypothesis first, watch metrics, logs, and events, compare what happened with what you expected, recover, and measure the SLO impact. You finish with a postmortem.
 
-Record a baseline, stop a kind worker, fill a bounded disk volume, and cut network access between services. Restore each service and write a postmortem describing the effect on SLOs.
+The drill scripts only target the `kind-hyperscale-labs` context and refuse to run if that context doesn't exist. The disk drill writes only into size-limited volumes.
+
+**What was verified while writing this lab:** the scripts pass `bash -n`, and the manifests parse as YAML. Docker, kind, and a GPU were not available on the machine that wrote this page, so none of the drill output below was observed. Every expected output is marked **illustrative**. Record your own.
+
+## Concepts you'll learn
+
+**A failure drill is an experiment.** Write the hypothesis before you inject the failure: what should break, what should keep working, and how long recovery should take. Without a hypothesis, you tend to explain whatever you see after the fact.
+
+**Kubernetes recovery depends on controllers and timeouts.** When a node stops reporting, the node controller marks it `NotReady` and later `Unknown`. Pods on that node aren't replaced immediately. The timing depends on node monitor settings and eviction timeouts, so measure it instead of assuming a number.
+
+**Disk pressure is a node and pod problem.** A container that fills its own limited volume gets write errors. A node whose disk fills can evict pods. This lab keeps the failure inside bounded volumes so the node and your host stay healthy, and you observe the application-level effect of `ENOSPC`.
+
+**Network failure is not the same as process failure.** A process can be running and healthy while packets are dropped. Readiness probes, client timeouts, and retries decide whether users see errors, delays, or silent stalls.
+
+**NetworkPolicy is enforced by the CNI, not by the API server.** A policy can be accepted and stored even if the cluster's network plugin doesn't enforce it. kind's default CNI is kindnet. Test enforcement instead of assuming it.
+
+**Postmortems turn incidents into changes.** A good postmortem has a timeline, impact measured against SLOs, contributing causes, what went well, and action items with owners. It avoids blame.
+
+**Mapping to CrowdStrike:** the role includes durable workflows, retries and recovery, staged rollout and rollback, kill switches, and auditability. In an interview, describe how your platform behaves when a node, disk, or network dependency fails, and how you prove that audit records survived.
+
+![Failure Day drills and postmortem flow](/labs-04-failure-day.png)
+
+```mermaid
+flowchart LR
+  B["Healthy baseline"] --> N["Stop a kind node"]
+  B --> D["Fill a bounded volume"]
+  B --> W["Cut the network"]
+  B --> G["Evict the vLLM pod"]
+  N --> O["Metrics, logs, events"]
+  D --> O
+  W --> O
+  G --> O
+  O --> R["Recover and verify"]
+  R --> P["Postmortem with SLO impact"]
+```
+
+## Step 1 — Start the stack and record a baseline
+
+Start the pieces you want to test. Lab 1 and Lab 3 are the main targets.
+
+```bash
+cd ~/hyperscale-prep/labs/01-mcp-gateway
+make k8s-up
+cd ../03-training-serving
+make k8s-up
+cd ../04-failure-day
+kubectl --context kind-hyperscale-labs get nodes -o wide
+kubectl --context kind-hyperscale-labs get pods -A -o wide
+make baseline
+```
+
+**Expected output (illustrative):**
+
+```text
+NAME                          STATUS   ROLES           AGE   VERSION
+hyperscale-labs-control-plane Ready    control-plane   ...   ...
+hyperscale-labs-worker        Ready    <none>          ...   ...
+hyperscale-labs-worker2       Ready    <none>          ...   ...
+Baseline saved in .state/baseline-<timestamp>
+```
+
+Lab 1 pins its pod to the CPU worker labeled `labs.hyperscale-prep/role: cpu`, which is `hyperscale-labs-worker2`. Lab 3's vLLM pod selects the GPU worker `hyperscale-labs-worker`. Confirm this with the `NODE` column before the drills.
+
+**Hypothesis to write first:** the baseline shows all nodes Ready, the Lab 1 audit log verifies, and the Lab 3 queue has no stuck jobs.
+
+**Why:** Without a baseline you can't tell which symptoms the drill caused.
+
+**Verify:** `.state/baseline-*/audit.txt` shows the audit verification result. `ns-soc-lab.txt`, `ns-soc-eval.txt`, and `ns-soc-serving.txt` show which labs are deployed.
+
+**What just happened:** The baseline script saved nodes, pods, events, namespace presence, audit verification, and queue status into a timestamped directory.
+
+**Abort conditions:** stop a drill and run `make cleanup` if the host disk fills, Docker becomes unresponsive, or workloads outside these labs are affected.
+
+> **Common errors and fixes**
+> - `Context kind-hyperscale-labs not found`: create the cluster from Lab 0.
+> - `Missing required command: docker`: start or install Docker.
+> - Audit verification fails before any drill: fix Lab 1 first, or note it as a pre-existing issue.
+
+## Step 2 — Drill 1: stop one kind worker
+
+```bash
+make node-cpu HOLD=120
+```
+
+To stop the GPU worker instead, run `make node-gpu HOLD=120`.
+
+**Hypothesis:** stopping the CPU worker makes the Lab 1 pod unavailable. The node becomes `NotReady`. Because Lab 1 runs as one pod with local state on that node, it won't move to another node while the node is stopped. After the node starts, the pod recovers.
+
+**Expected output (illustrative):**
+
+```text
+[..] pods on hyperscale-labs-worker2 before the drill
+[..] stopping kind node hyperscale-labs-worker2 for 120 seconds
+[..] starting hyperscale-labs-worker2
+node/hyperscale-labs-worker2 condition met
+[..] pods after recovery
+```
+
+**What to watch:**
+
+```bash
+kubectl --context kind-hyperscale-labs get nodes -w
+kubectl --context kind-hyperscale-labs -n soc-lab get pods -o wide -w
+kubectl --context kind-hyperscale-labs -n soc-lab get events --sort-by=.lastTimestamp
+kubectl --context kind-hyperscale-labs -n soc-lab logs deployment/soc -c gateway1 --tail=50
+```
+
+In Grafana, watch gateway metrics from Lab 1 if you scraped them, and DCGM metrics if you stopped the GPU worker.
+
+**Expected behavior versus failure modes:**
+- Expected: the node becomes unreachable, requests to Lab 1 fail while it is down, and the pod returns after the node returns.
+- Failure mode: the pod stays unavailable after the node is Ready, for example because a volume can't be mounted or a dependency such as SPIRE didn't recover.
+- Failure mode: clients hang instead of failing quickly because they have no timeout.
+
+**Recovery:** the script starts the node again and waits for Ready, including if you interrupt it. Then run:
+
+```bash
+kubectl --context kind-hyperscale-labs -n soc-lab exec deployment/soc -c runner -- /opt/lab/lab demo 1
+kubectl --context kind-hyperscale-labs -n soc-lab exec deployment/soc -c runner -- /opt/lab/verify-audit
+```
+
+**SLO impact:** measure the time from `docker stop` until the demo succeeds again. Compare it with your Lab 1 availability target. Count failed requests during the outage.
+
+**What just happened:** `docker stop` paused the kind node container, which is the worker's machine from Kubernetes' point of view. The control plane kept running on the control-plane node. Recovery depended on the kubelet on the restarted node reconnecting and restarting its pods.
+
+> **Common errors and fixes**
+> - `No such container`: list nodes with `docker ps -a` and check the cluster name.
+> - The script is interrupted: it still tries to start the node. Run `make cleanup` if it doesn't.
+> - Stopping the GPU worker also stops GPU monitoring on that node.
+
+## Step 3 — Drill 2: fill a bounded volume
+
+```bash
+make disk
+```
+
+**Hypothesis:** writes to the 64 MiB tmpfs fail with "No space left on device" after about 64 MiB. The disk-backed 32 MiB volume fails the same way at its limit. The pod keeps running, because the failure is inside its volumes rather than the node's disk.
+
+**Expected output (illustrative):**
+
+```text
+[..] free space before
+[..] writing 8 MiB chunks into the 64 MiB tmpfs until it fails
+wrote chunk 1 to /bounded
+...
+write <n> to /bounded failed: dd: error writing '...': No space left on device
+```
+
+**What to watch:**
+
+```bash
+kubectl --context kind-hyperscale-labs -n failure-day describe pod disk-filler
+kubectl --context kind-hyperscale-labs describe node hyperscale-labs-worker2 | grep -A 5 Conditions
+df -h
+```
+
+**Expected behavior versus failure modes:**
+- Expected: `dd` reports no space, and the pod stays `Running`.
+- Failure mode: the pod is killed with `OOMKilled`, because a memory-backed `emptyDir` counts against the container's memory limit.
+- Failure mode: an application treats a failed write as success, which for a queue or audit log means lost records.
+
+**Recovery:**
+
+```bash
+kubectl --context kind-hyperscale-labs delete namespace failure-day
+```
+
+**SLO impact:** this drill doesn't send user traffic. Use it to decide how the queue and audit log should behave when writes fail. In Lab 3, the queue stores jobs in SQLite on a persistent volume; a full volume should make submissions fail visibly rather than disappear.
+
+**What just happened:** The pod mounted two `emptyDir` volumes with `sizeLimit`. The script wrote 8 MiB chunks until the kernel refused the write. The limits kept the failure away from the node filesystem.
+
+**Now break it:** relate this to a real service. If the Lab 1 audit log couldn't be written, should the gateway allow the action? Lab 1 writes an audit intent before the side effect; explain what should happen if that write fails.
+
+> **Common errors and fixes**
+> - The image can't be pulled: check network access to pull `busybox:1.37`.
+> - The pod is `Pending`: the CPU worker label may be missing. Check node labels.
+> - The pod is `OOMKilled`: the tmpfs usage exceeded the memory limit. Record it as a finding.
+
+## Step 4 — Drill 3: cut the network
+
+```bash
+make network-netem HOLD=60
+make network-policy
+```
+
+**Hypothesis:** with 100% packet loss on the Lab 1 node's network interface, the node may stop reporting to the control plane, and requests that cross the node network fail or time out. Traffic inside the same pod may still work, because Lab 1 runs its services as containers in one pod that share a network namespace. After the rule is removed, requests recover.
+
+**Expected output (illustrative):**
+
+```text
+[..] baseline demo
+[..] adding 100% packet loss on hyperscale-labs-worker2 eth0 for 60 seconds
+qdisc netem ... root ... loss 100%
+[..] demo while the network is cut (expect failures or timeouts)
+[..] removing netem from hyperscale-labs-worker2 eth0
+[..] demo after recovery
+```
+
+**What to watch:**
+
+```bash
+kubectl --context kind-hyperscale-labs get nodes -w
+kubectl --context kind-hyperscale-labs -n soc-lab get events --sort-by=.lastTimestamp
+kubectl --context kind-hyperscale-labs -n soc-lab logs deployment/soc -c gateway1 --tail=100
+```
+
+**Expected behavior versus failure modes:**
+- Expected: cross-node traffic fails while loss is applied, and recovers when the rule is removed.
+- Failure mode: the demo still passes because the runner and gateway are in the same pod. That is still a useful result: it shows which calls depend on the node network.
+- Failure mode: the node is marked `NotReady` and stays unhealthy after the rule is removed.
+
+**NetworkPolicy check:** `make network-policy` applies a deny-all ingress policy to the Lab 1 pod and reruns the demo. If the demo still succeeds, the CNI isn't enforcing the policy. Record that result. Don't treat a stored policy as protection.
+
+**Recovery:** the netem script removes the rule on exit. Then:
+
+```bash
+make cleanup
+kubectl --context kind-hyperscale-labs -n soc-lab exec deployment/soc -c runner -- /opt/lab/lab demo 1
+```
+
+**SLO impact:** measure failed or timed-out demos during the cut and the time to recovery after the rule is removed.
+
+**What just happened:** `tc qdisc ... netem loss 100%` made the node's kernel drop outgoing packets on `eth0`. If `tc` wasn't installed in the node, the script installed `iproute2` inside that kind node.
+
+> **Common errors and fixes**
+> - `RTNETLINK answers: File exists`: a qdisc is already present. Run `make cleanup`.
+> - The node can't install `iproute2`: the node needs network access to its package repository.
+> - The NetworkPolicy remains: delete it with `make cleanup`.
+
+## Step 5 — Optional drill 4: evict the vLLM pod
+
+```bash
+cd ~/hyperscale-prep/labs/03-training-serving
+kubectl --context kind-hyperscale-labs -n soc-serving port-forward service/queue 8081:8081
+# in another terminal
+.venv/bin/python queue_service.py submit --count 20
+cd ../04-failure-day
+make gpu
+```
+
+**Hypothesis:** deleting the vLLM pod interrupts in-flight requests. The queue requeues jobs that fail, KEDA keeps the deployment at one replica while jobs remain, and jobs complete after the model loads again.
+
+**Expected output (illustrative):**
+
+```text
+[..] before
+[..] <time> soc-serving/vllm-... Terminating; soc-serving/queue-... Running;
+...
+```
+
+**What to watch:** queue status, vLLM pod restarts, KEDA replica count, and Grafana panels for queue depth and GPU utilization.
+
+```bash
+kubectl --context kind-hyperscale-labs -n soc-serving get pods,deploy
+.venv/bin/python ../03-training-serving/queue_service.py status
+```
+
+**Expected behavior versus failure modes:**
+- Expected: jobs are retried and eventually marked done.
+- Failure mode: jobs stay in `processing` if the queue process stops between claiming a job and finishing it. On startup the queue resets `processing` jobs to `queued`.
+- Failure mode: vLLM fails to restart because of GPU memory still held by the old process.
+
+**Recovery:** wait for the vLLM pod to become ready, or scale it through KEDA by leaving jobs queued. Check that completed jobs have results.
+
+**SLO impact:** measure the time from deletion until the queue is drained, and compare it with normal processing time.
+
+**What just happened:** The deployment controller replaced the deleted pod. The queue worker caught request failures, set the job back to `queued`, and retried after a short delay.
+
+> **Common errors and fixes**
+> - `Lab 3 serving stack is not running`: run `make k8s-up` in Lab 3.
+> - No vLLM pod exists because the queue is empty: submit jobs first.
+
+## Step 6 — Restore the stack and verify audit logs
+
+```bash
+make cleanup
+make baseline
+kubectl --context kind-hyperscale-labs -n soc-lab exec deployment/soc -c runner -- /opt/lab/verify-audit
+```
+
+**Expected output (illustrative):**
+
+```text
+node/hyperscale-labs-worker condition met
+node/hyperscale-labs-worker2 condition met
+```
+
+**Why:** A drill isn't finished until the system is back to its baseline and the audit trail is intact.
+
+**Verify:** Compare the new baseline with the one from Step 1. All nodes should be Ready, lab pods should be Running, and audit verification should succeed.
+
+**What just happened:** Cleanup started stopped nodes, removed netem rules, deleted the NetworkPolicy and the `failure-day` namespace, and waited for nodes to be Ready.
+
+> **Common errors and fixes**
+> - A node stays `NotReady`: inspect `docker logs` for that node container and kubelet logs.
+> - Audit verification fails after recovery: save the output and include it in the postmortem.
+
+## Step 7 — Write the postmortem
+
+Copy this template into `pages/labs/runs/failure-day-postmortem.mdx` and add it to `pages/labs/runs/_meta.json`.
+
+```md
+---
+title: "Failure Day postmortem"
+---
+
+# Failure Day postmortem
+
+- **Date:**
+- **Environment:** kind version, Kubernetes version, CNI, GPU driver
+- **Drills run:**
+
+## Summary
+
+Two or three sentences: what failed, the user impact, and the recovery.
+
+## Timeline
+
+| Time (ET) | Drill | Event | Evidence |
+|---|---|---|---|
+
+## Impact against SLOs
+
+| SLI | Baseline | During drill | Recovery time | Example SLO | Met? |
+|---|---|---|---|---|---|
+
+## What happened in each drill
+
+Hypothesis, observation, and difference.
+
+## Contributing causes
+
+Include configuration, timeouts, missing limits, and assumptions.
+
+## What went well
+
+## Action items
+
+| Action | Owner | Priority | Done |
+|---|---|---|---|
+
+## Interview story
+
+Situation, action, measured result, and what you changed.
+```
+
+**Why:** The postmortem is the portfolio artifact. It shows that you can operate the system, not only build it.
+
+**Verify:** Every impact number points to a saved baseline, log, or metric. Label estimates.
+
+**What just happened:** You turned observations into a timeline and action items. For example, an action item might be adding client timeouts, enforcing NetworkPolicy with a CNI that supports it, or alerting when the queue stops draining.
+
+## Security & hardening
+
+- Run drills only on your own kind cluster. The scripts check for the `kind-hyperscale-labs` context.
+- Keep disk filling inside bounded volumes. Don't fill the host or node filesystem.
+- Remove netem rules and NetworkPolicies after drills with `make cleanup`.
+- Verify audit logs after every drill. A recovery that loses or corrupts audit records is a security incident, not only an availability incident.
+- If NetworkPolicy isn't enforced, don't rely on it for tenant isolation. Keep Lab 1's identity and authorization checks as the enforcement point.
+- Don't include secrets, real alerts, or employer data in the postmortem.
+
+## SRE focus: SLIs, SLOs & SLAs
+
+All targets below are **example targets**, not measured guarantees.
+
+| SLI | Measurement | Example SLO |
+|---|---|---|
+| Availability of Lab 1 demos | Successful demos divided by attempted demos | 99% over the drill window, excluding planned drills if you define them that way |
+| Recovery time after node loss | Time from stopping the node until the demo succeeds after restart | Record and compare with your target |
+| Queue completion after vLLM eviction | Time until all submitted jobs are done | Record cold start and retry time |
+| Audit integrity | `verify-audit` result after each drill | 100% verified |
+| Network recovery | Time from removing netem until the demo succeeds | Record and compare |
+
+An SLA is a promise to users, often with consequences. Use drill results to decide which recovery times you could promise.
+
+## Self-check
+
+<details>
+<summary>1. Why write a hypothesis before each drill?</summary>
+
+It makes the drill an experiment. You compare expected and observed behavior instead of rationalizing the result afterward.
+
+</details>
+
+<details>
+<summary>2. Why might the Lab 1 demo still pass during packet loss?</summary>
+
+The runner and gateway can be containers in the same pod, which share a network namespace and don't need the node interface for that call.
+
+</details>
+
+<details>
+<summary>3. Why isn't a stored NetworkPolicy proof of isolation?</summary>
+
+The API server stores the policy, but the CNI enforces it. If the CNI doesn't enforce NetworkPolicy, traffic still flows.
+
+</details>
+
+<details>
+<summary>4. Why can a memory-backed emptyDir cause an OOM kill?</summary>
+
+Its contents use memory charged to the pod. Filling it can exceed the memory limit.
+
+</details>
+
+<details>
+<summary>5. Why verify the audit log after recovery?</summary>
+
+Availability can return while records are missing or corrupted. Audit integrity is a separate requirement.
+
+</details>
+
+## Interview soundbites
+
+- "I start failure drills with a hypothesis and a baseline, and I measure recovery against an SLO instead of saying it recovered quickly."
+- "I test whether NetworkPolicy is enforced, because an accepted policy isn't necessarily an enforced one."
+- "After recovery I verify the audit chain, because a service can be up while its audit trail is broken."
+
+## Write up
+
+Publish the postmortem under [My runs](/labs/runs). Include the timeline, SLO impact, and action items. Then use it for mock interviews: explain one drill in four or five sentences.
 
 <Checklist lab="failure" />
+
+## References
+
+- [Kubernetes node shutdowns and node status](https://kubernetes.io/docs/concepts/architecture/nodes/)
+- [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+- [kind](https://kind.sigs.k8s.io/)
+- [tc-netem](https://man7.org/linux/man-pages/man8/tc-netem.8.html)
+- [Google SRE: postmortem culture](https://sre.google/sre-book/postmortem-culture/)
+- [Kubernetes ephemeral storage and emptyDir](https://kubernetes.io/docs/concepts/storage/volumes/#emptydir)
+
+Previous: [Lab 3 — Post-training and GPU serving](/labs/03-training-serving).
