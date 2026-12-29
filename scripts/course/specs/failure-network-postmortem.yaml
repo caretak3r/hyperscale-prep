@@ -1,0 +1,114 @@
+id: failure-network-postmortem
+title: "Failure Day: Network cuts, GPU pod eviction, audit checks and the postmortem"
+kicker: "Section 4 · Failure Day"
+label: "Failure Day · Steps 4-7"
+sources:
+  - pages/labs/04-failure-day.mdx
+
+video:
+  - slide: title
+    heading: "Network cuts, GPU pod eviction, audit checks and the postmortem"
+    sub: "Failure Day · Steps 4 to 7"
+    say: >
+      This lecture covers the rest of Failure Day: cutting the network, the optional drill that evicts the vLLM pod, restoring the stack and verifying audit logs, and writing the postmortem.
+      As before, the drill outputs on the page are illustrative.
+
+  - slide: points
+    kicker: "Step 4 · Drill 3"
+    heading: "Cut the network"
+    bullets:
+      - "Network failure is not the same as process failure"
+      - "100% packet loss on the Lab 1 node's network interface"
+      - "Traffic inside the same pod may still work"
+      - "After the rule is removed, requests recover"
+    say: >
+      Step 4 is drill 3: cut the network.
+      Network failure is not the same as process failure. A process can be running and healthy while packets are dropped. Readiness probes, client timeouts, and retries decide whether users see errors, delays, or silent stalls.
+      Hypothesis: with 100 percent packet loss on the Lab 1 node's network interface, the node may stop reporting to the control plane, and requests that cross the node network fail or time out.
+      Traffic inside the same pod may still work, because Lab 1 runs its services as containers in one pod that share a network namespace.
+      After the rule is removed, requests recover.
+      Failure mode: the demo still passes because the runner and gateway are in the same pod. That is still a useful result: it shows which calls depend on the node network.
+      Failure mode: the node is marked NotReady and stays unhealthy after the rule is removed.
+      What just happened: tc with netem loss 100 percent made the node's kernel drop outgoing packets on eth0. If tc wasn't installed in the node, the script installed iproute2 inside that kind node.
+
+  - slide: points
+    kicker: "Step 4"
+    heading: "Test whether NetworkPolicy is enforced"
+    bullets:
+      - "NetworkPolicy is enforced by the CNI, not by the API server"
+      - "A policy can be accepted and stored even if the plugin doesn't enforce it"
+      - "kind's default CNI is kindnet"
+      - "make network-policy applies deny-all ingress and reruns the demo"
+    say: >
+      NetworkPolicy is enforced by the CNI, not by the API server.
+      A policy can be accepted and stored even if the cluster's network plugin doesn't enforce it. kind's default CNI is kindnet. Test enforcement instead of assuming it.
+      Make network policy applies a deny-all ingress policy to the Lab 1 pod and reruns the demo.
+      If the demo still succeeds, the CNI isn't enforcing the policy. Record that result. Don't treat a stored policy as protection.
+      If NetworkPolicy isn't enforced, don't rely on it for tenant isolation. Keep Lab 1's identity and authorization checks as the enforcement point.
+      SLO impact: measure failed or timed-out demos during the cut and the time to recovery after the rule is removed.
+      Remove netem rules and NetworkPolicies after drills with make cleanup.
+
+  - slide: points
+    kicker: "Step 5 · Optional drill 4"
+    heading: "Evict the vLLM pod"
+    bullets:
+      - "Deleting the vLLM pod interrupts in-flight requests"
+      - "The queue requeues jobs that fail"
+      - "KEDA keeps the deployment at one replica while jobs remain"
+      - "Jobs complete after the model loads again"
+    say: >
+      Step 5 is optional drill 4: evict the vLLM pod.
+      Hypothesis: deleting the vLLM pod interrupts in-flight requests. The queue requeues jobs that fail, KEDA keeps the deployment at one replica while jobs remain, and jobs complete after the model loads again.
+      Watch queue status, vLLM pod restarts, KEDA replica count, and Grafana panels for queue depth and GPU utilization.
+      Expected: jobs are retried and eventually marked done.
+      Failure mode: jobs stay in processing if the queue process stops between claiming a job and finishing it. On startup the queue resets processing jobs to queued.
+      Failure mode: vLLM fails to restart because of GPU memory still held by the old process.
+      What just happened: the deployment controller replaced the deleted pod. The queue worker caught request failures, set the job back to queued, and retried after a short delay.
+      SLO impact: measure the time from deletion until the queue is drained, and compare it with normal processing time.
+
+  - slide: points
+    kicker: "Step 6"
+    heading: "Restore the stack and verify audit logs"
+    bullets:
+      - "A drill isn't finished until the system is back to baseline and the audit trail is intact"
+      - "Cleanup starts stopped nodes, removes netem rules, deletes the NetworkPolicy"
+      - "Compare the new baseline with Step 1"
+      - "Audit verification should succeed"
+    say: >
+      Step 6 restores the stack and verifies audit logs.
+      A drill isn't finished until the system is back to its baseline and the audit trail is intact.
+      Compare the new baseline with the one from step 1. All nodes should be Ready, lab pods should be Running, and audit verification should succeed.
+      What just happened: cleanup started stopped nodes, removed netem rules, deleted the NetworkPolicy and the failure day namespace, and waited for nodes to be Ready.
+      If audit verification fails after recovery, save the output and include it in the postmortem.
+      Verify audit logs after every drill. A recovery that loses or corrupts audit records is a security incident, not only an availability incident.
+
+  - slide: points
+    kicker: "Step 7"
+    heading: "Write the postmortem"
+    bullets:
+      - "Timeline, impact measured against SLOs, contributing causes"
+      - "What went well, and action items with owners"
+      - "It avoids blame"
+      - "Every impact number points to a saved baseline, log, or metric"
+    say: >
+      Step 7 writes the postmortem.
+      Postmortems turn incidents into changes. A good postmortem has a timeline, impact measured against SLOs, contributing causes, what went well, and action items with owners. It avoids blame.
+      The postmortem is the portfolio artifact. It shows that you can operate the system, not only build it.
+      Every impact number points to a saved baseline, log, or metric. Label estimates.
+      An action item might be adding client timeouts, enforcing NetworkPolicy with a CNI that supports it, or alerting when the queue stops draining.
+      Don't include secrets, real alerts, or employer data in the postmortem.
+      Example SLOs on the page include audit integrity: 100 percent verified after each drill. Recovery times are recorded and compared with your target.
+
+  - slide: recap
+    heading: "Failure Day recap"
+    bullets:
+      - "Start with a hypothesis and a baseline"
+      - "Test whether NetworkPolicy is enforced"
+      - "After recovery, verify the audit chain"
+      - "Measure recovery against an SLO, then write the postmortem"
+    say: >
+      To recap. I start failure drills with a hypothesis and a baseline, and I measure recovery against an SLO instead of saying it recovered quickly.
+      I test whether NetworkPolicy is enforced, because an accepted policy isn't necessarily an enforced one.
+      After recovery I verify the audit chain, because a service can be up while its audit trail is broken.
+      Then write the postmortem. It becomes your story for the mock interviews in the next section.
+      Next, do hands-on steps 4 through 7 and take the Failure Day quiz.

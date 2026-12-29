@@ -1,0 +1,437 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:03.024
+Welcome to Lab 0, environment setup.
+
+2
+00:00:03.304 --> 00:00:07.735
+You'll create a three-node kind cluster in which one worker
+
+3
+00:00:07.735 --> 00:00:12.091
+can use your RTX 3090, run a pod that asks that GPU who it
+
+4
+00:00:12.091 --> 00:00:16.147
+is, and collect GPU metrics in Prometheus and Grafana.
+
+5
+00:00:16.427 --> 00:00:19.883
+The lab says to allow about an hour, mostly for downloads.
+
+6
+00:00:20.163 --> 00:00:22.381
+In this lecture we'll cover the concepts.
+
+7
+00:00:22.661 --> 00:00:27.632
+The next Lab 0 lecture covers scheduling, metrics, and the failure exercise.
+
+8
+00:00:29.012 --> 00:00:31.700
+A GPU reaches a pod through several layers.
+
+9
+00:00:31.980 --> 00:00:34.753
+The host's NVIDIA driver controls the hardware.
+
+10
+00:00:35.033 --> 00:00:38.370
+The NVIDIA Container Toolkit injects GPU devices
+
+11
+00:00:38.370 --> 00:00:40.943
+and driver libraries into containers.
+
+12
+00:00:41.223 --> 00:00:45.681
+Here's the part that surprises people: a kind node is itself a container.
+
+13
+00:00:45.961 --> 00:00:48.628
+So the GPU has to be injected twice.
+
+14
+00:00:48.908 --> 00:00:51.778
+Once from your host into the kind worker, and again
+
+15
+00:00:51.778 --> 00:00:54.199
+from the worker's containerd into your pod.
+
+16
+00:00:54.479 --> 00:00:59.172
+That's why the host's NVIDIA Container Toolkit isn't enough for pods in kind.
+
+17
+00:00:59.452 --> 00:01:02.993
+The worker's inner containerd must inject the GPU again.
+
+18
+00:01:04.373 --> 00:01:07.467
+Kubernetes doesn't discover GPUs by itself.
+
+19
+00:01:07.747 --> 00:01:11.617
+The NVIDIA device plugin is a DaemonSet that reports
+
+20
+00:01:11.617 --> 00:01:14.296
+nvidia dot com slash gpu to kubelet.
+
+21
+00:01:14.576 --> 00:01:17.392
+The scheduler then treats that number as a resource.
+
+22
+00:01:17.672 --> 00:01:21.619
+By default, a pod asking for one GPU gets it exclusively.
+
+23
+00:01:21.899 --> 00:01:28.384
+The RTX 3090 has 24 GB of memory, but Kubernetes only counts devices.
+
+24
+00:01:28.664 --> 00:01:30.392
+It doesn't schedule by memory.
+
+25
+00:01:30.672 --> 00:01:35.856
+So memory admission has to come from the serving configuration and from telemetry.
+
+26
+00:01:36.136 --> 00:01:37.843
+That's a useful interview point.
+
+27
+00:01:39.223 --> 00:01:41.100
+Monitoring uses a separate path.
+
+28
+00:01:41.380 --> 00:01:45.451
+DCGM Exporter reads NVIDIA Data Center GPU Manager
+
+29
+00:01:45.451 --> 00:01:49.359
+counters and exposes them as Prometheus metrics.
+
+30
+00:01:49.639 --> 00:01:53.303
+Prometheus discovers the exporter through a ServiceMonitor,
+
+31
+00:01:53.303 --> 00:01:55.228
+and Grafana queries Prometheus.
+
+32
+00:01:55.508 --> 00:01:58.217
+Monitoring an idle GPU is still useful.
+
+33
+00:01:58.497 --> 00:02:01.463
+It gives you the baseline you'll compare against in Lab 3.
+
+34
+00:02:02.843 --> 00:02:04.400
+Step 1 checks the host.
+
+35
+00:02:04.680 --> 00:02:08.632
+You need Docker Engine, kind, kubectl, Helm 3, Go, Make,
+
+36
+00:02:08.632 --> 00:02:12.019
+and Python 3, and your user needs to run docker.
+
+37
+00:02:12.299 --> 00:02:13.813
+Run these five commands.
+
+38
+00:02:14.093 --> 00:02:20.212
+The expected output is illustrative: nvidia-smi shows NVIDIA GeForce
+
+39
+00:02:20.212 --> 00:02:25.791
+RTX 3090 and roughly 24576 MiB of memory, and Docker's default
+
+40
+00:02:25.791 --> 00:02:30.200
+runtime is probably runc before you configure it.
+
+41
+00:02:30.480 --> 00:02:31.931
+Start at the lowest layer.
+
+42
+00:02:32.211 --> 00:02:35.432
+If the host driver is broken, nothing above it will work.
+
+43
+00:02:35.712 --> 00:02:39.132
+If nvidia-smi reports that it can't communicate with the
+
+44
+00:02:39.132 --> 00:02:42.368
+driver, install or repair the host driver and reboot.
+
+45
+00:02:42.648 --> 00:02:46.936
+If Docker reports permission denied, fix Docker permissions for your user.
+
+46
+00:02:47.216 --> 00:02:50.757
+Membership in the docker group is effectively root on the host.
+
+47
+00:02:51.037 --> 00:02:55.363
+The lab scripts use the explicit context kind-hyperscale-labs, although
+
+48
+00:02:55.363 --> 00:02:58.653
+creating a kind cluster switches your current context.
+
+49
+00:03:00.033 --> 00:03:03.645
+Step 2 configures the container toolkit. kind can't
+
+50
+00:03:03.645 --> 00:03:07.116
+pass docker run with GPUs to its node containers.
+
+51
+00:03:07.396 --> 00:03:12.660
+NVIDIA's documented workaround is to mount /dev/null at the
+
+52
+00:03:12.660 --> 00:03:17.209
+special path /var/run/nvidia-container-devices/all.
+
+53
+00:03:17.489 --> 00:03:21.841
+The NVIDIA runtime interprets that mount as a request for GPUs.
+
+54
+00:03:22.121 --> 00:03:25.855
+The second nvidia-ctk command enables this behavior.
+
+55
+00:03:26.135 --> 00:03:29.212
+After restarting Docker, you run a test container
+
+56
+00:03:29.212 --> 00:03:31.724
+with that mount and ask it to list GPUs.
+
+57
+00:03:32.004 --> 00:03:34.841
+The container should print the same GPU as the host.
+
+58
+00:03:35.121 --> 00:03:41.137
+The illustrative output is GPU 0: NVIDIA GeForce RTX 3090.
+
+59
+00:03:41.417 --> 00:03:44.404
+Docker now uses the NVIDIA runtime by default.
+
+60
+00:03:44.684 --> 00:03:48.375
+Restarting Docker briefly stops running containers on your machine.
+
+61
+00:03:48.655 --> 00:03:54.865
+If the container says nvidia-smi not found, or exits with code 127, check Docker's
+
+62
+00:03:54.865 --> 00:03:59.940
+default runtime and the NVIDIA runtime config, then restart Docker.
+
+63
+00:04:00.220 --> 00:04:04.410
+On Windows with WSL2, install the NVIDIA driver on
+
+64
+00:04:04.410 --> 00:04:08.433
+Windows, not a separate Linux driver inside WSL.
+
+65
+00:04:08.713 --> 00:04:15.324
+Use Docker Engine inside WSL2 Ubuntu with systemd enabled, and keep the repository
+
+66
+00:04:15.324 --> 00:04:21.855
+on the Linux filesystem, for example under your home directory, not under /mnt/c.
+
+67
+00:04:23.235 --> 00:04:25.816
+Step 3 reads the cluster configuration.
+
+68
+00:04:26.096 --> 00:04:30.512
+The file creates a control plane, a GPU worker, and a CPU worker.
+
+69
+00:04:30.792 --> 00:04:36.725
+The GPU worker has the label nvidia dot com slash gpu dot present set to true, which
+
+70
+00:04:36.725 --> 00:04:42.376
+matches the device plugin's default affinity, and the special mount from step 2.
+
+71
+00:04:42.656 --> 00:04:47.989
+The extra CPU worker gives you somewhere to reschedule CPU workloads on Failure Day.
+
+72
+00:04:48.269 --> 00:04:52.233
+Checking the worker container with docker exec separates the
+
+73
+00:04:52.233 --> 00:04:55.800
+node can't see the GPU from the pod can't see the GPU.
+
+74
+00:04:56.080 --> 00:04:58.998
+At this point the worker may already see the GPU,
+
+75
+00:04:58.998 --> 00:05:01.797
+but the Kubernetes node won't advertise it yet.
+
+76
+00:05:02.077 --> 00:05:05.171
+Docker injected the GPU into the worker container.
+
+77
+00:05:05.451 --> 00:05:07.691
+Kubernetes still knows nothing about it.
+
+78
+00:05:07.971 --> 00:05:12.749
+If the GPU command fails inside the worker, delete the cluster with make down.
+
+79
+00:05:13.029 --> 00:05:17.637
+Changing the host runtime doesn't update containers that were created earlier.
+
+80
+00:05:17.917 --> 00:05:19.539
+Step 4 is a reading step.
+
+81
+00:05:19.819 --> 00:05:24.815
+Open up.sh and find the block that installs nvidia-container-toolkit
+
+82
+00:05:24.815 --> 00:05:26.432
+inside the GPU worker.
+
+83
+00:05:26.712 --> 00:05:31.338
+It repeats what NVIDIA's nvkind performs: install the toolkit inside
+
+84
+00:05:31.338 --> 00:05:35.828
+the worker, configure the containerd runtime, restart the worker's
+
+85
+00:05:35.828 --> 00:05:40.045
+containerd, and create a Kubernetes RuntimeClass named nvidia.
+
+86
+00:05:40.325 --> 00:05:43.077
+The worker's own container runtime launches pods.
+
+87
+00:05:43.357 --> 00:05:46.920
+Configuring only the host doesn't configure that inner runtime.
+
+88
+00:05:48.300 --> 00:05:51.524
+The threat model: the host runtime change in this
+
+89
+00:05:51.524 --> 00:05:54.551
+lab gives containers easier access to the GPU.
+
+90
+00:05:54.831 --> 00:05:57.284
+That's acceptable on a personal lab machine.
+
+91
+00:05:57.564 --> 00:06:00.919
+In a shared fleet, use a dedicated GPU node pool
+
+92
+00:06:00.919 --> 00:06:04.135
+and restrict which workloads can request GPUs.
+
+93
+00:06:04.415 --> 00:06:07.470
+Only the first worker in this cluster gets the GPU,
+
+94
+00:06:07.470 --> 00:06:10.047
+so you can later see that other pods don't.
+
+95
+00:06:10.327 --> 00:06:14.252
+Why this matters for CrowdStrike: the role deploys models
+
+96
+00:06:14.252 --> 00:06:17.281
+and agents across multi-cloud GPU workloads.
+
+97
+00:06:17.561 --> 00:06:21.622
+An interviewer may ask how you would roll out a new GPU node pool,
+
+98
+00:06:21.622 --> 00:06:25.007
+or how you would debug a model server stuck in Pending.
+
+99
+00:06:25.287 --> 00:06:28.487
+Walking layer by layer, as in this lab, is the answer.
+
+100
+00:06:29.867 --> 00:06:30.741
+To recap.
+
+101
+00:06:31.021 --> 00:06:34.168
+The GPU is injected twice, from the host into the
+
+102
+00:06:34.168 --> 00:06:37.123
+kind worker, and from the worker into the pod.
+
+103
+00:06:37.403 --> 00:06:40.570
+The device plugin reports the GPU to kubelet,
+
+104
+00:06:40.570 --> 00:06:43.525
+and Kubernetes counts devices, not memory.
+
+105
+00:06:43.805 --> 00:06:48.435
+DCGM Exporter, Prometheus and Grafana form the monitoring path.
+
+106
+00:06:48.715 --> 00:06:53.456
+Debug GPU nodes from the bottom up: host driver, container runtime,
+
+107
+00:06:53.456 --> 00:06:57.419
+device plugin, allocatable resources, then the workload.
+
+108
+00:06:57.699 --> 00:07:01.937
+Next, do the hands-on steps 1 through 4, then watch the lecture
+
+109
+00:07:01.937 --> 00:07:05.165
+on scheduling, metrics, and asking for two GPUs.

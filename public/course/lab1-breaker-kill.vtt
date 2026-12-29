@@ -1,0 +1,433 @@
+WEBVTT
+
+1
+00:00:00.400 --> 00:00:03.370
+This lecture covers TODO 3, the per-case circuit
+
+2
+00:00:03.370 --> 00:00:05.968
+breaker, and TODO 4, scoped kill switches.
+
+3
+00:00:06.248 --> 00:00:09.180
+These are the controls that stop a runaway agent
+
+4
+00:00:09.180 --> 00:00:11.624
+and let an operator stop agents quickly.
+
+5
+00:00:11.904 --> 00:00:13.845
+Demo 2 exercises both.
+
+6
+00:00:15.225 --> 00:00:17.124
+TODO 3 implements BreakerStep.
+
+7
+00:00:17.404 --> 00:00:20.183
+It receives the state of one tenant's case and
+
+8
+00:00:20.183 --> 00:00:22.780
+either accepts a call or opens the circuit.
+
+9
+00:00:23.060 --> 00:00:25.684
+If the state is already tripped, reject the call.
+
+10
+00:00:25.964 --> 00:00:27.479
+Reject negative usage.
+
+11
+00:00:27.759 --> 00:00:32.716
+Open the circuit if accepting this call would exceed max steps, max repeats
+
+12
+00:00:32.716 --> 00:00:37.145
+for the same fingerprint, max tokens, or max cost in micro-dollars.
+
+13
+00:00:37.425 --> 00:00:39.281
+Store the reason in the tripped field.
+
+14
+00:00:39.561 --> 00:00:41.268
+Otherwise increment the counters.
+
+15
+00:00:41.548 --> 00:00:45.656
+The example limits are 12 steps, 3 identical calls,
+
+16
+00:00:45.656 --> 00:00:49.441
+5,000 tokens, and 5,000 micro-dollars per case.
+
+17
+00:00:49.721 --> 00:00:55.759
+A small-model call is charged an estimated 200 tokens and 100 micro-dollars.
+
+18
+00:00:56.039 --> 00:00:59.260
+A large-model call is charged 1,000 of each.
+
+19
+00:00:59.540 --> 00:01:01.908
+These are synthetic units, not measurements.
+
+20
+00:01:03.288 --> 00:01:06.696
+The limit is inclusive, meaning exactly three identical
+
+21
+00:01:06.696 --> 00:01:09.112
+calls are allowed and the fourth trips.
+
+22
+00:01:09.392 --> 00:01:12.656
+Once open, the circuit stays open for that case
+
+23
+00:01:12.656 --> 00:01:15.643
+until the Redis key expires after 24 hours.
+
+24
+00:01:15.923 --> 00:01:20.607
+A time-based half-open state is common for dependency failures, but for
+
+25
+00:01:20.607 --> 00:01:25.160
+a runaway agent it's safer to make a person or a new case start over.
+
+26
+00:01:25.440 --> 00:01:28.405
+The fingerprint includes the tool and all arguments.
+
+27
+00:01:28.685 --> 00:01:32.911
+The surrounding Charge function stores state in Redis with optimistic
+
+28
+00:01:32.911 --> 00:01:36.280
+transactions, so both replicas share the same counters.
+
+29
+00:01:36.560 --> 00:01:39.792
+The hint: initialize the repeats map if it's nil, and
+
+30
+00:01:39.792 --> 00:01:42.597
+check all limits before changing any counters.
+
+31
+00:01:43.977 --> 00:01:48.628
+Test TODO 3, rebuild, and send the same query four times in one case.
+
+32
+00:01:48.908 --> 00:01:53.409
+The output observed in demo 2: the first three calls return executed.
+
+33
+00:01:53.689 --> 00:01:57.380
+The fourth returns circuit open: repeated identical calls.
+
+34
+00:01:57.660 --> 00:02:00.583
+An agent can run indefinitely on a single case.
+
+35
+00:02:00.863 --> 00:02:03.687
+Per-request authorization doesn't stop a long
+
+36
+00:02:03.687 --> 00:02:06.260
+sequence of individually permitted calls.
+
+37
+00:02:06.540 --> 00:02:09.088
+To verify, change the case to a new name and
+
+38
+00:02:09.088 --> 00:02:11.404
+confirm that a new case can make a call.
+
+39
+00:02:11.684 --> 00:02:15.263
+What just happened: the breaker counted identical requests
+
+40
+00:02:15.263 --> 00:02:17.977
+using a hash of the tool name and arguments.
+
+41
+00:02:18.257 --> 00:02:20.817
+The fourth request never reached the mock server.
+
+42
+00:02:22.197 --> 00:02:25.386
+Now break it: send two identical sequences through
+
+43
+00:02:25.386 --> 00:02:28.000
+different replicas using one shared case.
+
+44
+00:02:28.280 --> 00:02:33.293
+You'll see the fourth call rejected even though each replica handled only two calls.
+
+45
+00:02:33.573 --> 00:02:37.264
+The Redis value contains the shared counters and a tripped reason.
+
+46
+00:02:37.544 --> 00:02:42.131
+If Redis itself is down, the gateway denies calls rather than losing count.
+
+47
+00:02:42.411 --> 00:02:47.232
+If new calls to an old case are rejected with circuit open, use a new case value.
+
+48
+00:02:48.612 --> 00:02:50.532
+TODO 4 implements KillMatches.
+
+49
+00:02:50.812 --> 00:02:55.111
+Return true for a global kill, for a tenant kill whose value equals the
+
+50
+00:02:55.111 --> 00:02:59.047
+caller's tenant, and for a tool kill whose value equals the tool.
+
+51
+00:02:59.327 --> 00:03:03.487
+Return true for an unknown scope so that malformed state fails closed.
+
+52
+00:03:03.767 --> 00:03:06.760
+Redis stores the current kill switches in a hash
+
+53
+00:03:06.760 --> 00:03:09.441
+and publishes changes on a pub/sub channel.
+
+54
+00:03:09.721 --> 00:03:13.524
+Each replica subscribes, reloads the state, cancels matching
+
+55
+00:03:13.524 --> 00:03:16.313
+in-flight calls, and acknowledges the event.
+
+56
+00:03:16.593 --> 00:03:20.843
+Every request also reads the stored state, because Redis pub/sub
+
+57
+00:03:20.843 --> 00:03:24.828
+doesn't deliver messages to a replica that was disconnected.
+
+58
+00:03:25.108 --> 00:03:28.508
+A Lua script updates the switch and revokes matching
+
+59
+00:03:28.508 --> 00:03:31.124
+autonomy grants in one atomic operation.
+
+60
+00:03:31.404 --> 00:03:34.681
+The unfinished version returns true for every active kill
+
+61
+00:03:34.681 --> 00:03:37.441
+switch, which blocks more traffic than intended.
+
+62
+00:03:38.821 --> 00:03:39.888
+Run demo 2.
+
+63
+00:03:40.168 --> 00:03:42.237
+The output is observed and condensed.
+
+64
+00:03:42.517 --> 00:03:46.208
+The unprotected baseline executes four identical calls.
+
+65
+00:03:46.488 --> 00:03:48.728
+The protected gateway stops the fourth.
+
+66
+00:03:49.008 --> 00:03:52.671
+Five large-model routes consume the case budget, and the
+
+67
+00:03:52.671 --> 00:03:55.941
+sixth returns circuit open: token budget exceeded.
+
+68
+00:03:56.221 --> 00:04:00.217
+A kill directed at query siem cancels a slow in-flight call,
+
+69
+00:04:00.217 --> 00:04:03.880
+with the message killed by tool query siem kill switch.
+
+70
+00:04:04.160 --> 00:04:09.109
+The operator kill reports acknowledgement times for gateway1 and gateway2.
+
+71
+00:04:09.389 --> 00:04:11.864
+The times are local measurements from one run.
+
+72
+00:04:12.144 --> 00:04:13.531
+Your numbers will differ.
+
+73
+00:04:13.811 --> 00:04:17.220
+The output lines can appear in a different order because the
+
+74
+00:04:17.220 --> 00:04:20.232
+in-flight call and the kill command run concurrently.
+
+75
+00:04:20.512 --> 00:04:23.136
+The demo then checks tenant and global switches.
+
+76
+00:04:23.416 --> 00:04:26.424
+A kill switch limits damage while people investigate.
+
+77
+00:04:26.704 --> 00:04:29.239
+Measuring acknowledgements tells you whether
+
+78
+00:04:29.239 --> 00:04:31.717
+every replica actually received the change.
+
+79
+00:04:31.997 --> 00:04:35.411
+What just happened: the operator sent the kill to gateway 1.
+
+80
+00:04:35.691 --> 00:04:38.315
+Redis stored it and notified both gateways.
+
+81
+00:04:38.595 --> 00:04:41.782
+Gateway 2 canceled the request context, the connection
+
+82
+00:04:41.782 --> 00:04:44.675
+to the mock closed, and the mock stopped waiting.
+
+83
+00:04:44.955 --> 00:04:48.133
+The reported time ends when the replica acknowledges.
+
+84
+00:04:48.413 --> 00:04:52.019
+It doesn't measure when every downstream system finishes cleaning up.
+
+85
+00:04:53.399 --> 00:04:56.727
+Now break it: stop Redis while leaving the gateways running.
+
+86
+00:04:57.007 --> 00:04:59.965
+You'll see denied requests and log messages such
+
+87
+00:04:59.965 --> 00:05:02.553
+as kill state unavailable, failing closed.
+
+88
+00:05:02.833 --> 00:05:05.881
+Redis persists its data with append-only logging,
+
+89
+00:05:05.881 --> 00:05:08.743
+so existing kill switches survive the restart.
+
+90
+00:05:09.023 --> 00:05:12.664
+This is a deliberate availability tradeoff: the gateway stops
+
+91
+00:05:12.664 --> 00:05:16.127
+serving rather than acting without reliable control state.
+
+92
+00:05:16.407 --> 00:05:19.351
+If every call says killed, check the operator state.
+
+93
+00:05:19.631 --> 00:05:22.383
+Each demo starts by clearing existing switches.
+
+94
+00:05:22.663 --> 00:05:25.777
+If an acknowledgement is missing, one replica is down.
+
+95
+00:05:26.057 --> 00:05:27.807
+The kill is still stored in Redis.
+
+96
+00:05:28.087 --> 00:05:31.239
+And if a gateway misses a Redis pub/sub message,
+
+97
+00:05:31.239 --> 00:05:33.932
+stored Redis state remains authoritative.
+
+98
+00:05:34.212 --> 00:05:37.314
+The next request reads that state, and a one-second
+
+99
+00:05:37.314 --> 00:05:39.929
+refresh updates each replica's local state.
+
+100
+00:05:41.309 --> 00:05:42.184
+To recap.
+
+101
+00:05:42.464 --> 00:05:46.538
+The circuit breaker counts steps, repeated identical calls, tokens
+
+102
+00:05:46.538 --> 00:05:50.549
+and cost per case, and both replicas share the counters in Redis.
+
+103
+00:05:50.829 --> 00:05:53.511
+Kill switches are global, per tenant, or per
+
+104
+00:05:53.511 --> 00:05:55.949
+tool, and an unknown scope fails closed.
+
+105
+00:05:56.229 --> 00:06:00.603
+Replicas reload stored state because pub/sub can miss messages.
+
+106
+00:06:00.883 --> 00:06:03.784
+And when Redis is down, the gateway denies calls.
+
+107
+00:06:04.064 --> 00:06:07.186
+Next, do hands-on steps 5 and 6, then watch the
+
+108
+00:06:07.186 --> 00:06:09.909
+lecture on signed approvals and autonomy.

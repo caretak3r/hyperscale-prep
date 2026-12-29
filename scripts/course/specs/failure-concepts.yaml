@@ -1,0 +1,112 @@
+id: failure-concepts
+title: "Failure Day: Hypotheses, baselines and the node and disk drills"
+kicker: "Section 4 · Failure Day"
+label: "Failure Day · Steps 1-3"
+sources:
+  - pages/labs/04-failure-day.mdx
+
+video:
+  - slide: title
+    heading: "Hypotheses, baselines and the node and disk drills"
+    sub: "Failure Day · Steps 1 to 3"
+    say: >
+      Welcome to Failure Day.
+      You'll run failure drills against your running stack: stop a node, fill a disk, cut the network, and optionally evict the GPU pod. Then you'll restore the stack, verify audit logs, and write a postmortem.
+      The scripts pass a syntax check, and the manifests parse as YAML. Docker, kind, and a GPU were not available on the machine that wrote this page, so none of the drill output was observed. Every expected output is marked illustrative. Record your own.
+      This lecture covers the concepts, the baseline, and the node and disk drills.
+
+  - slide: points
+    kicker: "Concepts"
+    heading: "A failure drill is an experiment"
+    bullets:
+      - "Write the hypothesis before you inject the failure"
+      - "What should break, what should keep working, how long recovery should take"
+      - "Without a hypothesis, you tend to explain whatever you see after the fact"
+      - "Kubernetes recovery timing depends on controllers and timeouts; measure it"
+    say: >
+      A failure drill is an experiment.
+      Write the hypothesis before you inject the failure: what should break, what should keep working, and how long recovery should take.
+      Without a hypothesis, you tend to explain whatever you see after the fact.
+      Kubernetes recovery depends on controllers and timeouts. When a node stops reporting, the node controller marks it NotReady and later Unknown. Pods on that node aren't replaced immediately.
+      The timing depends on node monitor settings and eviction timeouts, so measure it instead of assuming a number.
+
+  - slide: diagram
+    heading: "Failure Day architecture"
+    image: "/labs-04-failure-day.png"
+    caption: "Drills against the Lab 1, Lab 2 and Lab 3 stack on kind"
+    say: >
+      Here's the Failure Day picture. The drills act on the kind cluster from Lab 0, where the Lab 1 gateway, the Lab 2 evaluation workload, and the Lab 3 serving stack may be deployed.
+      Each drill injects one failure, and you watch nodes, pods, requests, and the audit log.
+      Mapping to CrowdStrike: the role includes durable workflows, retries and recovery, staged rollout and rollback, kill switches, and auditability.
+      In an interview, describe how your platform behaves when a node, disk, or network dependency fails, and how you prove that audit records survived.
+
+  - slide: points
+    kicker: "Step 1"
+    heading: "Start the stack and record a baseline"
+    bullets:
+      - "Hypothesis: all nodes Ready, the Lab 1 audit log verifies, no stuck queue jobs"
+      - "The baseline saves nodes, pods, events, namespaces, audit verification, and queue status"
+      - "Without a baseline you can't tell which symptoms the drill caused"
+      - "Abort if the host disk fills, Docker becomes unresponsive, or other workloads are affected"
+    say: >
+      Step 1 starts the stack and records a baseline.
+      The hypothesis to write first: the baseline shows all nodes Ready, the Lab 1 audit log verifies, and the Lab 3 queue has no stuck jobs.
+      Without a baseline you can't tell which symptoms the drill caused.
+      What just happened: the baseline script saved nodes, pods, events, namespace presence, audit verification, and queue status into a timestamped directory.
+      Abort conditions: stop a drill and run make cleanup if the host disk fills, Docker becomes unresponsive, or workloads outside these labs are affected.
+      If the context kind-hyperscale-labs is not found, create the cluster from Lab 0.
+      If audit verification fails before any drill, fix Lab 1 first, or note it as a pre-existing issue.
+      The scripts refuse to run unless your kind-hyperscale-labs cluster exists. Run drills only on your own kind cluster.
+
+  - slide: points
+    kicker: "Step 2 · Drill 1"
+    heading: "Stop one kind worker"
+    bullets:
+      - "Hypothesis: stopping the CPU worker makes the Lab 1 pod unavailable"
+      - "The node becomes NotReady"
+      - "Lab 1 runs as one pod with local state, so it won't move while the node is stopped"
+      - "After the node starts, the pod recovers"
+    say: >
+      Step 2 is drill 1: stop one kind worker.
+      Hypothesis: stopping the CPU worker makes the Lab 1 pod unavailable. The node becomes NotReady.
+      Because Lab 1 runs as one pod with local state on that node, it won't move to another node while the node is stopped. After the node starts, the pod recovers.
+      Expected behavior: the node becomes unreachable, requests to Lab 1 fail while it is down, and the pod returns after the node returns.
+      Failure mode: the pod stays unavailable after the node is Ready, for example because a volume can't be mounted or a dependency such as SPIRE didn't recover.
+      Failure mode: clients hang instead of failing quickly because they have no timeout.
+      Recovery: the script starts the node again and waits for Ready, including if you interrupt it.
+      SLO impact: measure the time from docker stop until the demo succeeds again. Compare it with your Lab 1 availability target. Count failed requests during the outage.
+      What just happened: docker stop paused the kind node container, which is the worker's machine from Kubernetes' point of view. The control plane kept running on the control-plane node. Recovery depended on the kubelet on the restarted node reconnecting and restarting its pods.
+      Stopping the GPU worker also stops GPU monitoring on that node.
+
+  - slide: points
+    kicker: "Step 3 · Drill 2"
+    heading: "Fill a bounded volume"
+    bullets:
+      - "Writes to the 64 MiB tmpfs fail with no space left after about 64 MiB"
+      - "The disk-backed 32 MiB volume fails the same way at its limit"
+      - "The pod keeps running, because the failure is inside its volumes"
+      - "Failure mode: OOMKilled, because a memory-backed emptyDir counts against memory"
+    say: >
+      Step 3 is drill 2: fill a bounded volume.
+      Disk pressure is a node and pod problem. A container that fills its own limited volume gets write errors. A node whose disk fills can evict pods.
+      This lab keeps the failure inside bounded volumes so the node and your host stay healthy, and you observe the application-level effect of running out of space.
+      Hypothesis: writes to the 64 MiB tmpfs fail with no space left on device after about 64 MiB. The disk-backed 32 MiB volume fails the same way at its limit. The pod keeps running, because the failure is inside its volumes rather than the node's disk.
+      Expected: dd reports no space, and the pod stays Running.
+      Failure mode: the pod is killed with OOMKilled, because a memory-backed emptyDir counts against the container's memory limit. Record it as a finding.
+      Failure mode: an application treats a failed write as success, which for a queue or audit log means lost records.
+      What just happened: the pod mounted two emptyDir volumes with a size limit. The script wrote 8 MiB chunks until the kernel refused the write. The limits kept the failure away from the node filesystem.
+      Now break it, as a thought exercise: if the Lab 1 audit log couldn't be written, should the gateway allow the action? Lab 1 writes an audit intent before the side effect. Explain what should happen if that write fails.
+      SLO impact: this drill doesn't send user traffic. Use it to decide how the queue and audit log should behave when writes fail. A full volume should make submissions fail visibly rather than disappear.
+
+  - slide: recap
+    heading: "Failure Day, first half"
+    bullets:
+      - "Hypothesis first, then baseline, then inject"
+      - "Node loss: measure time until the demo succeeds again"
+      - "Disk: bounded volumes, watch for OOMKilled and silent write failures"
+      - "Keep disk filling away from the host and node filesystem"
+    say: >
+      To recap. Write the hypothesis first, record a baseline, then inject the failure.
+      For node loss, measure the time until the demo succeeds again, and count failed requests.
+      For disk, keep the failure inside bounded volumes, and watch for OOMKilled and for writes that fail silently.
+      Next, do hands-on steps 1 through 3, then watch the lecture on network cuts, GPU pod eviction, audit checks, and the postmortem.

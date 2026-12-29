@@ -1,0 +1,103 @@
+id: lab3-concepts
+title: "Lab 3: From SFT and RLVR to serving on one RTX 3090"
+kicker: "Section 3 · Lab 3 · Post-training and GPU serving"
+label: "Lab 3 · Concepts"
+sources:
+  - pages/labs/03-training-serving.mdx
+
+video:
+  - slide: title
+    heading: "From SFT and RLVR to serving on one RTX 3090"
+    sub: "Lab 3 · Post-training and GPU serving · concepts"
+    say: >
+      Welcome to Lab 3, post-training and GPU serving.
+      You'll fine-tune a small model to write one SQL query per synthetic SOC alert, train it further with reinforcement learning from verifiable rewards, distill it, and serve it on your RTX 3090.
+      This lecture covers the concepts and the first two steps.
+      One note: the data generator, the SQL verifier, the reward-hacking demo, the unit tests, the mock load test, and the cost report ran on CPU when the lab was written. Docker and a GPU were not available, so training, vLLM, kind, and KEDA outputs on the page are marked illustrative.
+
+  - slide: points
+    kicker: "SFT"
+    heading: "Supervised fine-tuning teaches the format and the task"
+    bullets:
+      - "Show the model prompt and target pairs"
+      - "Only the completion tokens count toward the loss"
+      - "If prompt tokens were included, the model would learn to reproduce alerts"
+      - "LoRA trains small adapter matrices; QLoRA stores frozen base weights in 4-bit"
+    say: >
+      Supervised fine-tuning, SFT, teaches the format and the task.
+      You show the model prompt and target pairs, and it learns to produce outputs that look like the targets.
+      Only the completion tokens count toward the loss. If prompt tokens were included, the model would spend capacity learning to reproduce alerts instead of answering them.
+      LoRA and QLoRA make fine-tuning fit on one GPU. LoRA freezes the base weights and trains small low-rank adapter matrices. QLoRA also stores the frozen base weights in 4-bit, which cuts the memory the base model needs.
+
+  - slide: diagram
+    heading: "Lab 3 architecture"
+    image: "/labs-03-training-serving.png"
+    caption: "Data, SFT, RLVR with a sandboxed verifier, distillation, and vLLM serving"
+    say: >
+      Here's the Lab 3 architecture.
+      Synthetic alerts and events feed SFT. The SFT adapter becomes the starting point for RLVR, where a sandboxed verifier scores each generated query.
+      Verified teacher outputs train a smaller student through distillation.
+      The exported model is served by vLLM, load-tested, and deployed to kind with KEDA scaling on queue depth.
+
+  - slide: points
+    kicker: "RLVR and reward hacking"
+    heading: "A reward is a specification"
+    bullets:
+      - "RLVR rewards outputs that a program can check"
+      - "The verifier runs the generated SQL and compares returned event IDs with the expected set"
+      - "A weak reward gives full credit whenever all the right rows are returned"
+      - "A query that returns every event then gets full credit and leaks other tenants' data"
+    say: >
+      RLVR rewards outputs that a program can check. Instead of a human preference or a learned reward model, a verifier decides whether an output is correct.
+      Here the verifier runs the generated SQL against a synthetic events table and compares the returned event IDs with the expected set.
+      A reward is a specification, and models optimize the specification you wrote.
+      If the verifier gives full credit whenever all the right rows are returned, a query that returns every event gets full credit too, and it leaks other tenants' data. That is reward hacking.
+      The fix in this lab has two parts: a strict verifier, and an adversarial suite that checks it.
+
+  - slide: points
+    kicker: "Checkpoints, distillation, serving"
+    heading: "From training to production"
+    bullets:
+      - "A checkpoint stores the adapter, optimizer state, and random number generator states"
+      - "Distillation: keep only teacher answers that score 1.0, then fine-tune a 0.5B student"
+      - "Serving trades throughput against latency; p99 TTFT grows once requests wait"
+      - "KEDA scales vLLM between 0 and 1 replicas based on queue depth"
+    say: >
+      Checkpoints make interruption cheap. A checkpoint here stores the adapter, the optimizer state, and the random number generator states. Resuming continues the same run instead of starting over.
+      Distillation moves behavior into a smaller model. The trained 1.5B teacher answers training prompts, the verifier keeps only the answers that score 1.0, and a 0.5B student is fine-tuned on those verified answers. The student is cheaper to serve. Test data must never become distillation data.
+      Serving performance is a tradeoff between throughput and latency. vLLM batches requests and manages the KV cache. As concurrency rises, throughput usually rises and then flattens, while time to first token grows once requests wait for space.
+      Autoscaling to zero saves GPU time for bursty work. KEDA scales the vLLM deployment between 0 and 1 replicas based on queue depth read from Prometheus. The cost is a cold start when the first job arrives after idle time.
+      Mapping to CrowdStrike: the role describes an end-to-end lifecycle from data through SFT, RLVR, distillation, evaluation, and staged GPU rollout, plus cost per training run and per resolved case.
+
+  - slide: points
+    kicker: "Steps 1 and 2"
+    heading: "Data splits and the sandboxed verifier"
+    bullets:
+      - "Splits: 300, 150, and 60 rows, plus 2,316 events"
+      - "Each split uses different host names"
+      - "Every host has events for its own tenant and for the other tenant"
+      - "Only one SELECT is allowed; the verifier container runs with no network"
+    say: >
+      Step 1 installs the training environment and generates synthetic data.
+      The row counts are 300, 150, and 60 rows plus 2,316 events.
+      Separate splits keep training, reinforcement learning, and final evaluation apart. Each split uses different host names, so a query memorized for one host doesn't answer a test alert.
+      Every host has events for its own tenant and for the other tenant, so a query that forgets the tenant filter returns rows it shouldn't.
+      Step 2 reads one alert and explains the verifier. The verifier is the reward. Before you train against it, know exactly what it accepts and what it executes.
+      Only one SELECT statement is allowed. Multiple statements, comments, writes, UNION, and reads of SQLite's catalog are rejected.
+      SQLite's authorizer denies every action except reads of the events table. A progress handler stops a query after one second.
+      In Docker mode, the verifier container runs with no network, a read-only root filesystem, no capabilities, a process limit, and memory and CPU limits.
+      The model's output is treated as untrusted text. It is parsed and checked before it runs, and it runs only against an in-memory copy of synthetic data. The same pattern applies to agent-generated shell commands: parse, allowlist, execute in a sandbox, and compare the result with an expectation.
+
+  - slide: recap
+    heading: "Lab 3 concepts recap"
+    bullets:
+      - "SFT teaches format and task; only completion tokens count"
+      - "RLVR uses a program verifier as the reward"
+      - "A weak reward can be gamed; a strict reward and adversarial suite fix it"
+      - "Distill, serve with vLLM, load-test, autoscale, and measure cost"
+    say: >
+      To recap. SFT teaches the format and the task, and only completion tokens count toward the loss.
+      RLVR uses a program verifier as the reward.
+      A weak reward can be gamed, and the fix is a strict reward plus an adversarial suite.
+      Then you distill, serve with vLLM, load-test, autoscale, and measure cost.
+      Next, do hands-on steps 1 and 2, then watch the lecture on SFT loss masking and checkpoint resume.

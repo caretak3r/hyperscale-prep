@@ -113,6 +113,26 @@ def canvas(spec, idx, total, label=None):
     if total: d.rectangle([48, H - 30, 48 + int((W - 96) * (idx + 1) / total), H - 26], fill=L.ACC)
     return im, d
 
+def code_wrap(d, line, f, maxw):
+    """Wrap a code line on spaces, then hard-break any token wider than maxw."""
+    out = []
+    for ln in L.wrap(d, line, f, maxw):
+        if d.textlength(ln, font=f) <= maxw:
+            out.append(ln); continue
+        indent = " " * (len(ln) - len(ln.lstrip())) + "  "
+        cur = ""
+        for ch in ln:
+            if cur and d.textlength(cur + ch, font=f) > maxw:
+                cut = max(cur.rfind(c) for c in ",./:=")
+                if cut > len(cur) // 2:
+                    out.append(cur[:cut + 1]); cur = indent + cur[cut + 1:] + ch
+                else:
+                    out.append(cur); cur = indent + ch
+            else:
+                cur += ch
+        if cur: out.append(cur)
+    return out
+
 def slide(spec, b, idx, total, poster_dur=None):
     from PIL import Image
     W, H = L.W, L.H
@@ -150,7 +170,7 @@ def slide(spec, b, idx, total, poster_dur=None):
             fm = L.font(size, mono=True); lh = int(size * 1.45)
             wrapped = []
             for ln in lines:
-                wrapped += L.wrap(d, ln, fm, W - 230) if ln.strip() else [""]
+                wrapped += code_wrap(d, ln, fm, W - 230) if ln.strip() else [""]
             if len(wrapped) * lh + 40 <= H - 70 - y: break
         box_h = len(wrapped) * lh + 36
         d.rounded_rectangle([80, y, W - 80, y + box_h], radius=12, fill=(22, 27, 34), outline=(48, 54, 61), width=2)
@@ -213,8 +233,12 @@ def render(i):
     lines += ["file '%s'" % frames[-1][0]]
     (d / "slides.ffconcat").write_text("\n".join(lines) + "\n")
     mp4 = d / ("course-%s.mp4" % i)
+    # mov_text drops <placeholder> tokens as if they were tags; escape them for the embedded track only.
+    # The sidecar .vtt served to the page keeps the original text.
+    embed = d / "captions.embed.vtt"
+    embed.write_text("\n".join(ln if "-->" in ln else ln.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") for ln in (d / "captions.vtt").read_text().splitlines()) + "\n")
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(d / "slides.ffconcat"),
-           "-i", str(d / "narration.wav"), "-i", str(d / "captions.vtt"),
+           "-i", str(d / "narration.wav"), "-i", str(embed),
            "-map", "0:v", "-map", "1:a", "-map", "2:s",
            "-vf", "fps=24,format=yuv420p", "-c:v", "libx264", "-preset", "slow", "-crf", "28", "-tune", "stillimage",
            "-profile:v", "high", "-x264-params", "keyint=240:min-keyint=24",

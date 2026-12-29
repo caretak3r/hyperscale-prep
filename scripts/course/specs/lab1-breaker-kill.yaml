@@ -1,0 +1,147 @@
+id: lab1-breaker-kill
+title: "Lab 1: Circuit breaker and scoped kill switches"
+kicker: "Section 1 · Lab 1 · Governed MCP tool gateway"
+label: "Lab 1 · Steps 5-6 · TODO 3 and TODO 4"
+sources:
+  - pages/labs/01-mcp-gateway.mdx
+
+video:
+  - slide: title
+    heading: "Circuit breaker and scoped kill switches"
+    sub: "Lab 1 · Steps 5 and 6 · TODO 3 and TODO 4"
+    say: >
+      This lecture covers TODO 3, the per-case circuit breaker, and TODO 4, scoped kill switches.
+      These are the controls that stop a runaway agent and let an operator stop agents quickly.
+      Demo 2 exercises both.
+
+  - slide: points
+    kicker: "TODO 3"
+    heading: "What BreakerStep must do"
+    bullets:
+      - "If the case is already tripped, reject the call"
+      - "Reject negative usage"
+      - "Open the circuit if this call would exceed max steps, repeats, tokens or cost"
+      - "Otherwise increment the counters"
+      - "Example limits: 12 steps, 3 identical calls, 5,000 tokens, 5,000 micro-dollars"
+    say: >
+      TODO 3 implements BreakerStep. It receives the state of one tenant's case and either accepts a call or opens the circuit.
+      If the state is already tripped, reject the call. Reject negative usage.
+      Open the circuit if accepting this call would exceed max steps, max repeats for the same fingerprint, max tokens, or max cost in micro-dollars. Store the reason in the tripped field.
+      Otherwise increment the counters.
+      The example limits are 12 steps, 3 identical calls, 5,000 tokens, and 5,000 micro-dollars per case.
+      A small-model call is charged an estimated 200 tokens and 100 micro-dollars. A large-model call is charged 1,000 of each. These are synthetic units, not measurements.
+
+  - slide: points
+    kicker: "TODO 3"
+    heading: "Design choices"
+    bullets:
+      - "The limit is inclusive: three identical calls are allowed, the fourth trips"
+      - "Once open, the circuit stays open for that case until the Redis key expires after 24 hours"
+      - "The fingerprint includes the tool and all arguments"
+      - "Charge stores state in Redis with optimistic transactions, shared by both replicas"
+    say: >
+      The limit is inclusive, meaning exactly three identical calls are allowed and the fourth trips.
+      Once open, the circuit stays open for that case until the Redis key expires after 24 hours.
+      A time-based half-open state is common for dependency failures, but for a runaway agent it's safer to make a person or a new case start over.
+      The fingerprint includes the tool and all arguments.
+      The surrounding Charge function stores state in Redis with optimistic transactions, so both replicas share the same counters.
+      The hint: initialize the repeats map if it's nil, and check all limits before changing any counters.
+
+  - slide: code
+    kicker: "Step 5"
+    heading: "Trip the breaker with identical calls"
+    lines:
+      - "make test T=TestTODO3"
+      - "make up"
+      - "for i in 1 2 3 4; do"
+      - "  make call AS=agent-a ARGS='call -tool query_siem -resource ws-tenant-a -case loop-check'"
+      - "done"
+    say: >
+      Test TODO 3, rebuild, and send the same query four times in one case.
+      The output observed in demo 2: the first three calls return executed. The fourth returns circuit open: repeated identical calls.
+      An agent can run indefinitely on a single case. Per-request authorization doesn't stop a long sequence of individually permitted calls.
+      To verify, change the case to a new name and confirm that a new case can make a call.
+      What just happened: the breaker counted identical requests using a hash of the tool name and arguments. The fourth request never reached the mock server.
+
+  - slide: code
+    kicker: "Step 5 · Now break it"
+    heading: "Share one case across both replicas"
+    lines:
+      - "make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case shared-case -replica 1'"
+      - "make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case shared-case -replica 2'"
+      - "# repeat, then:"
+      - "docker compose exec redis redis-cli GET soc:case:tenant-a:shared-case"
+    say: >
+      Now break it: send two identical sequences through different replicas using one shared case.
+      You'll see the fourth call rejected even though each replica handled only two calls.
+      The Redis value contains the shared counters and a tripped reason.
+      If Redis itself is down, the gateway denies calls rather than losing count.
+      If new calls to an old case are rejected with circuit open, use a new case value.
+
+  - slide: points
+    kicker: "TODO 4"
+    heading: "What KillMatches must do"
+    bullets:
+      - "Return true for a global kill"
+      - "Return true for a tenant kill whose value equals the caller's tenant"
+      - "Return true for a tool kill whose value equals the tool"
+      - "Return true for an unknown scope, so malformed state fails closed"
+    say: >
+      TODO 4 implements KillMatches.
+      Return true for a global kill, for a tenant kill whose value equals the caller's tenant, and for a tool kill whose value equals the tool.
+      Return true for an unknown scope so that malformed state fails closed.
+      Redis stores the current kill switches in a hash and publishes changes on a pub/sub channel.
+      Each replica subscribes, reloads the state, cancels matching in-flight calls, and acknowledges the event.
+      Every request also reads the stored state, because Redis pub/sub doesn't deliver messages to a replica that was disconnected.
+      A Lua script updates the switch and revokes matching autonomy grants in one atomic operation.
+      The unfinished version returns true for every active kill switch, which blocks more traffic than intended.
+
+  - slide: points
+    kicker: "Step 6 · Demo 2"
+    heading: "Loops, budgets and a kill"
+    bullets:
+      - "Unprotected baseline executes four identical calls; the protected gateway stops the fourth"
+      - "Five large-model routes consume the case budget; the sixth returns circuit open: token budget exceeded"
+      - "A tool kill cancels a slow in-flight call"
+      - "Acknowledgement times are local measurements from one run"
+    say: >
+      Run demo 2. The output is observed and condensed.
+      The unprotected baseline executes four identical calls. The protected gateway stops the fourth.
+      Five large-model routes consume the case budget, and the sixth returns circuit open: token budget exceeded.
+      A kill directed at query siem cancels a slow in-flight call, with the message killed by tool query siem kill switch.
+      The operator kill reports acknowledgement times for gateway1 and gateway2. The times are local measurements from one run. Your numbers will differ.
+      The output lines can appear in a different order because the in-flight call and the kill command run concurrently. The demo then checks tenant and global switches.
+      A kill switch limits damage while people investigate. Measuring acknowledgements tells you whether every replica actually received the change.
+      What just happened: the operator sent the kill to gateway 1. Redis stored it and notified both gateways. Gateway 2 canceled the request context, the connection to the mock closed, and the mock stopped waiting.
+      The reported time ends when the replica acknowledges. It doesn't measure when every downstream system finishes cleaning up.
+
+  - slide: code
+    kicker: "Step 6 · Now break it"
+    heading: "Stop Redis"
+    lines:
+      - "docker compose stop redis"
+      - "make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case redis-down'"
+      - "docker compose logs --tail=20 gateway1 gateway2"
+      - "docker compose start redis"
+    say: >
+      Now break it: stop Redis while leaving the gateways running.
+      You'll see denied requests and log messages such as kill state unavailable, failing closed.
+      Redis persists its data with append-only logging, so existing kill switches survive the restart.
+      This is a deliberate availability tradeoff: the gateway stops serving rather than acting without reliable control state.
+      If every call says killed, check the operator state. Each demo starts by clearing existing switches.
+      If an acknowledgement is missing, one replica is down. The kill is still stored in Redis.
+      And if a gateway misses a Redis pub/sub message, stored Redis state remains authoritative. The next request reads that state, and a one-second refresh updates each replica's local state.
+
+  - slide: recap
+    heading: "Breaker and kill switch recap"
+    bullets:
+      - "The breaker counts steps, repeats, tokens and cost per case, shared in Redis"
+      - "Kill switches are global, per tenant, or per tool; unknown scopes fail closed"
+      - "Replicas reload stored state because pub/sub can miss messages"
+      - "Redis down means deny"
+    say: >
+      To recap. The circuit breaker counts steps, repeated identical calls, tokens and cost per case, and both replicas share the counters in Redis.
+      Kill switches are global, per tenant, or per tool, and an unknown scope fails closed.
+      Replicas reload stored state because pub/sub can miss messages.
+      And when Redis is down, the gateway denies calls.
+      Next, do hands-on steps 5 and 6, then watch the lecture on signed approvals and autonomy.

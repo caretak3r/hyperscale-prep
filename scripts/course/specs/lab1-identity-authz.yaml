@@ -1,0 +1,126 @@
+id: lab1-identity-authz
+title: "Lab 1: Identity from the SVID and authorization with OpenFGA"
+kicker: "Section 1 · Lab 1 · Governed MCP tool gateway"
+label: "Lab 1 · Steps 3-4 · TODO 1 and TODO 2"
+sources:
+  - pages/labs/01-mcp-gateway.mdx
+
+video:
+  - slide: title
+    heading: "Identity from the SVID and authorization with OpenFGA"
+    sub: "Lab 1 · Steps 3 and 4 · TODO 1 and TODO 2"
+    say: >
+      In this lecture we cover TODO 1, deriving identity from the SVID, and TODO 2, authorizing tools and resources with OpenFGA.
+      Together they stop the cross-tenant confused deputy in demo 1.
+      Try each TODO yourself before opening the reference solution.
+
+  - slide: points
+    kicker: "TODO 1"
+    heading: "What ParseAgent must do"
+    bullets:
+      - "Accept only spiffe://soc.local/tenant/<tenant>/agent/<name>"
+      - "Return the full SPIFFE ID, tenant, role agent, and name"
+      - "Reject other trust domains, analysts, operators, and extra path segments"
+      - "Identity comes from the verified TLS certificate, never from an HTTP header"
+    say: >
+      TODO 1 implements ParseAgent.
+      Accept only the SPIFFE ID spiffe://soc.local/tenant/<tenant>/agent/<name>, and return an identity with the full SPIFFE ID, tenant, role agent, and name.
+      Reject other trust domains, analysts, operators, and paths with extra segments.
+      You could split the string at a fixed prefix or parse it as a URL. Either works if you reject ambiguous input.
+      The identity itself comes from the verified TLS certificate in PeerID, never from an HTTP header.
+      StripIdentity removes incoming identity headers, and the gateway creates fresh headers for the protected mock server.
+      The hint: url dot Parse gives you the scheme, host, and path. Splitting the path on slash produces five elements because the first element is empty.
+
+  - slide: code
+    kicker: "Step 3"
+    heading: "Apply and test TODO 1"
+    lines:
+      - "make test T=TestTODO1"
+      - "make up"
+      - "make call AS=agent-a ARGS='whoami -header-tenant tenant-b'"
+      - "make call AS=agent-a ARGS='tools'"
+    say: >
+      Apply and test your change with these commands.
+      The whoami response in the reference run was observed. It shows no remaining identity headers, the replica gateway1, and the verified SPIFFE ID for tenant A's triage agent.
+      tools lists the five tools. The identity command prints the SVID and an expiration about an hour ahead.
+      Every later decision depends on knowing the caller's tenant. Mutual TLS authenticates the workload, and the parser narrows that identity to the role allowed to call tools.
+      To verify, run the same whoami command as agent b and confirm the tenant changes. Run it as the operator: the whoami endpoint still reports the operator's verified identity, but calling a tool as the operator must fail.
+      What just happened: SPIRE identified the executable that connected to its socket and issued a certificate. The TLS handshake carried that certificate to the gateway. The client also sent false tenant headers, which the gateway discarded.
+
+  - slide: code
+    kicker: "Step 3 · Now break it"
+    heading: "Call the gateway as the analyst"
+    lines:
+      - "make call AS=analyst-a ARGS='call -tool query_siem -resource ws-tenant-a -case identity-check'"
+      - "docker compose logs --tail=20 gateway1"
+      - "# look for a JSON log with decision denied"
+    say: >
+      Now break it: send a call to the protected gateway as the analyst.
+      Look for a JSON log with decision denied. The SPIFFE ID is the analyst's SVID, and the trace ID identifies that request.
+      The analyst can approve actions but can't invoke agent tools.
+      If SPIRE agent logs say no identity issued, the executable path isn't registered. Use the provided binaries under /opt/lab.
+
+  - slide: points
+    kicker: "TODO 2"
+    heading: "What Authorize must do"
+    bullets:
+      - "Allow only if the caller is an agent and both OpenFGA checks return true"
+      - "check: the agent is an invoker of tool:<name>"
+      - "check: the agent can_access resource:<id>"
+      - "If OpenFGA returns an error, deny the call"
+    say: >
+      TODO 2 implements Authorize. Allow the call only if the caller is an agent and both OpenFGA checks return true.
+      The first check asks whether the agent is an invoker of the tool. The second asks whether the agent can access the resource.
+      If OpenFGA returns an error, deny the call.
+      OpenFGA stores membership, for example that tenant A's triage agent is a member of tenant A, and ownership, for example that tenant A is the owner of tenant A's workstation.
+      The resource's can access relation is inherited from its owner.
+      You could instead check the resource's tenant inside the gateway, but keeping ownership in OpenFGA gives you one place to change access.
+      The hint: check each result separately. OpenFGA errors must not be treated as allowed.
+
+  - slide: points
+    kicker: "Step 4 · Demo 1"
+    heading: "The cross-tenant confused deputy"
+    bullets:
+      - "Unprotected baseline: tenant A's agent isolates prod-db-tenant-b"
+      - "Protected: tenant A's agent reads its own workstation successfully"
+      - "Protected cross-tenant request: denied, cannot access prod-db-tenant-b"
+      - "Output observed, condensed, with changing IDs shortened"
+    say: >
+      Run make demo 1.
+      The output was observed, condensed, with changing IDs shortened.
+      In the unprotected baseline, agent a calls isolate host on prod db tenant b, and the result is executed, with the state isolated.
+      Through the protected gateway, the same agent reads tenant A's workstation successfully.
+      Then the cross-tenant request is denied: agent tenant a triage cannot access prod db tenant b.
+      Permission to use a tool and permission to touch a resource are separate questions.
+      A confused deputy is a service that uses its own authority on behalf of a caller that shouldn't have it. The protected mock trusts only the gateway, so the gateway must make both decisions.
+      To verify, confirm that tenant B's agent can read tenant B's database.
+      What just happened: both agents are allowed to call isolate host, but the cross-tenant call stopped at the resource check, before any approval workflow started.
+
+  - slide: code
+    kicker: "Step 4 · Now break it"
+    heading: "Stop OpenFGA"
+    lines:
+      - "docker compose stop openfga"
+      - "make call AS=agent-a ARGS='call -tool get_host_metadata -resource ws-tenant-a -case fga-down'"
+      - "tail -n 3 .state/data/gateway1.jsonl"
+      - "docker compose start openfga"
+      - "docker compose run --rm --no-deps -T init /opt/lab/lab fga-init"
+    say: >
+      Now break it: stop OpenFGA and make an otherwise valid call.
+      The audit log should record denied with an authorization unavailable message.
+      OpenFGA in this lab keeps data in memory, so restarting it loses the store. The initialization command recreates it. The next check from the gateway rediscovers the new store. If the first call after recovery still fails, retry once.
+      If a valid resource is rejected before authorization, remember that each tool accepts a specific resource kind. Revoke session needs a session, and delete detection rule needs a rule.
+
+  - slide: recap
+    heading: "Identity and authorization recap"
+    bullets:
+      - "Tenant comes from the verified SVID; client identity headers are stripped"
+      - "Check the tool and the resource separately"
+      - "OpenFGA errors deny the call"
+      - "Analysts approve; they don't invoke agent tools"
+    say: >
+      To recap. The tenant comes from the verified SVID, and client identity headers are stripped.
+      Check the tool and the resource separately. An agent may be allowed to isolate hosts generally but only for its own tenant.
+      OpenFGA errors deny the call, so the gateway fails closed.
+      And analysts can approve actions but can't invoke agent tools.
+      Next, do hands-on steps 3 and 4, then watch the lecture on the circuit breaker and kill switches.

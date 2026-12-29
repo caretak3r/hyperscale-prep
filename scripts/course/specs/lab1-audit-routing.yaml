@@ -1,0 +1,142 @@
+id: lab1-audit-routing
+title: "Lab 1: Tamper-evident audit chain and model routing"
+kicker: "Section 1 · Lab 1 · Governed MCP tool gateway"
+label: "Lab 1 · Steps 9-11 · TODO 7 and TODO 8"
+sources:
+  - pages/labs/01-mcp-gateway.mdx
+
+video:
+  - slide: title
+    heading: "Tamper-evident audit chain and model routing"
+    sub: "Lab 1 · Steps 9 to 11 · TODO 7 and TODO 8"
+    say: >
+      This lecture covers TODO 7, verifying the audit chain, and TODO 8, routing alerts to small and large models.
+      It finishes with metrics and the optional kind deployment.
+
+  - slide: points
+    kicker: "TODO 7"
+    heading: "What VerifyChain must check"
+    bullets:
+      - "Sequence numbers starting at 1 with no gaps"
+      - "PrevHash equals the previous entry's hash, or Genesis for the first entry"
+      - "The recomputed entry hash matches the stored hash"
+      - "Every checkpoint signature verifies, and the last checkpoint covers the last entry"
+    say: >
+      TODO 7 implements VerifyChain. For each entry, require sequence numbers starting at 1 with no gaps.
+      Require the previous hash to equal the previous entry's hash, or Genesis for the first entry.
+      Recompute the entry hash and compare it with the stored hash.
+      Then verify every checkpoint's signature with purpose checkpoint, decode its data, and confirm that the referenced entry exists and has the recorded hash.
+      Checkpoints must increase in sequence, and the last checkpoint must cover the last entry.
+      A plain hash chain detects accidental edits, but someone who can edit the file can recompute every hash. Signed checkpoints prevent that unless the attacker also has the signing key.
+      This lab writes a checkpoint for every entry to keep the exercise simple. A production system might checkpoint every few seconds.
+      Each gateway replica writes its own file, which avoids coordinating multiple writers.
+
+  - slide: points
+    kicker: "Step 9 · Demo 3"
+    heading: "Approvals rejected, then tampering detected"
+    bullets:
+      - "Demo 3 rejects an approval from another tenant, different arguments, and an expired approval"
+      - "It executes after a valid approval"
+      - "The modified copy reports tamper_detected at the modified entry"
+      - "make verify-audit reports both original logs as verified"
+    say: >
+      Run demo 3 and verify audit.
+      Demo 3 holds an isolation request, rejects an approval from another tenant, an approval for different arguments, and an expired approval, then executes after a valid approval.
+      Its final section was observed. It modifies entry 19 of a copy, reports the original as verified, and reports tamper detected, with the verification error: audit entry 19: content hash does not match.
+      The demo edits a temporary copy. So make verify audit reports both original logs as verified.
+      Incident responders need to know what an agent did and who approved it.
+      The gateway writes an authorized record before executing a tool and an executed record afterward. If the first write fails, the tool isn't called.
+      The log stores a hash of arguments rather than the raw arguments to reduce sensitive data in the audit trail.
+      What just happened: changing one field changed the entry's recomputed hash. The stored hash no longer matched, so verification stopped at that entry.
+
+  - slide: code
+    kicker: "Step 9 · Now break it"
+    heading: "Remove the last entry from a copy"
+    lines:
+      - "mkdir -p /tmp/audit-copy"
+      - "cp .state/data/gateway1.jsonl /tmp/audit-copy/audit.jsonl"
+      - "cp .state/data/gateway1.jsonl.checkpoints /tmp/audit-copy/audit.jsonl.checkpoints"
+      - "sed -i '$d' /tmp/audit-copy/audit.jsonl"
+      - "go run ./cmd/verify-audit -file /tmp/audit-copy/audit.jsonl"
+    say: >
+      Now break it: recreate a similar experiment manually and, this time, remove the last entry from a copy.
+      After completing TODO 7, it reports that the checkpoint refers to missing entries.
+      Now consider a stronger case: delete both the last entry and its corresponding checkpoint. The remaining prefix still verifies.
+      To detect that, export checkpoints to storage the gateway can't rewrite, such as write-once object storage. Add an anchor option as an extension exercise.
+      So the verifier can't detect removal of a matching suffix from both the log and checkpoint files unless newer checkpoints were saved elsewhere. It also can't prevent an attacker who controls the audit signing key from rewriting the log.
+
+  - slide: points
+    kicker: "TODO 8"
+    heading: "What ChooseModel must do"
+    bullets:
+      - "Return small for low or medium severity, at most three related hosts, description at most 500 bytes"
+      - "Return large for high or critical severity, more than three hosts, or longer descriptions"
+      - "Return large for unknown severity"
+      - "Static rules are predictable and easy to audit"
+    say: >
+      TODO 8 implements ChooseModel.
+      Return small for low or medium severity alerts involving at most three related hosts and a description of at most 500 bytes.
+      Return large for high or critical severity, more than three hosts, longer descriptions, and unknown severity.
+      Static rules are predictable and easy to audit. A learned classifier could route more accurately, but it adds another model to evaluate.
+      Unknown input goes to the large model because sending a difficult alert to a weak model is usually worse than spending a little more.
+      Many systems also escalate when the small model reports low confidence.
+      The hint: handle high and critical severity, more than three hosts, and long descriptions first. Then allow only the two known low-severity values.
+
+  - slide: code
+    kicker: "Step 10"
+    heading: "Route easy and hard alerts"
+    lines:
+      - "make test"
+      - "make up"
+      - "make call AS=agent-a ARGS='route -case easy-alert -severity low -hosts 1'"
+      - "make call AS=agent-a ARGS='route -case hard-alert -severity critical -hosts 1'"
+    say: >
+      The observed routing result: the high or critical route returns soc large v1.
+      In demo 2, a high-severity route returned the large tier, with estimated usage of 1,000 tokens and 1,000 micro-dollars, and a note that it is a stub until a real model server is connected in Lab 3.
+      The low-severity route returns soc small v1 with 200 estimated tokens.
+      In a large SOC, most alerts are routine. Sending routine alerts to a smaller model reduces inference cost and leaves the larger model for ambiguous cases. Lab 3 replaces these stubs with real models.
+      The gateway saved the selected tier for the case. Later read calls in that case use the same tier for accounting. High-risk write tools are always accounted as large-model actions.
+
+  - slide: code
+    kicker: "Step 10 · Now break it"
+    heading: "Unknown severity, repeated"
+    lines:
+      - "for i in 1 2 3 4; do"
+      - "  make call AS=agent-a ARGS='route -case routing-loop -severity urgent'"
+      - "done"
+      - "grep routing-loop .state/data/gateway1.jsonl"
+    say: >
+      Now break it: send an unknown severity and repeat the same routing request.
+      The unknown severity routes to the large model.
+      Each route adds a routed audit entry with the model name.
+      After four identical routes, or earlier if a budget is reached, the circuit breaker stops the case.
+      The audit log stores only hashes of arguments, so correlate entries using the trace IDs returned by the commands.
+
+  - slide: points
+    kicker: "Step 11"
+    heading: "Metrics, SLOs and kind"
+    bullets:
+      - "make call AS=operator ARGS='metrics' shows decision counters and audit verification"
+      - "Each replica reports only its own process metrics"
+      - "Example SLO: kill-switch propagation under 1 second for 99% of switches"
+      - "Optional: make k8s-up deploys the lab to kind"
+    say: >
+      Step 11 collects metrics. The operator metrics output is illustrative, with counters for audit decisions by decision, and a gauge for audit verification success.
+      The same counters become the service level indicators in the SRE section.
+      Each replica reports only its own process metrics.
+      The SRE targets are example targets for this lab, not measured service guarantees. For example, kill-switch propagation under 1 second for 99 percent of switches, and decision latency under 100 milliseconds over 7 days.
+      If you completed Lab 0, you can deploy the same service to kind with make k8s up. That optional deployment runs the application components in one pod with a shared process namespace, so SPIRE can attest executable paths. The Kubernetes manifests were parsed but not deployed when this lab was written.
+
+  - slide: recap
+    heading: "Lab 1 recap"
+    bullets:
+      - "Identity from mTLS, authorization per tool and per resource, dependency failures deny"
+      - "Breakers and scoped kill switches stop runaway agents"
+      - "Signed approvals, narrow autonomy grants, permanent revocation"
+      - "Hash chain plus signed checkpoints; route routine alerts to the small model"
+    say: >
+      To recap Lab 1. The gateway treats the model as untrusted input. Identity comes from mutual TLS, authorization is checked per tool and per resource, and every dependency failure denies the call.
+      The circuit breaker and scoped kill switches stop runaway agents and let an operator stop traffic quickly.
+      Approvals are signed, autonomy is a narrow signed grant, and a kill switch revokes it permanently.
+      The audit log is a hash chain with signed checkpoints, and routine alerts route to the small model.
+      Next, do hands-on steps 9 through 11, write up your week, and take the Lab 1 quiz.
