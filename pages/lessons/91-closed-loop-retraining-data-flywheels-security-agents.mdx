@@ -1,0 +1,978 @@
+# Lesson 91 — Closed-loop retraining & data flywheels for security and agentic AI platforms at scale
+
+*Track: AI/ML platform (advanced — production trace curation, analyst feedback ingestion, PII/tenant scrubbing, SFT + knowledge distillation, data residency & regional training boundaries)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 3: Profiling and benchmarking; Section 4: Inference engines — continuous batching, prefix reuse & speculative decoding; Section 5: Distributed inference). The list has no dedicated retraining section; those sections supply the teacher-inference, batching, and measurement baseline this lesson applies.*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI platform interviewer asks *"Our SOC agent handles millions of alerts a day for hundreds of tenants in the US and EU. Analysts correct its triage decisions and tool calls. Design a pipeline that learns from those corrections every week and distills the result into a cheaper serving model. What can go wrong, and what happens when a tenant asks us to delete its data?"*, they are testing four architectural instincts:
+
+- **Treating feedback as untrusted input:** A thumbs-down is a signal, not a training label. The interviewer wants an authenticated, deduplicated, quarantined feedback path that joins each correction to the exact trace, model digest, prompt, and tool-schema versions ([L33](/lessons/33-prompt-tool-catalog-versioning-serving-config)). Attackers can write the logs and emails that the agent reads, and they can then influence what the next model learns.
+- **Making eligibility the first filter:** Before choosing which examples are informative, decide whether the tenant opted in, whether the purpose allows training, and whether the example may enter a shared model, only a tenant-specific adapter ([L74](/lessons/74-multi-lora-adapter-serving-platform)), or no model at all. **Redacted data is still not automatically shareable.**
+- **Closing the loop with a gate, not a cron job:** Each cycle produces a *candidate*. It replaces production only after independent evaluation ([L31](/lessons/31-evaluation-release-gating-canary-weights), [L32](/lessons/32-offline-online-eval-consistency-llm-judge)), privacy checks, and signing. A failed cycle keeps the current model serving.
+- **Keeping the whole derived-data graph inside a residency boundary:** Training rows are only part of it. Teacher outputs, cached logits, embeddings, checkpoints, optimizer state, logs, and backups inherit the same restrictions. A regional outage that fails over to another continent is a data-residency incident, not a successful recovery.
+
+---
+
+## Core diagram
+
+![Closed-loop retraining and regional data flywheel for security and agentic AI](/closed-loop-retraining-data-flywheels.png)
+
+*How to read the diagram (top to bottom):* Every region runs this same loop independently. **Regional Production and Quarantine** (Stage 1) stamps identity and consent on traces, holds analyst feedback for review, and scrubs both sources. **Immutable Regional Dataset** (Stage 2) freezes an approved lakeFS commit and separates held-out incidents. **Regional Training Pool** (Stage 3) runs student SFT and regional teacher labeling, then distills the student. **Evaluation and Signed Release** (Stage 4) promotes only a verified bundle to a canary in the same region, whose new traces start the next cycle.
+
+```mermaid
+flowchart TB
+    subgraph Collect["1. Regional Production and Quarantine"]
+        direction LR
+        TRACE["Agent traces and tool results<br/>Tenant, consent, region stamped"]
+        FEED["Analyst feedback inbox<br/>Authenticate, dedupe, quarantine"]
+        CUR["Curate and scrub<br/>Presidio, secrets, tenant IDs"]
+        TRACE --> CUR
+        FEED --> CUR
+    end
+    subgraph Data["2. Immutable Regional Dataset"]
+        direction LR
+        SNAP["lakeFS commit<br/>Consent and deletion checks"]
+        SPLIT["Time and incident split<br/>Train, teacher, held-out eval"]
+        SNAP --> SPLIT
+    end
+    subgraph Train["3. Regional Training Pool"]
+        direction LR
+        SFT["SFT with torchrun<br/>Encrypted checkpoints"]
+        TEA["Regional teacher batch<br/>Verified outputs only"]
+        STU["Distilled student<br/>Adapters for private tenants"]
+        TEA --> STU
+    end
+    subgraph Release["4. Evaluation and Signed Release"]
+        direction LR
+        EVAL["Independent eval and privacy gate"]
+        SIGN["Private OCI registry<br/>Cosign and in-toto provenance"]
+        SERVE["Same-region canary<br/>Rollback to previous digest"]
+        EVAL --> SIGN --> SERVE
+    end
+    CUR --> SNAP
+    SPLIT -->|"train"| SFT
+    SPLIT -->|"approved prompts"| TEA
+    SFT -.->|"initialize student"| STU
+    SPLIT -.->|"held out"| EVAL
+    STU --> EVAL
+    SERVE -.->|"new traces"| TRACE
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Curating traces: sample for information, but keep an unbiased slice
+
+- **Reassemble the whole trajectory before labeling.** Spans arrive late and out of order. Join by trace ID after a bounded watermark (for example, 30 minutes), and join late analyst corrections by the same ID. Keep the original agent steps: a correct final answer can still hide an unauthorized tool call. Capture identity at the trusted gateway; never trust a tenant ID written inside a prompt or tool result ([L52](/lessons/52-mcp-a2a-gateways-fleet-scale), [L58](/lessons/58-agent-identity-delegated-authorization)).
+- **Failures are biased samples.** If you train only on analyst overrides, the model over-learns the cases analysts happen to review. Keep a uniform random sample alongside disagreement, tool-error, and low-confidence samples, and record the inclusion probability so offline metrics can be reweighted. Reserve part of the random sample for evaluation.
+- **Deduplicate by incident and campaign.** Near-duplicate phishing alerts from one campaign can dominate a week of data. Use exact hashes, then MinHash or embedding similarity within the same tenant and region, and split train and evaluation sets by **incident and time**. Otherwise the evaluation score mostly measures memorization.
+- **Size the analyst queue, not just the GPU queue.** Illustrative capacity math: 20 million traces/day with 2% selected gives 400,000 candidates. If analysts can review 2,000/day, deduplication, automated verification, and prioritization have to remove most of them. Set a retention deadline on unreviewed candidates, keep them in regional short-lived storage, and drop them when they expire.
+
+### 2. Analyst feedback ingestion
+
+- **Append-only, idempotent events.** Use a unique feedback event ID and store revisions instead of overwriting. A later correction supersedes an earlier one through a version field. Authenticate the analyst through SSO and check that the analyst can access the referenced case.
+- **Separate label types.** An outcome that arrived days later (a confirmed breach), an explicit correction, and a quick "close" click have different reliability. Track inter-analyst agreement on a double-reviewed sample and send high-impact or disputed labels, especially changes that would suppress a detection, to a second reviewer.
+- **Quarantine before training.** Hold new feedback for a review window (illustratively 24–72 hours) and cap how much any tenant, analyst, or campaign contributes to one snapshot. Check opt-out and deletion tombstones **again** when the snapshot is frozen and when training starts, because consent can change while a job waits in the queue.
+
+### 3. Scrubbing security traces without destroying the lesson
+
+- **Recurse through structured fields.** PII hides in nested tool arguments, returned documents, stack traces, and base64 or URL-encoded payloads. Allowlist the fields you train on, decode bounded nested content, and quarantine anything you cannot parse. Presidio's general recognizers do not know every customer hostname, internal ticket ID, or API token; add tenant dictionaries and a dedicated secret scanner.
+- **Preserve relations with consistent pseudonyms.** An analyst correction often depends on knowing that the same host appears three times. Use per-episode tokens such as `<HOST_1>` and `<HOST_2>`. A global unkeyed hash of an email or IP is guessable by enumeration. Keep any reversible mapping out of the training store.
+- **Measure both leakage and over-redaction.** Redacting every IP address can erase the security reasoning the model needs. Keep only the indicators the data policy permits, and audit the scrubber on a labeled regional sample that includes multilingual text and encoded data. **Presidio reduces exposure; it does not guarantee anonymity.**
+- **Fail closed.** If the scrubber times out, quarantine the record in the restricted raw zone. Dead-letter queues, exception logs, and debug samples need the same encryption and short retention as raw traces.
+
+### 4. Residency boundaries cover every derived artifact
+
+| Artifact | Where it may live | Common accidental exit |
+|---|---|---|
+| Raw traces and analyst notes | Origin region, restricted raw account | Global logging, error tracker, or support bundle |
+| Scrubbed datasets and embeddings | Origin region | Shared deduplication or embedding index |
+| Teacher prompts, outputs, and logits | Origin region, including the teacher endpoint | Teacher API with default cross-region routing |
+| Checkpoints, adapters, and final weights | Inherited label: the strictest input | Cross-region registry replication or DR copy |
+| Metrics | Aggregates only, after policy review | Tenant IDs or prompts in labels and experiment trackers |
+
+- **Pin scheduling through identity and cloud policy.** A `nodeSelector` is not a security boundary. Use separate regional clusters or accounts, single-region KMS keys, IAM and organization SCPs, and admit only nodes carrying the right region. Kueue borrowing lets jobs share quota inside one region; it must never move a job to another region ([L20](/lessons/20-training-inference-scheduling-kueue-volcano)).
+- **Check people as well as machines.** Reviewer workforces, on-call engineers with debug access, and labeling vendors can cross the boundary even when storage does not. Limit regional access to authorized operators.
+- **Shared weights inherit obligations.** Only train a cross-tenant model on data whose contracts explicitly allow that use. Start private per-tenant work from the approved base model and keep each tenant's adapters, caches, and serving authorization separate. Regional models stay in region unless a documented policy permits export.
+- **Disaster recovery stays inside the allowed geography.** If no approved region is available, pause retraining and keep serving the last approved model where possible ([L36](/lessons/36-multi-region-dr-failover-inference)).
+
+### 5. SFT and distillation as a platform pipeline
+
+- **Train on the decisions you want to imitate.** Use prompt-completion data with `completion_only_loss=True` so the loss covers the approved assistant response, not attacker-controlled tool output. For multi-turn agents, mask tool and user turns. Preserve the original roles; never flatten tool results into system instructions. Reject overlong examples when truncation would cut off the target action or a tool-call JSON object.
+- **Start each cycle from a known base or a controlled parent.** Repeatedly fine-tuning last week's model on this week's data causes drift and forgetting. Mix in vetted replay data, limit how many examples are model-generated, and rebuild from an approved base at a defined cadence. Training mostly on the model's own successful outputs narrows the distribution.
+- **Separate offline teacher labeling from student training.** Run teacher generation as batched offline inference ([L81](/lessons/81-batch-offline-inference-platforms-scale)) using vLLM or SGLang continuous batching and prefix reuse, which the wafer-ai list covers in Section 4. Sort by length and group shared prompt prefixes within one trust zone. Then release the teacher GPUs before scheduling student training, or place each phase on a different pool.
+- **Sequence-level distillation is the simplest default:** the teacher writes candidate answers, validators check tool schemas and outcomes in a sandbox ([L34](/lessons/34-agent-tool-sandboxing-egress-policy)), and the student is fine-tuned on accepted answers. Logit distillation needs compatible teacher and student tokenizers. Check the teacher license for restrictions on training other models.
+- **Logits get large quickly.** Illustrative math: full FP16 logits for a 128,000-token vocabulary take 256,000 bytes per token, or about **256 GB per million tokens**. Storing only the top 32 tokens, with a 4-byte ID and a 2-byte value, takes about **192 MB per million tokens**. Store sparse logits or generated text, encrypt either one, and key the cache by teacher digest, dataset commit, and scrubber version.
+- **Place on-policy distillation deliberately.** Generalized knowledge distillation (GKD) mixes student generation into training, which adds GPU memory for the teacher and makes step times less predictable. Budget HBM for both models and shard a large teacher when needed. This differs from the online RL loops in [L80](/lessons/80-post-training-rl-infrastructure-scale).
+- **Scheduling and checkpointing:** give production inference and urgent security fixes higher priority than routine retraining. Use topology-aware gang scheduling within the regional pool ([L19](/lessons/19-gpu-topology-nvlink-rdma-nccl)). Save optimizer state, random seeds, dataset commit, and data cursor together so a preempted job resumes without repeating or skipping shards ([L29](/lessons/29-training-reliability-checkpoint-elastic), [L30](/lessons/30-training-data-loading-storage-io)). Evaluate the distilled student on the serving engine and benchmark its latency as well as its quality ([L73](/lessons/73-quantized-speculative-serving-platform)).
+
+---
+
+## Concrete commands & config
+
+Examples below use an EU cell in `eu-central-1`. Replace placeholder digests, account IDs, and endpoints. Scripts named `/app/...` are platform wrappers around the steps shown; they should be idempotent per workflow run.
+
+### 1. Scrub with Presidio before writing curated data
+
+```python
+# scrub.py -- run only inside the restricted regional raw-data zone
+# Input messages contain only allowlisted role and string content fields.
+import json, re
+from pathlib import Path
+from presidio_analyzer import AnalyzerEngine, PatternRecognizer
+from presidio_anonymizer import AnonymizerEngine
+from presidio_anonymizer.entities import OperatorConfig
+
+analyzer = AnalyzerEngine()       # regional, preinstalled English NLP model
+anonymizer = AnonymizerEngine()
+terms = json.loads(Path("/run/tenant/dictionary.json").read_text())
+
+if terms:
+    analyzer.registry.add_recognizer(
+        PatternRecognizer(supported_entity="TENANT_ID", deny_list=terms)
+    )
+
+SECRET = re.compile(
+    r"(?i)(bearer\s+[A-Za-z0-9._~+/=-]+|\bAKIA[0-9A-Z]{16}\b)"
+)
+ENTITIES = ["PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "IP_ADDRESS",
+            "CREDIT_CARD", "TENANT_ID"]
+
+def scrub(text: str) -> str:
+    if SECRET.search(text):
+        raise ValueError("secret detected")  # quarantine the whole record
+    found = analyzer.analyze(
+        text=text, language="en", entities=ENTITIES, score_threshold=0.4
+    )
+    return anonymizer.anonymize(
+        text=text,
+        analyzer_results=found,
+        operators={e: OperatorConfig("replace", {"new_value": f"<{e}>"})
+                   for e in ENTITIES},
+    ).text
+
+def scrub_record(record: dict) -> list[dict]:
+    # Called separately for each tenant, after the consent check.
+    if record.get("language") != "en" or not record.get("training_allowed"):
+        raise ValueError("ineligible or unsupported language")
+    out = []
+    for m in record["messages"]:
+        if m["role"] not in ("system", "user", "assistant", "tool"):
+            raise ValueError("unknown role")
+        if not isinstance(m["content"], str):
+            raise ValueError("structured content needs a dedicated scrubber")
+        out.append({"role": m["role"], "content": scrub(m["content"])})
+    return out
+```
+
+The example secret pattern is only a first check; run a maintained secret scanner as well. On any error, the wrapper logs the record's opaque ID and an error category, never the offending text. Route system messages through their pinned catalog rather than accepting user-supplied system content.
+
+### 2. Freeze an immutable dataset with lakeFS (or DVC)
+
+```bash
+set -euo pipefail
+lakectl branch create lakefs://eu-security/run-20261229 \
+  -s lakefs://eu-security/main
+
+lakectl fs upload lakefs://eu-security/run-20261229/curated/train.parquet \
+  -s /scratch/train.parquet
+lakectl fs upload lakefs://eu-security/run-20261229/curated/manifest.json \
+  -s /scratch/manifest.json
+
+lakectl diff lakefs://eu-security/run-20261229
+lakectl commit lakefs://eu-security/run-20261229 \
+  -m "EU training snapshot; scrubber policy v7"
+
+lakectl tag create lakefs://eu-security/train-20261229 \
+  lakefs://eu-security/run-20261229
+lakectl fs download lakefs://eu-security/train-20261229/curated/train.parquet \
+  /scratch/verified-train.parquet
+
+# Alternative for smaller datasets: DVC, with a regional DVC remote
+# dvc add data/train.parquet
+# git add data/train.parquet.dvc data/.gitignore
+# git commit -m "Snapshot EU training data"
+# dvc push -r eu-storage
+```
+
+Restrict who can move or delete lakeFS tags, and record the resolved commit ID in the training run. The manifest records the regional identity, scrubber version, consent-policy version, cutoff time, train/eval split, row counts, and file hashes. Keep the restricted mapping from rows to source tenants in the regional lineage store. Deploy a separate lakeFS instance per region.
+
+### 3. Orchestrate with Argo Workflows
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: CronWorkflow
+metadata:
+  name: eu-flywheel
+  namespace: flywheel-eu
+spec:
+  schedules: ["0 2 * * 0"]
+  timezone: "UTC"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  workflowSpec:
+    entrypoint: flywheel
+    serviceAccountName: flywheel-curator
+    # Needed by the Argo executor; bind only workflowtaskresults permissions.
+    automountServiceAccountToken: true
+    activeDeadlineSeconds: 172800
+    nodeSelector:
+      topology.kubernetes.io/region: eu-central-1
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      seccompProfile: {type: RuntimeDefault}
+    volumes:
+      - name: scratch
+        emptyDir: {sizeLimit: 200Gi}
+    templates:
+      - name: flywheel
+        dag:
+          tasks:
+            - {name: curate, template: cpu-step, arguments: {parameters: [{name: step, value: curate}]}}
+            - {name: snapshot, template: cpu-step, depends: "curate.Succeeded", arguments: {parameters: [{name: step, value: snapshot}]}}
+            - {name: sft, template: gpu-train, depends: "snapshot.Succeeded", arguments: {parameters: [{name: step, value: sft}]}}
+            - {name: teacher, template: gpu-train, depends: "snapshot.Succeeded", arguments: {parameters: [{name: step, value: teacher}]}}
+            - {name: distill, template: gpu-train, depends: "sft.Succeeded && teacher.Succeeded", arguments: {parameters: [{name: step, value: distill}]}}
+            - {name: evaluate, template: evaluate, depends: "distill.Succeeded"}
+            - {name: release, template: release, depends: "evaluate.Succeeded"}
+      - name: cpu-step
+        serviceAccountName: flywheel-curator
+        inputs:
+          parameters: [{name: step}]
+        retryStrategy:
+          limit: "2"
+          retryPolicy: OnError
+        metadata:
+          labels: {stage: data}
+        container: &cpu
+          name: main
+          image: eu-registry.internal/flywheel/pipeline@sha256:4b8e2c1a...   # replace with full digest
+          command: ["/app/run-step", "{{inputs.parameters.step}}", "{{workflow.name}}"]
+          env:
+            - {name: AWS_REGION, value: eu-central-1}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+            - {name: WANDB_MODE, value: disabled}
+          resources:
+            requests: {cpu: "4", memory: 16Gi}
+            limits: {memory: 16Gi}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: scratch, mountPath: /scratch}
+      - name: gpu-train
+        serviceAccountName: flywheel-trainer
+        inputs:
+          parameters: [{name: step}]
+        metadata:
+          labels:
+            stage: train
+            kueue.x-k8s.io/queue-name: retrain-eu
+        nodeSelector:
+          topology.kubernetes.io/region: eu-central-1
+          pool: train-eu
+        tolerations:
+          - {key: dedicated, operator: Equal, value: train-eu, effect: NoSchedule}
+        container:
+          <<: *cpu
+          resources:
+            requests: {cpu: "64", memory: 256Gi, nvidia.com/gpu: "8"}
+            limits: {memory: 256Gi, nvidia.com/gpu: "8"}
+      - name: evaluate
+        serviceAccountName: flywheel-eval
+        container:
+          <<: *cpu
+          command: ["/app/run-step", "evaluate", "{{workflow.name}}"]
+      - name: release
+        serviceAccountName: flywheel-release
+        container:
+          <<: *cpu
+          command: ["/app/run-step", "release", "{{workflow.name}}"]
+```
+
+Each step stores its outputs under a run-specific regional prefix and passes only references through the manifest. Give **curate** and **snapshot** separate identities in a hardened deployment by splitting those templates: the curator reads raw data, while the snapshot writer reads only curated data. The GPU label above assumes Kueue's **Pod integration** is enabled; if it is not, have Argo create the queued Kubernetes Jobs described below. The trainer wrapper uploads checkpoints to regional S3 between steps because each pod's scratch volume is temporary. A Kubeflow Pipelines deployment can mirror the same DAG, with the evaluator and publisher as separate components.
+
+```bash
+kubectl apply -f eu-flywheel.yaml
+argo cron suspend eu-flywheel -n flywheel-eu
+kubectl -n flywheel-eu get workflows,pods
+argo list -n flywheel-eu
+```
+### 4. Kueue quota pinned to the EU training pool
+
+```yaml
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ResourceFlavor
+metadata:
+  name: h100-eu-central-1
+spec:
+  nodeLabels:
+    topology.kubernetes.io/region: eu-central-1
+    pool: train-eu
+  nodeTaints:
+    - {key: dedicated, value: train-eu, effect: NoSchedule}
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: ClusterQueue
+metadata:
+  name: retrain-eu-cq
+spec:
+  queueingStrategy: BestEffortFIFO
+  namespaceSelector:
+    matchLabels:
+      flywheel-region: eu-central-1
+  resourceGroups:
+    - coveredResources: ["nvidia.com/gpu"]
+      flavors:
+        - name: h100-eu-central-1
+          resources:
+            - name: nvidia.com/gpu
+              nominalQuota: 64          # illustrative quota
+  # No cohort: do not borrow across regional clusters or unrelated trust zones.
+---
+apiVersion: kueue.x-k8s.io/v1beta1
+kind: LocalQueue
+metadata:
+  name: retrain-eu
+  namespace: flywheel-eu
+spec:
+  clusterQueue: retrain-eu-cq
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: eu-sft-20261229
+  namespace: flywheel-eu
+  labels:
+    kueue.x-k8s.io/queue-name: retrain-eu
+spec:
+  suspend: true
+  backoffLimit: 2
+  activeDeadlineSeconds: 43200
+  template:
+    metadata:
+      labels: {stage: train}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: flywheel-trainer
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: train
+          image: eu-registry.internal/flywheel/pipeline@sha256:4b8e2c1a...   # full digest
+          command: ["/app/run-step", "sft", "eu-sft-20261229"]
+          env:
+            - {name: AWS_REGION, value: eu-central-1}
+            - {name: HF_HUB_OFFLINE, value: "1"}
+          resources:
+            limits: {nvidia.com/gpu: "8", memory: 256Gi}
+            requests: {cpu: "64", memory: 256Gi}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: scratch, mountPath: /scratch}
+            - {name: dshm, mountPath: /dev/shm}
+      volumes:
+        - name: scratch
+          emptyDir: {sizeLimit: 200Gi}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}
+```
+
+Use either this Job for manual runs or the Argo step for scheduled runs, not both for the same snapshot. Back the node pool with encrypted volumes because `emptyDir` on disk inherits the node's storage encryption. For multi-node training, submit an Indexed Job, JobSet, or RayJob so Kueue admits the whole gang.
+
+```bash
+kubectl -n flywheel-eu get localqueues,workloads
+kubectl get clusterqueue retrain-eu-cq
+```
+
+### 5. SFT with torchrun, then teacher labeling and distillation
+
+The following scripts target **TRL 0.27.0**. Stage verified local models and data first. `train.jsonl` contains conversational `prompt` and `completion` fields.
+
+```python
+# /app/sft.py
+from datasets import load_dataset
+from peft import LoraConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from trl import SFTConfig, SFTTrainer
+
+tok = AutoTokenizer.from_pretrained("/scratch/base", local_files_only=True)
+model = AutoModelForCausalLM.from_pretrained(
+    "/scratch/base", local_files_only=True, trust_remote_code=False
+)
+data = load_dataset("json", data_files="/scratch/data/train.jsonl", split="train")
+
+args = SFTConfig(
+    output_dir="/scratch/sft",
+    learning_rate=1e-4,
+    num_train_epochs=1,
+    per_device_train_batch_size=1,
+    gradient_accumulation_steps=8,
+    max_length=8192,
+    completion_only_loss=True,
+    bf16=True,
+    gradient_checkpointing=True,
+    save_strategy="steps",
+    save_steps=200,
+    save_total_limit=2,
+    save_safetensors=True,
+    report_to="none",
+    seed=42,
+)
+trainer = SFTTrainer(
+    model=model,
+    args=args,
+    processing_class=tok,
+    train_dataset=data,
+    peft_config=LoraConfig(
+        r=16, lora_alpha=32, lora_dropout=0.05,
+        target_modules="all-linear", task_type="CAUSAL_LM",
+    ),
+)
+trainer.train()
+trainer.save_model("/scratch/sft/final")
+```
+
+In this workflow, SFT trains the student on approved analyst corrections, while the teacher labels approved prompts in parallel. The distillation step starts from the merged SFT student: the wrapper merges the LoRA adapter into `/scratch/sft/final` and saves full safetensors to `/scratch/student`. For a simpler sequence-level pipeline, skip GKD and train the student with the same SFT script on verified teacher answers combined with analyst data.
+
+Safetensors does **not** automatically cover every file a trainer writes: optimizer and random-state checkpoints may still use PyTorch serialization. Resume only from encrypted checkpoints produced by your own signed pipeline, and publish only converted safetensors for serving.
+
+```bash
+# Inside the 8-GPU training pod
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1
+torchrun --standalone --nproc_per_node=8 /app/sft.py
+
+# Teacher labeling on a private regional Ray cluster, reached through port-forward.
+# teacher_batch.py is a platform Ray Data job that loads the pinned teacher,
+# writes scrubbed outputs to the EU bucket, and records the teacher digest.
+kubectl -n flywheel-eu port-forward svc/teacher-ray-head 8265:8265 >/tmp/ray-pf.log 2>&1 &
+PF=$!
+trap 'kill $PF' EXIT
+sleep 2
+ray job submit --address http://127.0.0.1:8265 \
+  --submission-id eu-teacher-20261229 \
+  -- python /app/teacher_batch.py --snapshot train-20261229
+ray job status --address http://127.0.0.1:8265 eu-teacher-20261229
+
+# Student distillation after the teacher dataset has been rescanned
+torchrun --standalone --nproc_per_node=8 /app/distill.py
+```
+
+```python
+# /app/distill.py -- teacher and student must use compatible tokenizers
+from datasets import load_dataset
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from trl.experimental.gkd import GKDConfig, GKDTrainer
+
+load = dict(local_files_only=True, trust_remote_code=False, torch_dtype="auto")
+student = AutoModelForCausalLM.from_pretrained("/scratch/student", **load)
+teacher = AutoModelForCausalLM.from_pretrained("/scratch/teacher", **load)
+tok = AutoTokenizer.from_pretrained("/scratch/student", local_files_only=True)
+data = load_dataset("json", data_files="/scratch/data/distill.jsonl", split="train")
+
+args = GKDConfig(
+    output_dir="/scratch/distill",
+    learning_rate=1e-5,
+    num_train_epochs=1,
+    per_device_train_batch_size=1,
+    gradient_accumulation_steps=8,
+    lmbda=0.0,                 # use dataset sequences for the first cycle
+    beta=0.5,
+    bf16=True,
+    gradient_checkpointing=True,
+    save_safetensors=True,
+    report_to="none",
+)
+trainer = GKDTrainer(
+    model=student, teacher_model=teacher, args=args,
+    processing_class=tok, train_dataset=data,
+)
+trainer.train()
+trainer.save_model("/scratch/distill/final")
+```
+
+This GKD example replicates both models on each rank, so choose models that fit together on one GPU. For a larger teacher, generate offline sequence-level targets with Ray and train the student with `/app/sft.py` on the verified teacher outputs.
+
+---
+
+## Failures & fixes
+
+| Failure Mode | Symptom / Telemetry | Root Cause | Concrete Fix |
+|---|---|---|---|
+| **Feedback joined to the wrong trace** | Corrections disagree with stored agent output; unmatched feedback rises | Spans arrived after the join watermark, or a retry created a duplicate trace | Keep a late-join window, deduplicate by event ID, and join on trace, model digest, and prompt/tool versions |
+| **Label backlog grows** | Oldest unreviewed feedback ages toward raw-data expiry | Incident burst or over-broad sampling filled the analyst queue | Prioritize by risk and novelty, cap per-campaign samples, and expire raw candidates; never skip review automatically |
+| **Scrubber leaks or over-redacts** | Audit finds residual identifiers, or model loses useful security context | New log format, unsupported language, encoded tool output, or recognizer change | Freeze the affected snapshot, quarantine derivatives, fix recognizers, and rerun the labeled audit before retraining |
+| **Evaluation improves, production regresses** | Offline score rises while canary detection recall or unsafe-action rate worsens | Near-duplicate incidents crossed the split, or teacher and judge shared a bias | Split by incident and time, rotate held-out incidents, and use an independent judge plus analyst review |
+| **Model drifts toward its own mistakes** | Output diversity and rare-attack recall decline across cycles | Repeated self-training on model-generated labels | Cap synthetic share, mix vetted replay data, and rebuild from the approved base |
+| **GPUs starve or OOMs during distillation** | Low MFU, long data waits, or CUDA OOM | Tiny shards, or teacher and student logits exhausting HBM | Compact shards into larger files, precompute sparse teacher outputs offline, and reduce microbatch size |
+| **Workflow or GPU job stuck pending** | Argo pod pending; Kueue workload not admitted | Regional GPU quota exhausted, missing toleration, or unsupported Kueue Pod integration | Inspect workload conditions and quotas; wait for approved regional capacity instead of rerouting across regions |
+| **Duplicate training after retry** | Two candidates from one snapshot; wasted GPU hours | Retry or overlapping manual run started a new attempt without an idempotency key | Use a unique key over dataset commit, base digest, and training config; make writes conditional on that key |
+| **Deleted tenant reappears** | A deleted record shows up in a later snapshot | Old lakeFS branch, teacher cache, or backup was reused | Keep a deletion tombstone ledger and apply it at snapshot, training start, and release; expire historical copies |
+
+---
+## Security & hardening
+
+**A feedback loop turns every production input into a possible write to the next model.** Treat traces, analyst corrections, teacher outputs, and every checkpoint as sensitive, and make publication a separate privilege from training ([L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening)).
+
+### Threat table
+
+| Surface | Attack / Failure Vector | Concrete Control |
+|---|---|---|
+| **Data poisoning via feedback** | Attacker plants instructions in logs, emails, or web pages, or colluding accounts submit false "benign" labels to hide an attack | Authenticate and authorize feedback; preserve message roles; quarantine and rate-limit by tenant, analyst, and campaign; require two reviewers for detection-suppressing labels; compare each snapshot's distribution with the previous one; run backdoor-trigger and prompt-injection tests before release |
+| **Tenant data leakage into shared weights** | One tenant's private incidents are memorized and later extracted by another tenant | Default to no training; require explicit opt-in for shared use; use separate pools and adapters for tenant-only data; deduplicate examples; run cross-tenant extraction and membership-inference probes; consider differentially private training when the privacy requirement justifies the utility cost |
+| **PII and deletion** | Residual PII survives in teacher outputs, logs, caches, or historical snapshots | Scrub before teacher inference and **again after teacher generation**; encrypt quarantine data; propagate deletion tombstones through lineage; expire S3 versions, lakeFS history, caches, and backups. If a deployed model used data that must be removed, withdraw it and retrain from a clean base; deleting rows does not remove learned information |
+| **Training data provenance** | Mutable dataset, forged consent flag, or unlicensed teacher output enters training | Record lakeFS commit, file hashes, consent-policy version, scrubber version, base and teacher digests, tokenizer, code commit, and image digest in a signed manifest; trainers and publishers verify it before use |
+| **Model weights & checkpoints** | Checkpoint theft, malicious pickle, or replacing an adapter | Publish **safetensors only**; envelope-encrypt weights, adapters, optimizer state, and intermediate checkpoints with regional customer-managed KMS keys; separate keys per region and private tenant; sign releases and verify before loading |
+| **Container images & OCI registries** | Unsigned training image or model artifact; registry replication exports regional weights | Private regional registry with immutable tags, encryption, scanning, and SBOMs; restrict replication to approved regions; require digest pins and Cosign verification. Distribute through regional [L89](/lessons/89-model-weight-distribution-inference-cold-start) caches, and use [L90](/lessons/90-confidential-ai-gpu-tee-attested-weight-release) attested release where tenants require it |
+| **Secrets & identity** | Static lakeFS, Hugging Face, or experiment-tracking credentials leak | Use IRSA or SPIFFE-federated short-lived credentials ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)); issue per-stage lakeFS identities through short-lived brokered credentials; block node metadata access; mount secrets read-only and exclude them from workflow parameters |
+| **Residency boundaries** | Capacity fallback, external teacher API, or support export moves data out of region | Apply SCPs, regional KMS key policies, VPC endpoint policies restricting destination accounts, and egress firewalls; audit data events and alert on cross-region replication changes |
+
+### Regional storage and residency policy
+
+An S3 bucket already belongs to one region. The broader residency control is an **Organizations SCP** on the EU training accounts, applied to identities so they cannot write to a different region. The bucket policy then protects the bucket itself.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyRegionalServicesOutsideEU",
+      "Effect": "Deny",
+      "Action": ["s3:*", "ec2:*", "eks:*", "ecr:*", "kms:*", "logs:*"],
+      "Resource": "*",
+      "Condition": {
+        "StringNotEquals": {"aws:RequestedRegion": "eu-central-1"}
+      }
+    }
+  ]
+}
+```
+
+Attach that SCP only after testing it on a dedicated organizational unit. Also disable bucket replication and registry replication separately: a replication service acts under its own role, so verify which principals the SCP covers.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TrainerReadsApprovedShards",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::111122223333:role/flywheel-eu-trainer"},
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::example-flywheel-eu-training/approved/*"
+    },
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::example-flywheel-eu-training",
+        "arn:aws:s3:::example-flywheel-eu-training/*"
+      ],
+      "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+    },
+    {
+      "Sid": "DenyAccessExceptRegionalVpcEndpoint",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::example-flywheel-eu-training",
+        "arn:aws:s3:::example-flywheel-eu-training/*"
+      ],
+      "Condition": {
+        "StringNotEquals": {"aws:SourceVpce": "vpce-0123456789abcdef0"}
+      }
+    },
+    {
+      "Sid": "DenyWritesWithoutRegionalKMS",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::example-flywheel-eu-training/*",
+      "Condition": {
+        "StringNotEquals": {
+          "s3:x-amz-server-side-encryption-aws-kms-key-id": "arn:aws:kms:eu-central-1:111122223333:key/REPLACE_WITH_EU_KMS_KEY_ID"
+        }
+      }
+    },
+    {
+      "Sid": "DenyNonKMSEncryption",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::example-flywheel-eu-training/*",
+      "Condition": {
+        "StringNotEquals": {"s3:x-amz-server-side-encryption": "aws:kms"}
+      }
+    }
+  ]
+}
+```
+
+Enable S3 Block Public Access, Bucket Owner Enforced ownership, versioning, default SSE-KMS, and CloudTrail data events on every bucket. This training bucket holds **approved exports** copied from lakeFS by the snapshot service. Keep raw data in a separate account or bucket, and give the trainer write access only to its own run's checkpoint prefix. The release identity alone writes published weights. Restrict the VPC endpoint policy to approved buckets and accounts so a compromised pod cannot copy data into an external bucket. Validate the policy from a regional test client before relying on it, and keep break-glass administration in a separately controlled account.
+
+### Publish and verify signed weights with provenance
+
+Only the isolated release pipeline signs, after checking the independent evaluator's attestation and rechecking deletion tombstones. The trusted build system generates SLSA provenance as an in-toto statement; do not let the training job attest to its own approval.
+
+```bash
+set -euo pipefail
+cd /scratch/release
+# Directory contains only approved safetensors, tokenizer, config, and manifest.
+REF=$(oras push eu-registry.internal/models/eu-soc:20261229 \
+  --artifact-type application/vnd.example.model.v1 \
+  --format json \
+  model.safetensors:application/octet-stream \
+  config.json:application/json \
+  tokenizer.json:application/json \
+  manifest.json:application/json | jq -r .reference)
+test -n "$REF" && test "$REF" != "null"
+KEY="awskms://arn:aws:kms:eu-central-1:111122223333:alias/flywheel-eu-release"
+
+# Cosign v3: use a regional signing key without sending metadata to public Sigstore services.
+cosign sign --yes --no-signing-config --key "$KEY" "$REF"
+cosign attest --yes --no-signing-config --key "$KEY" \
+  --type slsaprovenance1 --predicate /scratch/release-provenance.json "$REF"
+
+cosign verify --key "$KEY" --insecure-ignore-tlog=true "$REF"
+cosign verify-attestation --key "$KEY" --insecure-ignore-tlog=true \
+  --type slsaprovenance1 "$REF"
+```
+
+Keep provenance free of raw tenant data; store opaque commit IDs and hashes. Disabling the public transparency log means you must keep regional audit logs of signing operations and use a trusted timestamp if your policy needs one. The publisher should confirm that the provenance subject, dataset commit, residency label, and evaluation attestation all refer to the **same digest**. A signature proves origin and integrity; it does not prove that the training data was clean.
+
+### Admission, RBAC, and network isolation
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: flywheel-eu-guardrails
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        has(object.spec.nodeSelector) &&
+        'topology.kubernetes.io/region' in object.spec.nodeSelector &&
+        object.spec.nodeSelector['topology.kubernetes.io/region'] == 'eu-central-1'
+      message: "Flywheel pods must select eu-central-1 nodes."
+    - expression: >-
+        object.spec.containers.all(c,
+          c.image.startsWith('eu-registry.internal/') && c.image.contains('@sha256:')) &&
+        (!has(object.spec.initContainers) ||
+         object.spec.initContainers.all(c,
+          c.image.startsWith('eu-registry.internal/') && c.image.contains('@sha256:')))
+      message: "All containers must use digest-pinned images from the EU registry."
+    - expression: >-
+        !has(object.spec.volumes) ||
+        object.spec.volumes.all(v,
+          !has(v.image) ||
+          (v.image.reference.startsWith('eu-registry.internal/models/') &&
+           v.image.reference.contains('@sha256:'))) &&
+        object.spec.volumes.all(v, !has(v.hostPath))
+      message: "Model volumes must be pinned EU artifacts; hostPath is forbidden."
+    - expression: >-
+        (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+        (!has(object.spec.hostPID) || !object.spec.hostPID) &&
+        (!has(object.spec.hostIPC) || !object.spec.hostIPC)
+      message: "Host namespaces are forbidden."
+    - expression: >-
+        has(object.spec.serviceAccountName) &&
+        object.spec.serviceAccountName in
+          ['flywheel-curator', 'flywheel-trainer', 'flywheel-eval', 'flywheel-release', 'flywheel-serve']
+      message: "Use an approved flywheel service account."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: flywheel-eu-guardrails
+spec:
+  policyName: flywheel-eu-guardrails
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        flywheel-region: eu-central-1
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: flywheel-trainer
+  namespace: flywheel-eu
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["workflowtaskresults"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: flywheel-trainer
+  namespace: flywheel-eu
+subjects:
+  - kind: ServiceAccount
+    name: flywheel-trainer
+    namespace: flywheel-eu
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: flywheel-trainer
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: flywheel-eu
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: training-allow
+  namespace: flywheel-eu
+spec:
+  podSelector:
+    matchLabels: {stage: train}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {stage: train}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {stage: train}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - ipBlock:
+            cidr: 10.20.30.0/24    # example regional endpoint subnet
+      ports:
+        - {protocol: TCP, port: 443}
+```
+
+Bind the same minimal Argo role to the curator, evaluator, and release service accounts. The standalone training Job disables Kubernetes API token mounting entirely. If a workflow needs to submit the Kueue Job from Argo, grant that submission role only to a separate orchestrator service account. IRSA and EKS Pod Identity inject their own credentials separately from the default Kubernetes API token. Limit human access as well: platform users should not create arbitrary workflows that choose a privileged service account. Only the platform team may use `flywheel-release`, edit WorkflowTemplates, change namespace labels, or read raw-data Secrets. Deny `pods/exec` and debug containers to ordinary users, enable Pod Security **restricted**, and restrict changing cluster queues and node labels.
+
+**Deployment hardening:** pair the VAP with a signature-verifying admission controller such as Kyverno, checking engine images **and** model artifacts, plus the regional residency attestation. Deploy weights read-only, run training and serving on dedicated tainted GPU pools, and reset GPU and local storage state between tenants. Give each competing job a narrower network identity than the shared `stage: train` label: use per-run pod labels for multi-tenant cells. NCCL and RDMA traffic that bypasses the normal pod network needs separate fabric isolation. Roll out through a same-region shadow and canary, and keep a signed previous release for rollback, unless that previous release is itself affected by poisoning or deletion ([L51](/lessons/51-gitops-progressive-delivery-fleet-scale)).
+
+---
+## SRE focus: SLIs, SLOs & SLAs
+
+For a closed-loop retraining platform, **a pipeline that finishes on time can still ship a worse or unsafe model**. Track **pipeline freshness**, **analyst label lag**, **scrub recall**, **training goodput and MFU**, **eval-gate pass rate**, **canary regression rate**, and **residency violations**. Cross-reference [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub](/sre-slis-slos-slas).
+
+*(Metrics prefixed `flywheel_` are **custom** telemetry you add yourself. `kueue_*` and `vllm:*` are standard Kueue and vLLM metrics. Export only region, stage, and bounded outcome labels; never put tenant IDs, analyst IDs, or prompts in metric labels.)*
+
+```promql
+# 1. Pipeline freshness: age of the newest curated snapshot, per region
+time() - max by (region) (flywheel_last_curated_snapshot_timestamp_seconds)
+
+# 2. Trace freshness: eligible traces curated within 6 h / eligible traces whose deadline passed
+sum by (region) (rate(flywheel_traces_deadline_total{result="on_time"}[6h]))
+/
+clamp_min(sum by (region) (rate(flywheel_traces_deadline_total[6h])), 0.000001)
+
+# 3. Analyst label lag, counted when each item reaches its 72 h review deadline
+sum by (region) (rate(flywheel_feedback_deadline_total{result="labeled_on_time"}[24h]))
+/
+clamp_min(sum by (region) (rate(flywheel_feedback_deadline_total[24h])), 0.000001)
+max by (region) (flywheel_feedback_oldest_pending_age_seconds)
+
+# 4. Scrub recall on a labeled regional audit set (detected sensitive entities / known entities)
+sum by (region, entity) (increase(flywheel_scrub_audit_entities_total{result="detected"}[7d]))
+/
+clamp_min(
+  sum by (region, entity) (increase(flywheel_scrub_audit_entities_total[7d])),
+  1
+)
+
+# 5. Training goodput: GPU-seconds retained in committed progress / allocated GPU-seconds
+sum by (region, stage) (rate(flywheel_training_useful_gpu_seconds_total[6h]))
+/
+clamp_min(sum by (region, stage) (rate(flywheel_training_allocated_gpu_seconds_total[6h])), 1)
+
+# 6. MFU: model FLOPs / theoretical peak FLOPs for the allocated GPUs
+sum by (region, stage) (rate(flywheel_training_model_flops_total[1h]))
+/
+clamp_min(sum by (region, stage) (rate(flywheel_training_peak_flops_total[1h])), 1)
+
+# 7. Kueue admission wait p95 for the regional retraining queue
+histogram_quantile(
+  0.95,
+  sum by (le) (rate(kueue_admission_wait_time_seconds_bucket{cluster_queue="retrain-eu-cq"}[6h]))
+)
+
+# 8. Eval-gate pass rate, counted once per candidate
+sum by (region) (increase(flywheel_eval_candidates_total{result="pass"}[28d]))
+/
+clamp_min(sum by (region) (increase(flywheel_eval_candidates_total[28d])), 1)
+
+# 9. Canary regression rate: promoted candidates rolled back for quality or safety
+sum by (region) (increase(flywheel_canary_releases_total{result=~"quality_regression|safety_regression"}[28d]))
+/
+clamp_min(sum by (region) (increase(flywheel_canary_releases_total[28d])), 1)
+
+# 10. Serving check: candidate TTFT p99 during canary
+histogram_quantile(
+  0.99,
+  sum by (le, model_name) (
+    rate(vllm:time_to_first_token_seconds_bucket{namespace="flywheel-eu"}[15m])
+  )
+)
+
+# 11. Residency or privacy violations confirmed by audit
+sum by (region) (increase(flywheel_boundary_violations_total[15m]))
+```
+
+Count deadline-based events when the deadline expires, including items that never completed; otherwise a stalled pipeline looks healthy because only completed items are recorded. Combine the labeled scrub audit with synthetic canaries, and track precision separately so more aggressive redaction does not hide lost utility. A **high eval pass rate is not always good**: a sudden jump can mean the gate stopped running or the evaluation set leaked. Monitoring should also record that every required gate executed.
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** — calibrate to review staffing, model size, data volume, and customer contracts.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **Trace curation freshness** | **99%** of eligible traces curated within **6 h** over 28d | **Never in SLA as an internal pipeline timer** | The serving model remains available when retraining pauses |
+| **Analyst label lag** | **95%** of queued feedback labeled within **72 h** | **No promise** that a given correction changes the model | Customers and analysts control part of the review time; feedback can be rejected |
+| **Scrub recall** | **≥ 99%** on each audited PII category; block release below that | **Contractual privacy and DPA terms**, not a percentage SLA | Sampled audits cannot prove that every record is free of PII |
+| **Training goodput / MFU** | Goodput **≥ 90%**; MFU **≥ 35%** for comparable SFT runs over 7d | **Never in SLA** | Internal cost and capacity measures |
+| **Eval-gate execution** | **99.9%** of candidates run the complete gate suite | **Never in SLA** | A rejected candidate is a correct gate outcome, not an outage |
+| **Canary regressions** | **≤ 5%** of canary releases rolled back for quality or safety over 28d; **0** accepted critical safety failures | **99.9%** monthly availability of the production inference API | Latency-free HTTP 200 responses can still be wrong; define separately whether confirmed safety regressions count |
+| **Residency** | **0** confirmed transfers outside approved regions | **DPA residency commitment**, with notification and remediation terms | Confidentiality breaches are contractual and legal incidents, not ordinary uptime errors |
+| **Tenant deletion** | **99%** of deletion requests completed in **≤ 7 days** for active training stores | Deletion completed within **30 days**, with documented backup expiry | Backups and model rebuilds take longer than blocking future use |
+
+**How SLAs differ:** an SLA is a contract defining the measurement point, monthly window, exclusions, and remedy. For availability, the usual remedy is tiered **service credits**, for example (illustrative) 10% of the monthly fee below 99.9%, 25% below 99.0%, and 50% below 95.0%, generally claimed within a set period. Put residency, training consent, and deletion obligations in the **data processing agreement**, where remedies may include notification, suspension, and termination. Do not let an availability credit redefine a privacy violation.
+
+**Safe vs unsafe promises:**
+- **Safe:** "Customer data is used for training only with the customer's documented opt-in. Training and derived artifacts remain in the contracted region. The production inference API maintains 99.9% monthly availability."
+- **Unsafe:** Promising that every analyst correction improves the next model, that automated scrubbing removes all personal data, that a fixed number of weekly retraining cycles will always ship, or that training will fail over to any region with free GPUs.
+
+### Error-budget burn-rate alerting & toil reduction
+
+```yaml
+# Sloth multi-window burn-rate spec for regional trace curation (example)
+version: "prometheus/v1"
+service: "flywheel-curation-eu"
+labels:
+  tier: "ml-data-platform"
+slos:
+  - name: "trace-curation-within-6h"
+    objective: 99.0
+    description: "99% of eligible EU traces are curated within 6 hours"
+    sli:
+      events:
+        error_query: |
+          sum(rate(flywheel_traces_deadline_total{region="eu-central-1",result!="on_time"}[{{.window}}]))
+          or vector(0)
+        total_query: |
+          sum(rate(flywheel_traces_deadline_total{region="eu-central-1"}[{{.window}}]))
+    alerting:
+      name: FlywheelEUCurationBudgetBurn
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+With a 99.0% objective, the error budget is 1%. Page when the error ratio exceeds **14.4 × 1% = 14.4%** over both 1 h and 5 m, or **6 × 1% = 6%** over both 6 h and 30 m. Open a ticket at **3×** over 1 d and 2 h, or **1×** over 3 d and 6 h. Add a minimum-volume condition because weekly training and curation traffic can be low, and add an `absent()` alert for the total counter so a dead exporter does not look healthy. When the release-quality budget is exhausted, freeze automatic promotions and keep serving the last approved model.
+
+**Paging hygiene & toil signals:**
+- **Page immediately:** a confirmed residency violation, PII found in a published artifact, a canary that suppresses real security detections, or fast burn on curation that threatens the raw-data retention limit. Route privacy and poisoning incidents to security as well as the platform on-call.
+- **Ticket, don't page:** one rejected evaluation candidate, slowly growing analyst backlog, lower-than-usual MFU, or a preempted job that resumed successfully.
+- **Security signal, separate route:** a sudden concentration of similar feedback from one analyst, tenant, or campaign. Investigate it even if the pipeline itself is healthy.
+- **Toil killer:** automate snapshot manifests, consent rechecks, evaluation reports, and deletion-impact reports that list every affected dataset and model. If on-call engineers repeatedly copy datasets by hand, repair failed shard uploads, or approve routine scrub exceptions, turn that work into a pipeline check. Track manual interventions per retraining cycle as an internal toil measure.
+
+---
+
+## Interview soundbites
+
+- *"I treat production traces and analyst feedback as untrusted input. Feedback is authenticated, joined to the exact model and tool versions, quarantined, and capped per source before it can enter a training snapshot."*
+- *"Eligibility comes before curation. Consent, tenant scope, and region decide whether a trace can train a shared model, a private adapter, or nothing."*
+- *"Presidio lowers exposure, but redaction is not anonymization. I scrub before and after teacher generation and measure recall on audited regional samples."*
+- *"The residency boundary follows derived data: teacher outputs, embeddings, checkpoints, and backups stay in the same region. If that region has no GPUs, retraining waits."*
+- *"I separate curation, training, evaluation, and signing identities. Every run pins an immutable dataset commit, and only a signed, evaluated safetensors bundle reaches a same-region canary."*
+- *"Deleting a row doesn't delete what a model learned. Lineage tells me which models are affected, and then I withdraw or retrain those models from a clean base."*
+
+---
+
+## Watch (talks & demos)
+
+### 1. CNCF — End to End LLMOps with Kubeflow
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/LqhtmG8jRRc" title="End to End LLMOps with Kubeflow - J. George, G. Prabhu, A. Nagar &amp; A. Raimule, K. Durai" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=LqhtmG8jRRc)
+
+*Why watch:* Shows how an end-to-end LLM workflow fits together on Kubernetes, which helps place curation, training, and release in one platform.
+
+### 2. Tel Aviv University — Presidio: Automated identification and anonymization of PII data at scale
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/1pUEG0MZxvM" title="Presidio - Automated identification and anonymization of PII data at scale" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=1pUEG0MZxvM)
+
+*Why watch:* Explains automated PII identification and anonymization, the basis of the scrubbing stage before any training data is shared across pipeline steps.
+
+### 3. Hugging Face — Training Agents 2: Model distillation for training custom agents
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/GZT_oNQnLV4" title="Training Agents 2: Live tutorial on model distillation for training custom agents." frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=GZT_oNQnLV4)
+
+*Why watch:* Walks through SFT on teacher-generated data and on-policy distillation, the two ways to turn a larger teacher into a smaller agent model.
+
+---
+
+## References
+
+- [Presidio — Adding recognizers](https://presidio.dataprivacystack.org/analyzer/adding_recognizers/) and [Presidio text anonymization](https://microsoft.github.io/presidio/text_anonymization/) — Custom recognizers and anonymization operators.
+- [lakeFS — Commit and merge](https://docs.lakefs.io/quickstart/commit-and-merge/) and [DVC](https://github.com/treeverse/dvc) — Versioned dataset snapshots.
+- [Argo Workflows](https://argo-workflows.readthedocs.io/en/latest/) and [Kubeflow Pipelines](https://www.kubeflow.org/docs/components/pipelines/overview/) — Pipeline orchestration.
+- [Hugging Face TRL 0.27 — SFT](https://huggingface.co/docs/trl/v0.27.0/en/sft_trainer) and [TRL 0.27 — GKD](https://github.com/huggingface/trl/blob/v0.27.0/docs/source/gkd_trainer.md) — Supervised fine-tuning and generalized knowledge distillation.
+- [Ray Jobs](https://docs.ray.io/en/latest/cluster/running-applications/job-submission/index.html) and [Kueue documentation](https://kueue.sigs.k8s.io/docs/) — Distributed teacher jobs and regional GPU quotas.
+- [AWS — Global condition key aws:RequestedRegion](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html#condition-keys-requestedregion) and [Amazon S3 bucket policy examples](https://docs.aws.amazon.com/AmazonS3/latest/userguide/example-bucket-policies.html) — Regional restrictions and bucket encryption.
+- [NIST AI 100-2 — Adversarial Machine Learning](https://csrc.nist.gov/pubs/ai/100/2/e2025/final) — Poisoning, privacy, and other attacks on AI systems.
+- [Sigstore Cosign](https://docs.sigstore.dev/cosign/signing/overview/), [SLSA provenance](https://slsa.dev/spec/v1.0/provenance), and [in-toto](https://in-toto.io/) — Artifact signing and provenance.
+- [Google SRE Workbook — Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/) — Multi-window burn-rate alerts.
+- [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Curated GPU and inference performance bibliography (Sections 3, 4, and 5).
+- Related lessons: [L13 — Weights & checkpoint hardening](/lessons/13-ml-weights-checkpoint-hardening), [L14 — Deploy hardening](/lessons/14-ml-inference-training-deploy-hardening), [L16 — Temporal & Argo Workflows](/lessons/16-temporal-argo-workflows), [L20 — Training scheduling & Kueue](/lessons/20-training-inference-scheduling-kueue-volcano), [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L30 — Training data loading](/lessons/30-training-data-loading-storage-io), [L31 — Evaluation & release gating](/lessons/31-evaluation-release-gating-canary-weights), [L32 — LLM-as-judge](/lessons/32-offline-online-eval-consistency-llm-judge), [L33 — Prompt & tool catalog](/lessons/33-prompt-tool-catalog-versioning-serving-config), [L34 — Agent sandboxing](/lessons/34-agent-tool-sandboxing-egress-policy), [L48 — Workload identity](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L53 — Agent memory](/lessons/53-agent-memory-context-infrastructure), [L74 — Multi-LoRA serving](/lessons/74-multi-lora-adapter-serving-platform), [L80 — Post-training & RL](/lessons/80-post-training-rl-infrastructure-scale), [L81 — Batch inference](/lessons/81-batch-offline-inference-platforms-scale), [L89 — Weight distribution](/lessons/89-model-weight-distribution-inference-cold-start), [L90 — Confidential AI](/lessons/90-confidential-ai-gpu-tee-attested-weight-release), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. Which fields must a feedback event carry to reproduce the agent's decision, and which controls stop one tenant or analyst from poisoning a shared model?
+2. Why does scrubbing a trace not by itself permit using that trace to train a cross-tenant model?
+3. The EU training pool is full and US GPUs are idle. What do you do, and which controls prevent an accidental cross-region run?
+4. When would you choose offline sequence-level distillation over on-policy GKD, and what storage and tokenizer constraints affect that choice?
+5. A tenant requests deletion after its data trained two model versions. Which artifacts do you trace, and what happens to the deployed weights?
+6. Which retraining signals would page you, which would open a ticket, and what would you put in a customer contract?
