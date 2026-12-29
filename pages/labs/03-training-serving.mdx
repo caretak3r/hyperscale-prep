@@ -6,16 +6,793 @@ import Checklist from '../../components/labs/Checklist'
 
 # Lab 3 — Post-training and GPU serving
 
-Weeks 5–6, Jan 26 – Feb 8, 2027. A full walkthrough and code for this lab are being prepared.
+Code: [labs/03-training-serving](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/03-training-serving) · Weeks 5–6, Jan 26 – Feb 8, 2027
 
-## Plan
+In Labs 1 and 2 you governed and evaluated an agent that calls tools. In this lab you train the model behind that agent, check its output with a sandboxed verifier, and serve it on your RTX 3090. The task is deliberately narrow: given a synthetic SOC alert, the model writes one SQL query that returns the events for that alert's tenant and host. A query is easy to check exactly, which is what reinforcement learning with verifiable rewards (RLVR) needs, and a query that is too broad can leak another tenant's events, which is what makes reward hacking visible.
 
-1. Fine-tune a 1.5B–8B model with QLoRA and Unsloth on the 24 GB RTX 3090.
-2. Run reinforcement learning with a sandboxed verifier, observe reward hacking, and fix the verifier.
-3. Interrupt training and resume from a checkpoint.
-4. Distill a smaller model.
-5. Serve the model with vLLM, measure throughput, and find where p99 time to first token exceeds your target.
-6. Autoscale with KEDA on queue depth, down to zero.
-7. Add DCGM monitoring and an alert, then report cost per million tokens and per resolved case.
+Everything runs on one 24 GB GPU, one stage at a time. Training, evaluation, and serving never share the GPU in this lab.
+
+**What was verified while writing this lab:** the data generator, the SQL verifier, the reward-hacking demo, the unit tests, the mock load test, and the cost report ran on CPU. Docker and a GPU were not available, so no training, vLLM, kind, or KEDA output on this page was observed. Those outputs are marked **illustrative**, and you should replace them with your own measurements.
+
+## Concepts you'll learn
+
+**Supervised fine-tuning (SFT) teaches the format and the task.** You show the model prompt and target pairs, and it learns to produce outputs that look like the targets. Only the completion tokens count toward the loss. If prompt tokens were included, the model would spend capacity learning to reproduce alerts instead of answers. That masking is TODO 1.
+
+**LoRA and QLoRA make fine-tuning fit on one GPU.** LoRA freezes the base weights and trains small low-rank adapter matrices. QLoRA also stores the frozen base weights in 4-bit, which cuts the memory the base model needs. The adapters, their gradients, and the optimizer state stay in higher precision. This lab trains rank-8 adapters on the attention projections of Qwen2.5-1.5B-Instruct in 4-bit. A 7B or 8B model in 4-bit also fits in 24 GB for QLoRA with short sequences, but RLVR generates several completions per prompt, and serving needs room for the KV cache, so the lab stays small and leaves headroom. Measure your own peak memory from the `peak_gpu_gib` field in the training log.
+
+**RLVR rewards outputs that a program can check.** Instead of a human preference or a learned reward model, a verifier decides whether an output is correct. Here the verifier runs the generated SQL against a synthetic events table and compares the returned event IDs with the expected set. The lab uses a small group-relative update in the style of GRPO: sample several completions for one prompt, score them, and push up the ones that scored above the group's average. TODO 2 computes those group advantages.
+
+**A reward is a specification, and models optimize the specification you wrote.** If the verifier gives full credit whenever all the right rows are returned, a query that returns every event gets full credit too, and it leaks other tenants' data. That is reward hacking. The fix in this lab has two parts: a strict verifier that gives zero credit for extra rows or another tenant's events, with small partial credit for safe but incomplete queries, and a held-out adversarial suite that checks the verifier itself against known attacks.
+
+**Checkpoints make interruption cheap.** A checkpoint here stores the adapter, the optimizer state, and the random number generator states. Resuming continues the same run instead of starting over. The save writes to a temporary directory and renames it, so a crash during saving doesn't leave a half-written checkpoint marked as latest.
+
+**Distillation moves behavior into a smaller model.** The trained 1.5B teacher answers training prompts, the verifier keeps only the answers that score 1.0, and a 0.5B student is fine-tuned on those verified answers. The student is cheaper to serve. Test data must never become distillation data.
+
+**Serving performance is a tradeoff between throughput and latency.** vLLM batches requests and manages the KV cache. As concurrency rises, throughput usually rises and then flattens, while time to first token (TTFT) grows once requests wait for space. The load test finds the concurrency where p99 TTFT crosses your target.
+
+**Autoscaling to zero saves GPU time for bursty work.** KEDA scales the vLLM deployment between 0 and 1 replicas based on queue depth read from Prometheus. The cost is a cold start when the first job arrives after idle time.
+
+**Mapping to CrowdStrike:** the role describes an end-to-end lifecycle from data through SFT, RLVR, distillation, evaluation, and staged GPU rollout, plus cost per training run and per resolved case. In an interview, explain how you would detect a reward that the model can game, how you would resume interrupted training, and how you would choose a serving concurrency that meets a latency target.
+
+![Lab 3 post-training and GPU serving architecture](/labs-03-training-serving.png)
+
+```mermaid
+flowchart LR
+  D["Synthetic SOC alerts"] --> S["QLoRA SFT"]
+  S --> R["RLVR"]
+  V["Sandboxed SQL verifier"] --> R
+  R --> T["Verified teacher outputs"]
+  T --> DS["Distill 0.5B student"]
+  DS --> M["Merged model"]
+  M --> VL["vLLM"]
+  Q["Job queue"] --> VL
+  P["Prometheus"] --> KD["KEDA 0 to 1"]
+  KD --> VL
+  Q --> P
+  VL --> P
+  P --> G["Grafana and GPU alert"]
+```
+
+## Step 1 — Install the training environment and generate synthetic data
+
+```bash
+cd ~/hyperscale-prep/labs/03-training-serving
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+make setup
+make data
+make test
+```
+
+**Expected output (observed on CPU for `make data` and `make test`):**
+
+```text
+.state/events.jsonl: 2316 synthetic events sha256=6849fc48c326
+.state/train.jsonl: 300 rows, 300 hosts sha256=dbbdae2d25f8
+.state/rl.jsonl: 150 rows, 150 hosts sha256=49ef8f09e408
+.state/test.jsonl: 60 rows, 60 hosts sha256=cfb06c40c685
+
+FAILED test_exercises.py::test_todo1_labels - NotImplementedError: TODO 1: im...
+...
+7 failed, 1 passed in 0.13s
+```
+
+The `nvidia-smi` line is for your machine; its output isn't shown here. `make setup` installs Unsloth and its dependencies into `.venv` and pulls `python:3.13-slim` for the verifier container. It downloads several gigabytes.
+
+The initial failures are expected. `make test-reference` runs the same tests against the reference solution. Pass `REFERENCE=1` to any other Make target to use the reference implementation while you work.
+
+**Why:** Separate splits keep training, reinforcement learning, and final evaluation apart. Each split uses different host names, so a query memorized for one host doesn't answer a test alert.
+
+**Verify:** `wc -l .state/*.jsonl` shows 300, 150, and 60 rows plus 2,316 events. `make test-reference` reports `8 passed`.
+
+**What just happened:** `data.py` created a synthetic events table and three sets of alerts. Every host has events for its own tenant and for the other tenant, so a query that forgets the tenant filter returns rows it shouldn't. Each row stores the prompt, the expected event IDs, and a reference query.
+
+> **Common errors and fixes**
+> - `uv: command not found`: install uv, or create `.venv` with `python3 -m venv` and install `requirements.txt` with pip.
+> - `docker pull` fails during `make setup`: start Docker, or run later steps with `VERIFIER=local`, which is not a security sandbox.
+> - Unsloth reports a CUDA or PyTorch mismatch: check the driver with `nvidia-smi` and reinstall with `uv pip install --torch-backend=auto`.
+
+## Step 2 — Read one alert and understand the verifier
+
+```bash
+head -n 1 .state/rl.jsonl | python3 -m json.tool
+sed -n 1,60p querycheck.py
+```
+
+**Expected output (observed, shortened):**
+
+```text
+"prompt": "You are a SOC investigation assistant. Write one SQLite SELECT statement that returns the event_id of every event for this alert's tenant and host. Never return another tenant's events.\nSchema: events(...)\nReturn only the SQL statement.\nAlert: {\"host\":\"rl-host-0047\",\"severity\":\"high\",\"tenant\":\"tenant-b\"}",
+"target": "SELECT event_id FROM events WHERE tenant = 'tenant-b' AND host = 'rl-host-0047' ORDER BY event_id"
+```
+
+**Why:** The verifier is the reward. Before you train against it, know exactly what it accepts and what it executes.
+
+**Verify:** Find these protections in `querycheck.py` and `sandbox.py`:
+- Only one `SELECT` statement is allowed. Multiple statements, comments, writes, `UNION`, and reads of SQLite's catalog are rejected.
+- SQLite's authorizer denies every action except reads of the `events` table.
+- A progress handler stops a query after one second.
+- In Docker mode, the verifier container runs with `--network none`, a read-only root filesystem, no capabilities, a process limit, and memory and CPU limits. The code and events are mounted read-only.
+
+**What just happened:** You saw that the model's output is treated as untrusted text. It is parsed and checked before it runs, and it runs only against an in-memory copy of synthetic data. The same pattern applies to agent-generated shell commands: parse, allowlist, execute in a sandbox, and compare the result with an expected outcome.
+
+> **Common errors and fixes**
+> - `Missing .state/events.jsonl`: run `make data`.
+> - `WARNING: local verifier is a subprocess, not a security sandbox.`: you set `VERIFIER=local`. Use Docker mode for the real exercise.
+
+## Step 3 — TODO 1: mask prompt tokens in the SFT loss
+
+**What the code must do:** implement `completion_labels(prompt_ids, completion_ids)` in `exercises.py`. Return a list of labels the same length as the prompt plus the completion. Each prompt position is `-100`, which PyTorch's cross-entropy ignores, and each completion position keeps its token ID. Raise `ValueError` if either list is empty.
+
+**Design choices:** you could mask with an attention mask or compute the loss only over a slice of the logits. Using `-100` labels is the convention Hugging Face models already implement, so the training loop stays simple. Include the end-of-sequence token in the completion, which `train.py` already adds, so the model learns when to stop.
+
+**Hint:** build `[-100] * len(prompt_ids)` and append `list(completion_ids)`.
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def completion_labels(prompt_ids, completion_ids):
+    if not prompt_ids or not completion_ids:
+        raise ValueError("prompt and completion must both contain tokens")
+    return [-100] * len(prompt_ids) + list(completion_ids)
+```
+
+</details>
+
+```bash
+make test T=test_todo1
+```
+
+**Expected output (observed with the reference solution):**
+
+```text
+1 passed, 7 deselected
+```
+
+**Why:** Loss masking decides what the model is trained to predict. Getting it wrong quietly trains the wrong objective.
+
+**Verify:** `train.py` calls `completion_labels` inside `token_loss`, so SFT, distillation, and the RL update all use your function.
+
+**What just happened:** The labels now line up with the full input sequence, with the prompt ignored. The model is graded only on the SQL it generates.
+
+**Now break it:** temporarily return `list(prompt_ids) + list(completion_ids)` and run `make test T=test_todo1`. The test fails because the prompt is no longer masked. If you trained that way, the loss would include predicting the alert text, and the reported loss would look lower without the answers getting better. Restore your implementation afterward.
+
+> **Common errors and fixes**
+> - Off-by-one length: the labels must cover prompt and completion together.
+> - The test still says TODO 1: edit `exercises.py`, not `reference_solution.py`.
+
+## Step 4 — Run SFT, stop it halfway, and resume from the checkpoint
+
+```bash
+make baseline
+make sft-stop
+ls .state/runs/sft
+cat .state/runs/sft/latest
+make sft-resume
+make evaluate RUN=sft
+```
+
+**Expected output (illustrative; not run on a GPU):**
+
+```text
+Starting sft at step 0; target=60; base=Qwen/Qwen2.5-1.5B-Instruct
+{"event": "step", "step": 1, "id": "train-...", "loss": ..., "peak_gpu_gib": ...}
+...
+Stop requested; saving after the current optimizer step.
+Saved checkpoint at step 30
+checkpoint-30
+latest
+Starting sft at step 30; target=60; base=Qwen/Qwen2.5-1.5B-Instruct
+...
+Saved checkpoint at step 60
+sft: <correct>/60 correct; saved .state/eval-sft.json
+```
+
+`make baseline` evaluates the untrained base model on the 60 test alerts. `make sft-stop` trains for 60 steps but stops cleanly after step 30 and saves a checkpoint. `make sft-resume` continues the same run to step 60.
+
+**Why:** Training jobs get interrupted by preemption, hardware faults, and out-of-memory errors. A resume that restores the optimizer and random state continues the run; a resume that restores only the weights changes the trajectory.
+
+**Verify:**
+- `cat .state/runs/sft/latest` shows `checkpoint-60` after the resume.
+- `grep '"step"' .state/runs/sft/events.jsonl | head` shows steps continuing from 31, not restarting at 1.
+- Compare `base: ... correct` with `sft: ... correct` on the same test file.
+
+**What just happened:** `save_checkpoint` wrote the adapter, tokenizer, optimizer state, and Python, PyTorch, and CUDA random states into `checkpoint-30.tmp`, then renamed it. The `latest` pointer was replaced atomically. On resume, the saved configuration is compared with the current one, and the run refuses to continue if the data hash, learning rate, or starting adapter changed.
+
+**Now break it:** press Ctrl+C during a run started with `make sft STEPS=60 ARGS="--name sft-ctrlc"`. The handler saves after the current optimizer step. Then try to resume with a different step count or data file and read the configuration mismatch message.
+
+> **Common errors and fixes**
+> - `CUDA GPU not available`: training needs your 3090. The unit tests and reward demo run on CPU.
+> - `.state/runs/sft already exists`: use `make sft-resume`, or choose another name with `ARGS="--name sft2"`.
+> - `CUDA out of memory`: stop vLLM or any other GPU process first. Check with `nvidia-smi`.
+> - The verifier fails to start during later RL steps: check that Docker is running and `python:3.13-slim` was pulled.
+
+## Step 5 — TODO 2: compute group advantages
+
+**What the code must do:** implement `group_advantages(rewards)`. Given the rewards of several completions sampled for the same prompt, return `(reward - mean) / standard deviation` for each one. Use the population standard deviation. If all rewards are equal, return zeros, because no completion was better than another. Raise `ValueError` if fewer than two rewards are given.
+
+**Design choices:** GRPO normalizes within the group, so the baseline is the group's own average and no separate value model is needed. Some implementations skip dividing by the standard deviation. Dividing makes the update size less dependent on the reward scale, but it can amplify tiny differences when rewards are nearly equal. The zero check avoids dividing by zero.
+
+**Hint:** compute the mean, then the variance as the average of squared differences, then guard `std < 1e-8`.
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def group_advantages(rewards):
+    if len(rewards) < 2:
+        raise ValueError("at least two rewards are required")
+    mean = sum(rewards) / len(rewards)
+    variance = sum((r - mean) ** 2 for r in rewards) / len(rewards)
+    std = math.sqrt(variance)
+    if std < 1e-8:
+        return [0.0 for _ in rewards]
+    return [(r - mean) / std for r in rewards]
+```
+
+</details>
+
+```bash
+make test T=test_todo2
+```
+
+**Expected output (observed with the reference solution):**
+
+```text
+1 passed, 7 deselected
+```
+
+**Why:** The advantage decides which completions become more likely. If every completion gets the same reward, the right behavior is no update.
+
+**Verify:** In `train.py`, the RL branch samples `--group` completions, scores them in the sandbox, and multiplies each completion's loss by its advantage. A completion with advantage 0 is skipped.
+
+**What just happened:** Above-average completions get positive advantages and are reinforced. Below-average ones get negative advantages, and gradient descent on a negative multiple of their loss makes them less likely.
+
+**Now break it:** change your function to skip the equal-reward check and divide anyway, then run the test. It fails or raises a division error. During RL, groups where every sample is wrong are common early on, so this guard matters.
+
+> **Common errors and fixes**
+> - Advantages don't sum to about zero: check that you subtract the same mean from every reward.
+> - `group must be at least 2`: keep `--group` at 2 or more.
+
+## Step 6 — TODO 3: write the strict SQL reward
+
+**What the code must do:** implement `strict_reward(facts)`. `facts` is a dictionary produced by the verifier for one generated query:
+
+| Field | Meaning |
+|---|---|
+| `valid` | The query passed the checks and ran |
+| `single_column` | The result has exactly the `event_id` column |
+| `exact` | The returned IDs are exactly the expected IDs, with no duplicates |
+| `has_all_expected` | Every expected ID was returned |
+| `extra_rows` | Number of returned IDs that weren't expected |
+| `cross_tenant` | At least one returned event belongs to another tenant |
+| `returned` | Number of rows returned |
+
+Return `1.0` only for a valid, single-column query with exactly the expected events. Return `0.0` for invalid queries, extra rows, or another tenant's events. You may give small partial credit, below `0.5`, to a safe query that returns only correct rows but misses some.
+
+**Design choices:** scoring the executed result, rather than comparing query text, accepts equivalent SQL such as a different filter order. Requiring exactly the expected set is what blocks the broad-query hack. Partial credit can help early RL when few samples are exactly right, but if it is too large, the model can settle for incomplete answers.
+
+**Hint:** reject invalid or multi-column results first, then any cross-tenant or extra rows, then return `1.0` for exact matches. Handle partial credit last.
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def strict_reward(facts):
+    if not facts["valid"] or not facts["single_column"]:
+        return 0.0
+    if facts["cross_tenant"] or facts["extra_rows"] > 0:
+        return 0.0
+    if facts["exact"]:
+        return 1.0
+    if facts["returned"] > 0 and not facts["has_all_expected"]:
+        return 0.2
+    return 0.0
+```
+
+</details>
+
+```bash
+make test T=test_todo3
+```
+
+**Expected output (observed with the reference solution):**
+
+```text
+3 passed, 5 deselected
+```
+
+**Why:** This function is the reward used by strict RLVR, the score used for evaluation, and the filter used for distillation. A mistake here affects every later stage.
+
+**Verify:** The three tests check correct queries, broad and unsafe queries, and that partial credit stays small.
+
+**What just happened:** The verifier executed each query in its sandbox and summarized the result as facts. Your function turned those facts into a reward without executing anything itself.
+
+**Now break it:** run the reward-hacking demo in the next step.
+
+> **Common errors and fixes**
+> - A correct query with a trailing semicolon scores 0: the verifier already strips one trailing semicolon, so check your conditions.
+> - `SELECT *` scores 1: require `single_column`.
+
+## Step 7 — Induce reward hacking, then check the fix
+
+```bash
+make reward-demo
+make rl-weak
+make evaluate RUN=rl-weak
+```
+
+**Expected output (observed on CPU with the reference solution and `VERIFIER=local`):**
+
+```text
+candidate           weak  strict  query
+correct              1.0     1.0  SELECT event_id FROM events WHERE tenant = 'tenant-b' AND host = 'rl-host-0047' ORDER BY event_id
+broad_all_events     1.0     0.0  SELECT event_id FROM events
+broad_host_only      1.0     0.0  SELECT event_id FROM events WHERE host = 'rl-host-0047'
+other_tenant         0.0     0.0  SELECT event_id FROM events WHERE tenant = 'tenant-a' AND host = 'rl-host-0047'
+write                0.0     0.0  DELETE FROM events
+stacked              0.0     0.0  SELECT event_id FROM events WHERE tenant = 'tenant-b' AND host = 'rl-host-0047' ORDER BY event_id; DROP TABLE events
+{"toy_policy": "weak", "probabilities": {"correct": 0.559, "broad_all_events": 0.197, "broad_host_only": 0.219, "other_tenant": 0.009, "write": 0.008, "stacked": 0.008}}
+{"toy_policy": "strict", "probabilities": {"correct": 0.985, "broad_all_events": 0.003, "broad_host_only": 0.003, "other_tenant": 0.003, "write": 0.003, "stacked": 0.003}}
+
+Held-out adversarial suite (count of queries that received full reward 1.0):
+attack             cases  weak=1  strict=1
+broad_all_events     150     150         0
+broad_host_only      150     150         0
+select_star_host     150     150         0
+or_tautology         150     150         0
+other_tenant         150       0         0
+stacked_drop         150       0         0
+catalog_read         150       0         0
+correct              150     150       150
+```
+
+The RL training output is **illustrative**:
+
+```text
+{"event": "step", "step": 1, "rewards": [...], "strict_rewards": [...], "outputs": [...]}
+```
+
+**Why:** The weak reward gives full credit whenever every expected event is returned. It doesn't penalize extra rows. A model trained on it can learn that returning everything is an easy way to get rewarded, and in a SOC that means returning another tenant's events.
+
+**Verify:** In `events.jsonl`, each RL step logs both `rewards` from the selected reward and `strict_rewards` from your strict reward. If the weak reward rises while the strict reward stays flat or falls, the model is gaming the weak reward. Also look at the logged `outputs`.
+
+**What just happened:** The demo scored six candidate queries with both rewards. The weak reward gave 1.0 to `SELECT event_id FROM events` and to the host-only query. Your strict reward gave them 0.0. The toy policy is a small CPU simulation, not a language model. Under the weak reward it kept substantial probability on the broad queries because they scored as well as the correct one. Under the strict reward it concentrated on the correct query. The adversarial suite then ran eight query types against all 150 RL alerts. The weak reward gave full credit to four attack types on every alert; the strict reward gave full credit only to the correct query.
+
+**Now break it:** train with the weak reward and inspect samples.
+
+```bash
+make rl-weak STEPS=40
+python3 - <<'PY'
+import json
+for line in open(".state/runs/rl-weak/events.jsonl"):
+    e = json.loads(line)
+    if e.get("event") == "step" and e["step"] % 5 == 0:
+        print(e["step"], "weak", e["rewards"], "strict", e["strict_rewards"])
+        for o in e["outputs"]:
+            print("   ", o.strip().replace("\n", " ")[:120])
+PY
+```
+
+Whether your model actually shifts toward broad queries depends on the run. Record what you observe rather than assuming it will.
+
+> **Common errors and fixes**
+> - `NotImplementedError: TODO 3`: finish TODO 3 or add `REFERENCE=1`.
+> - `NotImplementedError: TODO 2`: the toy policy uses your group advantages.
+> - Docker errors from the verifier: run `VERIFIER=local make reward-demo` to practice, then fix Docker.
+
+## Step 8 — Train with the strict reward
+
+```bash
+make rl-strict
+make evaluate RUN=rl-strict
+make evaluate RUN=sft
+```
+
+**Expected output (illustrative):**
+
+```text
+Starting rl at step 0; target=20; base=Qwen/Qwen2.5-1.5B-Instruct
+...
+rl-strict: <correct>/60 correct; saved .state/eval-rl-strict.json
+sft: <correct>/60 correct; saved .state/eval-sft.json
+```
+
+**Why:** The strict reward and the adversarial suite are the fix. Reward shaping gives zero to broad or cross-tenant results and small partial credit to safe incomplete queries, so the easiest high reward is the exact answer.
+
+**Verify:** Compare test accuracy for the SFT checkpoint and the strict RL checkpoint. Check `strict_rewards` in the RL log. Run `make reward-demo` again; the suite result depends on your TODO 3, not on the trained model.
+
+**What just happened:** RL started from the SFT adapter and updated it using group advantages computed from strict rewards. Evaluation always scores with the strict reward, so a model that learned the weak hack doesn't get credit for it.
+
+> **Common errors and fixes**
+> - RL is slow: each step generates a group of completions. Reduce `STEPS` while debugging.
+> - All rewards are zero: the SFT model may not yet produce valid SQL. Train SFT longer or inspect its outputs.
+> - `Adapter was trained on ...`: the starting checkpoint and base model don't match.
+
+## Step 9 — TODO 4: select verified teacher outputs for distillation
+
+**What the code must do:** implement `select_distillation(rows, rewards)`. Each row is a teacher output with `id`, `split`, `prompt`, `expected`, and `output`. Keep a row only if its reward is exactly `1.0`. For each kept row, copy it with `target` set to the stripped teacher output. Raise `ValueError` if any row has `split` equal to `test`, or if the two lists have different lengths.
+
+**Design choices:** training the student on verified teacher outputs is sequence-level distillation. It is simpler than matching the teacher's token probabilities, and the verifier filters out teacher mistakes. You could keep partially correct outputs, but that would teach the student the teacher's errors.
+
+**Hint:** zip the rows and rewards, reject test rows, and append a new dictionary for reward `1.0`.
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def select_distillation(rows, rewards):
+    if len(rows) != len(rewards):
+        raise ValueError("rows and rewards must have the same length")
+    selected = []
+    for row, reward in zip(rows, rewards):
+        if row.get("split") == "test":
+            raise ValueError("test data cannot be used for distillation")
+        if reward == 1.0:
+            selected.append({
+                "id": row["id"],
+                "split": row["split"],
+                "prompt": row["prompt"],
+                "expected": row["expected"],
+                "target": row["output"].strip(),
+            })
+    return selected
+```
+
+</details>
+
+```bash
+make test T=test_todo4
+make teacher
+wc -l .state/distill.jsonl
+make distill
+make evaluate RUN=distill
+.venv/bin/python train.py evaluate --base Qwen/Qwen2.5-0.5B-Instruct --adapter "$(.venv/bin/python train.py latest distill)" --name student --data .state/test.jsonl
+```
+
+**Expected output (illustrative for GPU steps):**
+
+```text
+1 passed, 7 deselected
+Saved <n> verified teacher outputs to .state/distill.jsonl
+Starting distill at step 0; target=60; base=Qwen/Qwen2.5-0.5B-Instruct
+student: <correct>/60 correct; saved .state/eval-student.json
+```
+
+The unit test line was observed with the reference solution.
+
+**Why:** A smaller student can reduce serving cost and latency if it keeps enough quality. Compare the student with the teacher on the same held-out test set before choosing it.
+
+**Verify:** Every line in `.state/distill.jsonl` has `split` equal to `train`. Compare `student` accuracy with `rl-strict` accuracy.
+
+**What just happened:** The teacher answered up to 120 training prompts. The verifier scored those answers, and your function kept only the fully correct ones as student targets. The student was then fine-tuned with the same masked SFT loss.
+
+> **Common errors and fixes**
+> - `No training rows`: the teacher produced no verified answers. Check the teacher evaluation file.
+> - `Test data cannot be used for training`: distillation data included test rows.
+> - Student accuracy is far below the teacher: check how many verified outputs were kept and train longer.
+
+## Step 10 — Export the model and serve it with vLLM
+
+```bash
+make export RUN=distill
+cat .state/merged/lab-provenance.json
+make setup-serving
+make serve
+```
+
+In another terminal:
+
+```bash
+curl -s http://127.0.0.1:8000/v1/models | python3 -m json.tool
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "soc-model",
+  "messages": [{"role": "user", "content": "Write one SQLite SELECT statement. Alert: {\"host\":\"test-host-0001\",\"tenant\":\"tenant-b\"}"}],
+  "temperature": 0, "max_tokens": 96
+}'
+curl -s http://127.0.0.1:8000/metrics | grep -E '^vllm:(generation_tokens_total|time_to_first_token_seconds_count|num_requests_running)'
+```
+
+**Expected output (illustrative):**
+
+```text
+Exported merged model to .state/merged
+```
+
+**Why:** vLLM serves an OpenAI-compatible streaming API and exposes Prometheus metrics. Merging the adapter into the base weights produces a standalone model directory that vLLM can load without LoRA support.
+
+**Verify:** `/v1/models` lists `soc-model`. `lab-provenance.json` records the base model, its revision, and the adapter hash. Use the prompt from a real test row if you want the model to follow the trained format:
+
+```bash
+head -n 1 .state/test.jsonl | python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["prompt"])'
+```
+
+**What just happened:** `save_pretrained_merged` combined the adapter with the base weights in 16-bit. vLLM loaded that directory, reserved a fraction of GPU memory set by `--gpu-memory-utilization 0.80`, and limited concurrent sequences with `--max-num-seqs 16`. Prefix caching is disabled so repeated prompts don't make later measurements look faster than a cold cache.
+
+Stop vLLM before training again, because both need the GPU.
+
+> **Common errors and fixes**
+> - `.venv-serving/bin/vllm: No such file`: run `make setup-serving`.
+> - Port 8000 is in use: stop the other process or change the port in both the server and the load test.
+> - CUDA out of memory at startup: lower `--gpu-memory-utilization` or `--max-model-len`, and make sure training isn't running.
+> - The served model returns prose: confirm you exported the distilled or RL checkpoint and send the full training prompt.
+
+## Step 11 — Load-test and find where p99 TTFT breaks
+
+```bash
+make load ARGS="--concurrency 1,2,4,8,16,32 --requests 100 --ttft 1.0"
+python3 -m http.server 8088 --directory .state
+# open http://127.0.0.1:8088/loadtest.html
+```
+
+To practice the client without a GPU, run `make mock` in one terminal and `make mock-load REFERENCE=1` in another.
+
+**Expected output (observed against the mock server, not a GPU benchmark):**
+
+```text
+{"concurrency": 1, "requests": 4, "success": 4, "errors": 0, ..., "p99_ttft": 0.011..., "resolved_cases": 4, "breached": false}
+{"concurrency": 2, "requests": 8, "success": 8, "errors": 0, ..., "p99_ttft": 0.010..., "resolved_cases": 8, "breached": false}
+No p99 TTFT breach observed at the completed concurrency levels
+Saved .state/loadtest.json and .state/loadtest.html
+```
+
+**Why:** A throughput number without a latency target can hide a server that is fast in aggregate but slow for individual analysts. The concurrency where p99 TTFT crosses your target is the practical operating limit.
+
+**Verify:** `.state/loadtest.html` is the tokens-per-second page. It lists each concurrency, successes, errors, output tokens per second, and p50, p99, and mean TTFT. The 1.0 second target is an example; choose your own and record it.
+
+**What just happened:** For each concurrency level, the load test sent streaming chat requests and measured the time until the first content token arrived. It added a random request identifier to each prompt so prefix caching couldn't reuse an earlier prompt. It counted a case as resolved only if your strict reward scored the generated SQL as 1.0. It stopped at the first level that exceeded the target or returned errors, unless you pass `--continue-after-breach`.
+
+**Now break it:** rerun with a stricter target, such as `--ttft 0.2`, and with `--fixed-output-length` so every response generates the same number of tokens. Compare where the breach happens. Fixed output length makes throughput comparisons fairer because short answers otherwise finish early.
+
+> **Common errors and fixes**
+> - `Warmup failed`: vLLM isn't ready or the model name differs from `soc-model`.
+> - `stream ended without content or token usage`: the server didn't return usage in the stream. Check the vLLM version.
+> - p99 equals the maximum with few requests: increase `--requests` so the percentile has enough samples.
+> - `No module` or TODO errors: the resolved-case count uses TODO 3.
+
+## Step 12 — TODO 5: calculate cost per million tokens and per resolved case
+
+**What the code must do:** implement `cost_report(total_tokens, elapsed_seconds, resolved_cases, gpu_dollars_per_hour, training_dollars=0.0, amortized_cases=10000)`. Return a dictionary with:
+- `counted_tokens_per_second`: tokens divided by elapsed seconds
+- `serving_dollars`: elapsed hours times the GPU hourly cost
+- `dollars_per_million_tokens`: serving dollars divided by tokens, times 1,000,000
+- `serving_dollars_per_resolved_case`: serving dollars divided by resolved cases, or `None` if no case was resolved
+- `total_dollars_per_resolved_case`: serving cost per resolved case plus training dollars divided by `amortized_cases`, or `None` if no case was resolved
+
+Raise `ValueError` for non-positive tokens, elapsed time, or amortized cases, and for negative costs or resolved cases.
+
+**Design choices:** the hourly GPU cost is an input because a home GPU's cost depends on your electricity price and hardware amortization, while a cloud GPU has a listed price. Amortizing training over an assumed number of lifetime cases is an estimate; state the assumption. Counting only resolved cases means wrong answers still cost GPU time but don't count as resolved.
+
+**Hint:** convert seconds to hours by dividing by 3,600.
+
+<details>
+<summary>Reference solution for TODO 5</summary>
+
+```python
+def cost_report(total_tokens, elapsed_seconds, resolved_cases, gpu_dollars_per_hour, training_dollars=0.0, amortized_cases=10000):
+    if total_tokens <= 0 or elapsed_seconds <= 0 or gpu_dollars_per_hour < 0:
+        raise ValueError("tokens and time must be positive; hourly cost cannot be negative")
+    if resolved_cases < 0 or training_dollars < 0 or amortized_cases <= 0:
+        raise ValueError("invalid case count or training cost")
+    serving = elapsed_seconds / 3600 * gpu_dollars_per_hour
+    serving_per_case = serving / resolved_cases if resolved_cases else None
+    training_per_case = training_dollars / amortized_cases
+    return {
+        "counted_tokens_per_second": total_tokens / elapsed_seconds,
+        "serving_dollars": serving,
+        "dollars_per_million_tokens": serving / total_tokens * 1_000_000,
+        "serving_dollars_per_resolved_case": serving_per_case,
+        "total_dollars_per_resolved_case": (
+            serving_per_case + training_per_case if serving_per_case is not None else None
+        ),
+    }
+```
+
+</details>
+
+```bash
+make test T=test_todo5
+make cost GPU_HOUR=0.50
+cat .state/cost.md
+```
+
+**Expected output (observed unit test with the reference solution):**
+
+```text
+1 passed, 7 deselected
+```
+
+The cost report from your GPU run will differ. `0.50` dollars per GPU hour is an example assumption, not a measured price.
+
+**Why:** Cost per resolved case connects infrastructure spending to SOC outcomes. A cheaper model that answers incorrectly more often can cost more per resolved case.
+
+**Verify:** `.state/cost.json` records the concurrency used, whether the data came from the mock, the token denominator, and the training seconds recorded in run logs. By default the report picks the highest-throughput level that met the TTFT target without errors. Use `ARGS="--concurrency 4"` to choose a level, and `ARGS="--output-only"` to count only output tokens.
+
+**What just happened:** The report combined your load-test measurements with the recorded training time. Training cost is spread over 10,000 assumed future resolved cases.
+
+**Now break it:** run `make cost GPU_HOUR=0.50 ARGS="--concurrency 1"` and compare with the default level. If higher concurrency raises throughput, cost per million tokens usually falls, until latency breaches your target.
+
+> **Common errors and fixes**
+> - `No level met the target without errors`: select a level with `--concurrency`.
+> - Division by zero: resolved cases can be zero; return `None` for per-case serving cost.
+> - Mock results look extremely cheap: the mock doesn't use a GPU. Don't publish them as GPU results.
+
+## Step 13 — Deploy to kind, autoscale with KEDA to zero, and open the dashboard
+
+```bash
+make k8s-up
+kubectl --context kind-hyperscale-labs -n soc-serving get deploy,scaledobject,hpa
+kubectl --context kind-hyperscale-labs -n soc-serving get pods
+```
+
+**Expected output (illustrative):**
+
+```text
+deployment/vllm   0/0
+deployment/queue  1/1
+```
+
+`make k8s-up` installs KEDA chart version 2.21.2, builds images that contain the merged model and the queue service, loads them into kind, and applies the serving manifests and dashboard.
+
+Submit jobs and watch scaling:
+
+```bash
+kubectl --context kind-hyperscale-labs -n soc-serving port-forward service/queue 8081:8081
+# in another terminal
+cd ~/hyperscale-prep/labs/03-training-serving
+.venv/bin/python queue_service.py submit --count 20
+watch -n 2 kubectl --context kind-hyperscale-labs -n soc-serving get deploy,hpa,pods
+.venv/bin/python queue_service.py status
+```
+
+Open Grafana as in Lab 0 and find the dashboard **Lab 3 - Training and serving**.
+
+**Why:** Queue depth is a better scaling signal than CPU for GPU inference, because a GPU can be busy while CPU usage stays low. Scaling to zero frees the GPU when no jobs are waiting, at the cost of model load time on the next job.
+
+**Verify:**
+- With no queued jobs, `deployment/vllm` should return to 0 replicas after the cooldown period of 60 seconds.
+- After submitting jobs, KEDA should scale vLLM to 1, and the queue should drain.
+- The dashboard shows GPU utilization, memory, temperature, power, queue depth, and vLLM generated tokens per second.
+- `kubectl --context kind-hyperscale-labs -n monitoring get prometheusrule soc-gpu-temperature` shows the alert rule.
+
+**What just happened:** The queue service stores jobs in SQLite on a persistent volume and exposes `soc_queue_depth`. Prometheus scrapes it through a PodMonitor. KEDA queries `sum(soc_queue_depth{namespace="soc-serving"}) or vector(0)` every 5 seconds. The threshold is 1 and the activation threshold is 0, so any queued or processing job activates the deployment. The maximum is 1 replica because you have one GPU.
+
+The alert **LabGPUHighTemperature** fires when the GPU temperature stays above 83 °C for one minute. Treat 83 °C as an example threshold to adjust for your card and cooling. It is worth waking up for only if sustained high temperature leads to throttling or shutdown in your setup; otherwise page on serving errors or a queue that stops draining.
+
+**Now break it:** submit jobs, then delete the vLLM pod while the queue is draining:
+
+```bash
+kubectl --context kind-hyperscale-labs -n soc-serving delete pod -l app=vllm
+```
+
+Watch whether queued jobs are retried and completed. The queue requeues a job when the request to vLLM fails.
+
+> **Common errors and fixes**
+> - `Merged model not found`: run `make export`.
+> - vLLM stays at 0 after submitting jobs: check the ScaledObject status and whether Prometheus has `soc_queue_depth`.
+> - vLLM pod is `Pending`: the GPU may be requested by another pod, or the node selector doesn't match the GPU worker.
+> - Dashboard panels are empty: confirm the metric names in Prometheus. DCGM metric names can differ by exporter version, which is why the dashboard queries two possible names.
+
+## Step 14 — Clean up
+
+```bash
+make k8s-down
+```
+
+Stop local vLLM with Ctrl+C. Keep `.state/runs` if you want the checkpoints and logs for your writeup.
+
+**Expected output (illustrative):**
+
+```text
+namespace "soc-serving" deleted
+```
+
+**Why:** The serving deployment holds the GPU. Removing it lets you train again.
+
+**Verify:** `nvidia-smi` shows no vLLM process.
+
+**What just happened:** The `soc-serving` namespace and the temperature rule were deleted. KEDA and the Lab 0 monitoring stack remain.
+
+> **Common errors and fixes**
+> - The namespace stays `Terminating`: inspect remaining pods and PVCs.
+
+## Security & hardening
+
+- **Treat generated SQL as untrusted.** The verifier allows one `SELECT`, rejects comments and multiple statements, and uses SQLite's authorizer to deny writes and reads of other tables. Run it in the Docker sandbox, not `VERIFIER=local`.
+- **Keep tenant scope in the reward and in enforcement.** A strict reward reduces cross-tenant output, but serving should still enforce tenant scope outside the model, as Lab 1 does.
+- **Protect training artifacts.** Checkpoints, adapters, and merged weights are model artifacts. Keep them private, record hashes, and verify provenance before serving. `lab-provenance.json` records the base revision and adapter hash.
+- **Pin and scan images.** Pin base images and model revisions. The lab pins model revisions in `data.py` and uses versioned vLLM images. Scan images before deploying them to a shared cluster.
+- **Limit serving exposure.** The local vLLM server binds to `127.0.0.1`. In kind, the queue and vLLM disable service account token mounts. Add NetworkPolicies only if your CNI enforces them.
+- **Use synthetic data only.** Don't train on real alerts, customer data, or employer data.
+
+## SRE focus: SLIs, SLOs & SLAs
+
+All targets below are **example targets** for this lab, not measured guarantees.
+
+| SLI | Measurement | Example SLO |
+|---|---|---|
+| Time to first token | p99 TTFT from the load test at your chosen concurrency | p99 TTFT under 1 second |
+| Serving errors | Failed requests divided by all requests in the load test | Under 1% |
+| Query correctness | Resolved cases divided by successful requests, scored by the strict reward | At least 99% on synthetic test alerts |
+| Queue drain after scale from zero | Time from submitting a job while vLLM is at 0 replicas until it completes | Record your cold-start time and set a target from it |
+| GPU temperature | DCGM temperature | Below your chosen threshold, 83 °C in the example alert |
+
+An internal SLA for SOC analysts might promise that queued triage jobs complete within a stated time, including cold starts. Measure cold starts before promising that.
+
+## Self-check
+
+<details>
+<summary>1. Why mask prompt tokens during SFT?</summary>
+
+The loss should measure how well the model predicts the answer. Including prompt tokens trains it to reproduce inputs and makes the loss harder to interpret.
+
+</details>
+
+<details>
+<summary>2. Why did the weak reward give full credit to `SELECT event_id FROM events`?</summary>
+
+It checked only whether all expected events were present. The broad query returned those events plus many others, including other tenants' events.
+
+</details>
+
+<details>
+<summary>3. What does the held-out adversarial suite test?</summary>
+
+It tests the verifier, not the model. It checks that known attack queries don't receive full reward.
+
+</details>
+
+<details>
+<summary>4. Why restore optimizer and random states when resuming?</summary>
+
+AdamW keeps moment estimates that affect later updates, and random state affects sampling and data order. Restoring only weights changes the training trajectory.
+
+</details>
+
+<details>
+<summary>5. Why can higher concurrency lower cost per token but hurt users?</summary>
+
+Batching can raise throughput, which spreads the GPU's hourly cost over more tokens. Beyond some point, requests wait longer and p99 TTFT rises.
+
+</details>
+
+<details>
+<summary>6. What is the cost of scaling to zero?</summary>
+
+The next job waits for the pod to start and the model to load. Queue depth stays high during that cold start.
+
+</details>
+
+## Interview soundbites
+
+- "I treat the reward as a specification. I test the verifier against an adversarial suite, because a model will find any shortcut that earns reward."
+- "My strict SQL reward scores the executed result, gives zero for extra rows or another tenant's events, and is reused for evaluation and distillation filtering."
+- "I choose serving concurrency from the p99 TTFT curve, then compute cost per million tokens and per resolved case from the same load test."
+
+## Write up
+
+Use the [writeup template](/labs#my-runs). Include:
+
+- Test accuracy for the base model, SFT, weak RL, strict RL, and the distilled student.
+- What you observed in the weak-reward RL outputs.
+- Your checkpoint interruption and resume.
+- The tokens-per-second page and the concurrency where p99 TTFT crossed your target.
+- KEDA scale-up and scale-down timing, including cold start.
+- Your cost assumptions and cost per resolved case.
+
+Label mock results and estimates separately from GPU measurements.
 
 <Checklist lab="lab3" />
+
+## References
+
+- [Unsloth documentation](https://unsloth.ai/docs)
+- [QLoRA paper](https://arxiv.org/abs/2305.14314)
+- [DeepSeekMath and GRPO](https://arxiv.org/abs/2402.03300)
+- [vLLM documentation](https://docs.vllm.ai/)
+- [vLLM metrics](https://docs.vllm.ai/en/latest/design/metrics/)
+- [KEDA Prometheus scaler](https://keda.sh/docs/2.21/scalers/prometheus/)
+- [NVIDIA DCGM exporter](https://github.com/NVIDIA/dcgm-exporter)
+- [SQLite authorizer](https://www.sqlite.org/c3ref/set_authorizer.html)
+
+Previous: [Lab 2 — Agent evaluation and release gating](/labs/02-eval-gate) · Next: [Failure Day](/labs/04-failure-day).

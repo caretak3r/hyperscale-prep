@@ -1,0 +1,213 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: soc-serving
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: queue-data
+  namespace: soc-serving
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue
+  namespace: soc-serving
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: queue
+  template:
+    metadata:
+      labels:
+        app: queue
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: queue
+          image: soc-queue:lab3
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: HOST, value: "0.0.0.0"}
+            - {name: PORT, value: "8081"}
+            - {name: QUEUE_DB, value: /data/queue.db}
+            - {name: VLLM_URL, value: "http://vllm.soc-serving.svc:8000"}
+          ports:
+            - {name: http, containerPort: 8081}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: queue-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: queue
+  namespace: soc-serving
+spec:
+  selector:
+    app: queue
+  ports:
+    - {name: http, port: 8081, targetPort: http}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  namespace: soc-serving
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vllm
+  template:
+    metadata:
+      labels:
+        app: vllm
+    spec:
+      automountServiceAccountToken: false
+      runtimeClassName: nvidia
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      containers:
+        - name: vllm
+          image: soc-vllm:lab3
+          imagePullPolicy: IfNotPresent
+          command: ["vllm", "serve"]
+          args:
+            - /models/soc
+            - --served-model-name
+            - soc-model
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8000"
+            - --dtype
+            - bfloat16
+            - --max-model-len
+            - "1024"
+            - --gpu-memory-utilization
+            - "0.80"
+            - --max-num-seqs
+            - "16"
+          env:
+            - {name: HF_HUB_OFFLINE, value: "1"}
+          ports:
+            - {name: http, containerPort: 8000}
+          resources:
+            requests:
+              cpu: "1"
+              memory: 4Gi
+            limits:
+              memory: 12Gi
+              nvidia.com/gpu: 1
+          startupProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm
+  namespace: soc-serving
+spec:
+  selector:
+    app: vllm
+  ports:
+    - {name: http, port: 8000, targetPort: http}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: soc-serving
+  namespace: soc-serving
+spec:
+  selector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [queue, vllm]
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 5s
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm
+  namespace: soc-serving
+spec:
+  scaleTargetRef:
+    name: vllm
+  minReplicaCount: 0
+  maxReplicaCount: 1
+  pollingInterval: 5
+  cooldownPeriod: 60
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://monitoring-kube-prometheus-prometheus.monitoring.svc:9090
+        metricName: soc_queue_depth
+        query: sum(soc_queue_depth{namespace="soc-serving"}) or vector(0)
+        threshold: "1"
+        activationThreshold: "0"
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: soc-gpu-temperature
+  namespace: monitoring
+spec:
+  groups:
+    - name: soc-gpu
+      rules:
+        - alert: LabGPUHighTemperature
+          expr: (max(DCGM_FI_DEV_GPU_TEMP_CELSIUS or DCGM_FI_DEV_GPU_TEMP)) > 83
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Lab GPU temperature is above 83 C"
+            description: "Check cooling, GPU load, and DCGM metrics."
