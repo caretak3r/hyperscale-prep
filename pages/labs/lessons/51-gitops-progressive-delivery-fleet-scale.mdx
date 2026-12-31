@@ -1,0 +1,363 @@
+---
+title: "Lab 51 — GitOps at fleet scale: ApplicationSet generators, drift detection and SLO-gated promotion"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 51 — GitOps at fleet scale: ApplicationSet generators, drift detection and SLO-gated promotion
+
+Lesson: [Lesson 51 — AI/ML platform: GitOps & progressive delivery across 100+ clusters — Argo CD ApplicationSets and Flux at fleet scale, sync waves and rollout rings, drift detection, SLO-gated promotion and securing the GitOps control plane](/lessons/51-gitops-progressive-delivery-fleet-scale) · Learn: [Learn 51](/learn/51-gitops-progressive-delivery-fleet-scale) · Code: [labs/lessons/51-gitops-progressive-delivery-fleet-scale](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/51-gitops-progressive-delivery-fleet-scale) · About 60-90 minutes
+
+## Goal
+
+You'll simulate an ApplicationSet cluster generator and see how a label change can delete applications, detect drift between desired and live state, and gate promotion between rings on SLO analysis. Then you'll plan rollout rings across many clusters.
+
+Lesson 51 covers GitOps and progressive delivery across many clusters: ApplicationSets and Flux, sync waves and rollout rings, drift detection, SLO-gated promotion and securing the GitOps control plane. Its failures include generators that stop matching clusters, drift, and promotions without health analysis. This lab models those.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of ApplicationSet generation, drift detection and ring promotion with in-memory data. It does not run Argo CD, Flux or Argo Rollouts.
+
+```mermaid
+flowchart LR
+  G["Git: desired state"] --> AS["ApplicationSet: cluster generator by label"]
+  AS --> R1["Ring 1: canary clusters"]
+  R1 -->|"SLO analysis passes"| R2["Ring 2"]
+  R2 -->|"SLO analysis passes"| R3["Ring 3: fleet"]
+  R1 --> D["Drift detection: live vs Git"]
+```
+
+## Concepts you'll use
+
+**Generators select clusters by labels.** An ApplicationSet creates one Application per matching cluster. Changing labels or selectors can remove Applications, and with pruning that deletes workloads.
+
+**Drift is live state differing from Git.** Manual changes or failed syncs leave clusters out of sync. Detect and report drift, and decide whether to self-heal.
+
+**Promotion between rings needs analysis.** Promote to the next ring only if the previous ring is synced, healthy and within SLOs.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 51 — AI/ML platform: GitOps & progressive delivery across 100+ clusters — Argo CD ApplicationSets and Flux at fleet scale, sync waves and rollout rings, drift detection, SLO-gated promotion and securing the GitOps control plane](/lessons/51-gitops-progressive-delivery-fleet-scale), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/51-gitops-progressive-delivery-fleet-scale
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_generate (test_exercises.Todo1.test_generate) ... ERROR
+test_drift (test_exercises.Todo2.test_drift) ... ERROR
+test_promote (test_exercises.Todo3.test_promote) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_generate (test_exercises.Todo1.test_generate) ... ok
+test_drift (test_exercises.Todo2.test_drift) ... ok
+test_promote (test_exercises.Todo3.test_promote) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: cluster generator selecting env=prod
+==============================================
+generated 12 apps: app-prod-01, app-prod-02, app-prod-03, app-prod-04, app-prod-05, app-prod-06, app-prod-07, app-prod-08, app-prod-09, app-prod-10, app-prod-11, app-prod-12
+
+Drift check on prod-01
+======================
+in sync: True
+```
+
+## Step 3 — TODO 1: generate Applications from cluster labels
+
+clusters is a list of dicts with name and labels (dict). selector is a dict of label key -> value that must all match. Generated apps are named app-&lt;cluster>. previous_apps is the list of app names that existed before. Return a dict with apps (sorted generated names), deleted (sorted previous apps no longer generated, only if prune; otherwise empty), orphaned (sorted previous apps no longer generated when prune is False) and mass_deletion (True if deleted is more than half of previous_apps and previous_apps is not empty).
+
+Edit `generate_apps` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Match all selector pairs.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def generate_apps(clusters, selector, previous_apps=(), prune=True):
+    apps = sorted("app-" + c["name"] for c in clusters if all(c.get("labels", {}).get(k) == v for k, v in selector.items()))
+    gone = sorted(set(previous_apps) - set(apps))
+    deleted = gone if prune else []
+    orphaned = [] if prune else gone
+    mass = bool(previous_apps) and len(deleted) > len(previous_apps) / 2
+    return {"apps": apps, "deleted": deleted, "orphaned": orphaned, "mass_deletion": mass}
+```
+
+</details>
+
+## Step 4 — TODO 2: detect drift between Git and live state
+
+desired and live map resource name -> dict of fields. Return a dict with drifted (sorted resources present in both but with different fields), missing (sorted resources in desired but not live), extra (sorted resources in live but not desired) and in_sync (bool, true if all three lists are empty).
+
+Edit `detect_drift` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Compare keys and values.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def detect_drift(desired, live):
+    drifted = sorted(k for k in desired if k in live and desired[k] != live[k])
+    missing = sorted(k for k in desired if k not in live)
+    extra = sorted(k for k in live if k not in desired)
+    return {"drifted": drifted, "missing": missing, "extra": extra, "in_sync": not (drifted or missing or extra)}
+```
+
+</details>
+
+## Step 5 — TODO 3: gate promotion between rings
+
+rings is a list of ring names in order. analysis maps ring -> dict with synced (bool), healthy (bool), error_rate and p99_ms. A ring passes if synced, healthy, error_rate &lt;= 0.01 and p99_ms &lt;= 1000. Promote rings in order: the first ring is always deployed; each next ring is deployed only if the previous ring passes. Stop at the first ring whose predecessor fails. Return a dict with deployed (list), halted_after (ring name that failed, or None) and reasons (dict ring -> sorted reasons for failing rings among deployed).
+
+Edit `promote` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Walk rings in order.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def _reasons(a):
+    r = []
+    if not a.get("synced"):
+        r.append("not synced")
+    if not a.get("healthy"):
+        r.append("unhealthy")
+    if a.get("error_rate", 0) > 0.01:
+        r.append("error rate")
+    if a.get("p99_ms", 0) > 1000:
+        r.append("p99 latency")
+    return sorted(r)
+
+
+def promote(rings, analysis):
+    deployed, halted, reasons = [], None, {}
+    for i, ring in enumerate(rings):
+        if i > 0:
+            prev = rings[i - 1]
+            pr = _reasons(analysis.get(prev, {}))
+            if pr:
+                halted = prev
+                reasons[prev] = pr
+                break
+        deployed.append(ring)
+    if deployed and halted is None:
+        last = deployed[-1]
+        lr = _reasons(analysis.get(last, {}))
+        if lr:
+            reasons[last] = lr
+    return {"deployed": deployed, "halted_after": halted, "reasons": reasons}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A changes the generator selector so it matches nothing, with and without pruning. Drill B detects manual drift, missing resources and extra resources. Drill C promotes across rings and halts when a ring fails analysis.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: selector changed to env=production by mistake
+======================================================
+prune=True: apps 0, deleted 12, orphaned 0, mass deletion: True
+prune=False: apps 0, deleted 0, orphaned 12, mass deletion: False
+With pruning enabled, a selector that matches nothing deletes Applications and their workloads.
+
+Drill B: manual change on prod-03
+=================================
+category  resources       
+--------  ----------------
+drifted   inference-deploy
+missing   network-policy  
+extra     debug-pod       
+in sync   no              
+
+Drill C: promotion across rings
+===============================
+case                    deployed rings                       halted after   reasons                  
+----------------------  -----------------------------------  -------------  -------------------------
+all healthy             ring-1-canary, ring-2, ring-3-fleet  -              -                        
+ring-2 error rate high  ring-1-canary, ring-2                ring-2         ring-2: error rate       
+canary out of sync      ring-1-canary                        ring-1-canary  ring-1-canary: not synced
+```
+
+Answer these in your notes:
+
+1. What happens when a selector matches no clusters and pruning is enabled?
+2. Which resources drifted on prod-03?
+3. Why gate promotion on the previous ring's analysis?
+
+## Step 7 — Security hardening
+
+The security scenario reviews repository protection, cluster credentials, prune guards, image pinning and Argo CD RBAC.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: GitOps
+================
+control               configuration                                 verdict
+--------------------  --------------------------------------------  -------
+Git repository        protected branches, signed commits, reviews   ok     
+Git repository        direct pushes to main                         REVIEW 
+cluster credentials   scoped per cluster, rotated                   ok     
+ApplicationSet prune  guard against mass deletion                   ok     
+manifests             digest-pinned images, signature verification  ok     
+Argo CD RBAC          least privilege per team                      ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports synced and healthy applications, promotion analysis results and change lead time per ring.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+applications synced and healthy: 118 of 120 (98.33%)
+promotion analysis runs passed: 14 of 15
+ring           merge to synced and healthy
+-------------  ---------------------------
+ring-1-canary  12 min                     
+ring-2         35 min                     
+ring-3-fleet   80 min                     
+Example SLOs: 99% of applications synced and healthy; change lead time per ring within target.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-51" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: generate Applications from cluster labels"}, {"id": "3", "label": "TODO 2: detect drift between Git and live state"}, {"id": "4", "label": "TODO 3: gate promotion between rings"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why can an ApplicationSet delete workloads?</summary>
+
+If the generator stops matching clusters, their Applications are removed, and pruning deletes the resources.
+
+</details>
+
+<details>
+<summary>2. What is drift?</summary>
+
+Live cluster state that differs from the desired state in Git.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 51 — AI/ML platform: GitOps & progressive delivery across 100+ clusters — Argo CD ApplicationSets and Flux at fleet scale, sync waves and rollout rings, drift detection, SLO-gated promotion and securing the GitOps control plane](/lessons/51-gitops-progressive-delivery-fleet-scale)
+- [Learn 51](/learn/51-gitops-progressive-delivery-fleet-scale)
+- [All lesson labs](/labs/lessons)

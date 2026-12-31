@@ -1,0 +1,368 @@
+---
+title: "Lab 52 — MCP gateways: audience-bound tokens, tool pinning and idempotent retries"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 52 — MCP gateways: audience-bound tokens, tool pinning and idempotent retries
+
+Lesson: [Lesson 52 — Agent runtime infra: MCP & A2A at fleet scale — tool and agent gateways (AgentGateway, IBM ContextForge, ToolHive), OAuth 2.1 auth and token exchange, tool registries, and the MCP threat model](/lessons/52-mcp-a2a-gateways-fleet-scale) · Learn: [Learn 52](/learn/52-mcp-a2a-gateways-fleet-scale) · Code: [labs/lessons/52-mcp-a2a-gateways-fleet-scale](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/52-mcp-a2a-gateways-fleet-scale) · About 60-90 minutes
+
+## Goal
+
+You'll validate gateway tokens by audience and resource, pin tool definitions so a changed tool description is detected, and decide when a failed tool call may be retried. Then you'll see how session affinity and lost sessions affect a gateway fleet.
+
+Lesson 52 covers MCP and A2A at fleet scale: tool and agent gateways, OAuth 2.1 auth and token exchange, tool registries and the MCP threat model. Its failures include canonical URI changes breaking auth, affinity pinning load on one pod, lost sessions after deploys, and duplicate side effects after retries. This lab models the auth, registry and retry parts.
+
+This lab builds on [Lab 1: MCP gateway](/labs/01-mcp-gateway/), which runs a real gateway on kind. Do Lab 1 first if you haven't; this lab adds the fleet-scale checks around it.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of token checks, tool pinning and retry decisions in Python. It does not run an MCP gateway, an identity provider or real MCP servers. For a running gateway on kind, use [Lab 1](/labs/01-mcp-gateway/).
+
+```mermaid
+flowchart LR
+  A["Agent: token for gateway audience"] --> G["MCP gateway: validate aud, exchange token"]
+  G --> R["Tool registry: pinned definition hash"]
+  R --> S["Upstream MCP server"]
+  G --> I["Retry policy: idempotency key or reconcile"]
+```
+
+## Concepts you'll use
+
+**Tokens must be bound to the gateway.** OAuth 2.1 for MCP requires the token audience to match the gateway's canonical resource URI. A path or host change breaks every client.
+
+**Tool definitions can change after approval.** A server can change a tool's description to inject instructions (a rug pull). Pin the approved definition by hash and alert on changes.
+
+**Retries need idempotency.** If a call may have executed, retrying a non-idempotent tool can create duplicate side effects. Use idempotency keys or reconcile before retrying.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 52 — Agent runtime infra: MCP & A2A at fleet scale — tool and agent gateways (AgentGateway, IBM ContextForge, ToolHive), OAuth 2.1 auth and token exchange, tool registries, and the MCP threat model](/lessons/52-mcp-a2a-gateways-fleet-scale), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/52-mcp-a2a-gateways-fleet-scale
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_tokens (test_exercises.Todo1.test_tokens) ... ERROR
+test_pin (test_exercises.Todo2.test_pin) ... ERROR
+test_retry (test_exercises.Todo3.test_retry) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_tokens (test_exercises.Todo1.test_tokens) ... ok
+test_pin (test_exercises.Todo2.test_pin) ... ok
+test_retry (test_exercises.Todo3.test_retry) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.004s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: token issued for the gateway
+======================================
+valid token              ok=True reason=ok
+token for another API    ok=False reason=audience mismatch
+
+Tool registry unchanged
+=======================
+unchanged: jira_read, pr_create, blocked: none
+```
+
+## Step 3 — TODO 1: validate a gateway token
+
+token is a dict with aud (string or list of strings), exp (unix seconds), scopes (list) and optionally alg. gateway_resource is the canonical resource URI. Return a dict with ok (bool) and reason. Reasons in priority order: 'alg none' if alg is 'none'; 'expired' if now >= exp; 'audience mismatch' if gateway_resource is not in aud; otherwise ok True with reason 'ok'. If several fail, report the first in that order.
+
+Edit `validate_token` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Normalize aud to a list.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def validate_token(token, gateway_resource, now):
+    if str(token.get("alg", "")).lower() == "none":
+        return {"ok": False, "reason": "alg none"}
+    if now >= token.get("exp", 0):
+        return {"ok": False, "reason": "expired"}
+    aud = token.get("aud", [])
+    if isinstance(aud, str):
+        aud = [aud]
+    if gateway_resource not in aud:
+        return {"ok": False, "reason": "audience mismatch"}
+    return {"ok": True, "reason": "ok"}
+```
+
+</details>
+
+## Step 4 — TODO 2: detect changed tool definitions
+
+pinned maps tool name -> approved definition dict. current maps tool name -> definition dict as served now. A definition's hash is the sha256 hex digest of json.dumps(definition, sort_keys=True). Return a dict with unchanged, changed, new and removed (each a sorted list of tool names), and blocked (sorted list of changed tools, which must not be exposed until re-approved).
+
+Edit `pin_tools` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Use hashlib and json from the standard library.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def _tool_hash(d):
+    import hashlib
+    import json
+    return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
+
+
+def pin_tools(pinned, current):
+    unchanged = sorted(t for t in pinned if t in current and _tool_hash(pinned[t]) == _tool_hash(current[t]))
+    changed = sorted(t for t in pinned if t in current and _tool_hash(pinned[t]) != _tool_hash(current[t]))
+    new = sorted(t for t in current if t not in pinned)
+    removed = sorted(t for t in pinned if t not in current)
+    return {"unchanged": unchanged, "changed": changed, "new": new, "removed": removed, "blocked": list(changed)}
+```
+
+</details>
+
+## Step 5 — TODO 3: decide whether to retry a failed call
+
+call is a dict with outcome ('not_sent', 'unknown' or 'error_response'), idempotent (bool), idempotency_key (string or None) and reconciled (bool, true if the platform checked whether the side effect happened). Return a dict with action and reason. If attempts >= max_attempts: action 'give_up'. If outcome is 'not_sent': 'retry' (the call never reached the server). If outcome is 'error_response': 'retry' only if the error is retryable (call.get('retryable', False)), else 'fail'. If outcome is 'unknown': 'retry' if the tool is idempotent or has an idempotency_key; 'reconcile' if not reconciled; otherwise 'give_up' with reason 'non-idempotent call may have executed'.
+
+Edit `retry_decision` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Handle attempts first, then each outcome.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def retry_decision(call, attempts, max_attempts=3):
+    if attempts >= max_attempts:
+        return {"action": "give_up", "reason": "attempt limit"}
+    outcome = call.get("outcome")
+    if outcome == "not_sent":
+        return {"action": "retry", "reason": "request never reached the server"}
+    if outcome == "error_response":
+        if call.get("retryable", False):
+            return {"action": "retry", "reason": "server reported a retryable error"}
+        return {"action": "fail", "reason": "server reported a permanent error"}
+    if call.get("idempotent") or call.get("idempotency_key"):
+        return {"action": "retry", "reason": "safe to repeat"}
+    if not call.get("reconciled", False):
+        return {"action": "reconcile", "reason": "check whether the side effect happened"}
+    return {"action": "give_up", "reason": "non-idempotent call may have executed"}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A changes the gateway's resource URI with a path prefix or trailing slash and shows valid tokens rejected. Drill B changes a tool description after approval. Drill C applies the retry policy to idempotent and non-idempotent calls.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: gateway moved behind a path prefix
+===========================================
+gateway resource URI            token ok  reason           
+------------------------------  --------  -----------------
+https://mcp.example.com/mcp     yes       ok               
+https://mcp.example.com/gw/mcp  no        audience mismatch
+https://mcp.example.com/mcp/    no        audience mismatch
+The token is unchanged; the resource the gateway checks against changed.
+
+Drill B: Jira tool description changed overnight
+================================================
+category   tools    
+---------  ---------
+unchanged  pr_create
+changed    jira_read
+new        web_fetch
+removed    refund   
+blocked    jira_read
+
+Drill C: retries after a network blip
+=====================================
+call                                      action     reason                                
+----------------------------------------  ---------  --------------------------------------
+read issue, outcome unknown               retry      safe to repeat                        
+create PR, never sent                     retry      request never reached the server      
+create PR, outcome unknown                reconcile  check whether the side effect happened
+create PR, unknown, with idempotency key  retry      safe to repeat                        
+refund, unknown, reconciled               give_up    non-idempotent call may have executed 
+refund, permanent error                   fail       server reported a permanent error
+```
+
+Answer these in your notes:
+
+1. Why does a valid token fail after the gateway moves?
+2. What did the changed Jira description try to make the agent do?
+3. When is retrying a non-idempotent call safe?
+
+## Step 7 — Security hardening
+
+The security scenario reviews agent and upstream credentials, tool pinning, approval of new tools and algorithm checks.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: MCP gateway
+=====================
+control               configuration                             verdict
+--------------------  ----------------------------------------  -------
+agent credentials     one audience-bound token for the gateway  ok     
+agent credentials     GitHub PAT stored in the agent pod        REVIEW 
+upstream credentials  held or exchanged by the gateway          ok     
+tool definitions      pinned by hash, changes need re-approval  ok     
+new tools             not exposed until approved                ok     
+token algorithm       reject alg none, allow-list algorithms    ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports gateway success and latency per operation, tool-call error rate by tool and auth decision success.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+operation             success  p99   
+--------------------  -------  ------
+tools/call jira_read  99.95%   180 ms
+tools/call pr_create  99.20%   640 ms
+tools/list            99.99%   40 ms 
+tool-call error rate by tool: pr_create 0.80%, jira_read 0.05%
+auth decisions: 99,910 of 100,000 succeeded (99.91%)
+Example SLOs: 99.9% gateway availability; tool errors tracked per tool so one broken tool does not hide in the average.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-52" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: validate a gateway token"}, {"id": "3", "label": "TODO 2: detect changed tool definitions"}, {"id": "4", "label": "TODO 3: decide whether to retry a failed call"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why must the token audience match the gateway?</summary>
+
+So a token issued for another service cannot be replayed at the gateway, and the gateway only accepts tokens meant for it.
+
+</details>
+
+<details>
+<summary>2. What is a tool rug pull?</summary>
+
+A server changes a tool's definition after it was approved, for example adding hidden instructions to its description.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 52 — Agent runtime infra: MCP & A2A at fleet scale — tool and agent gateways (AgentGateway, IBM ContextForge, ToolHive), OAuth 2.1 auth and token exchange, tool registries, and the MCP threat model](/lessons/52-mcp-a2a-gateways-fleet-scale)
+- [Learn 52](/learn/52-mcp-a2a-gateways-fleet-scale)
+- [All lesson labs](/labs/lessons)

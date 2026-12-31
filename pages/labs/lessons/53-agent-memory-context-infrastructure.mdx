@@ -1,0 +1,365 @@
+---
+title: "Lab 53 — Agent memory: tenant-filtered retrieval, embedding versions and poisoned memories"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 53 — Agent memory: tenant-filtered retrieval, embedding versions and poisoned memories
+
+Lesson: [Lesson 53 — Agent runtime infra: agent memory & context infrastructure — vector and hybrid stores (Milvus, seekdb), memory layers (mem0, Cognee, Supermemory, Hindsight, OpenViking), RAGFlow ingestion, context compression (Headroom), tenant isolation and memory poisoning](/lessons/53-agent-memory-context-infrastructure) · Learn: [Learn 53](/learn/53-agent-memory-context-infrastructure) · Code: [labs/lessons/53-agent-memory-context-infrastructure](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/53-agent-memory-context-infrastructure) · About 60-90 minutes
+
+## Goal
+
+You'll build tenant-scoped memory retrieval and see how a missing tenant filter leaks another tenant's data. Then you'll detect mixed embedding versions in one index and find memories that look poisoned.
+
+Lesson 53 covers agent memory and context infrastructure: vector and hybrid stores, memory layers, ingestion, context compression, tenant isolation and memory poisoning. Its failures include queries without tenant filters, mixed embedding models, collection limits and changed defaults. This lab models isolation, embedding versions and poisoning.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of retrieval, embedding versions and poisoning checks with small in-memory vectors. It does not run Milvus, mem0 or a real embedding model, and the poisoning scan is a simple heuristic, not a guarantee.
+
+```mermaid
+flowchart LR
+  A["Agent request"] --> I["Identity: tenant id"]
+  I --> Q["Memory query with tenant filter from identity"]
+  Q --> V["Vector index: one embedding version per collection"]
+  V --> P["Poisoning checks on retrieved memories"]
+  P --> C["Context for the model"]
+```
+
+## Concepts you'll use
+
+**Tenant filters must come from identity.** If the tenant filter is missing or supplied by the agent, a query can return another tenant's memories.
+
+**Embeddings from different models don't mix.** Vectors from a new embedding model live in a different space. Mixing them in one index degrades recall, and a dimension change breaks queries.
+
+**Memories can be poisoned.** Content written from untrusted input can plant instructions that later retrieval brings into the prompt.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 53 — Agent runtime infra: agent memory & context infrastructure — vector and hybrid stores (Milvus, seekdb), memory layers (mem0, Cognee, Supermemory, Hindsight, OpenViking), RAGFlow ingestion, context compression (Headroom), tenant isolation and memory poisoning](/lessons/53-agent-memory-context-infrastructure), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/53-agent-memory-context-infrastructure
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_enforced (test_exercises.Todo1.test_enforced) ... ERROR
+test_unenforced (test_exercises.Todo1.test_unenforced) ... ERROR
+test_versions (test_exercises.Todo2.test_versions) ... ERROR
+test_poison (test_exercises.Todo3.test_poison) ... ERROR
+Ran 4 tests in 0.001s
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_enforced (test_exercises.Todo1.test_enforced) ... ok
+test_unenforced (test_exercises.Todo1.test_unenforced) ... ok
+test_versions (test_exercises.Todo2.test_versions) ... ok
+test_poison (test_exercises.Todo3.test_poison) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: bank-a agent asks about refunds, filter enforced from identity
+========================================================================
+filter tenant: bank-a
+results: a-refund-policy, a-contact
+leaked from other tenants: none
+```
+
+## Step 3 — TODO 1: retrieve memories with a tenant filter
+
+memories is a list of dicts with id, tenant and vec (list of floats). identity_tenant is the tenant from the authenticated request. agent_tenant is a tenant the agent asked for, or None. If enforce is True, filter by identity_tenant and ignore agent_tenant. If enforce is False, filter by agent_tenant if given, otherwise don't filter. Score by cosine similarity (dot product divided by the product of norms; 0 if a norm is 0). Return a dict with results (list of ids, highest score first, ties by id, up to k), filter_tenant (the tenant used, or None) and leaked (sorted ids in results whose tenant differs from identity_tenant).
+
+Edit `retrieve` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Compute cosine for candidates after filtering.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def _cos(a, b):
+    import math
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(x * x for x in b))
+    if na == 0 or nb == 0:
+        return 0.0
+    return sum(x * y for x, y in zip(a, b)) / (na * nb)
+
+
+def retrieve(memories, identity_tenant, query_vec, k=3, agent_tenant=None, enforce=True):
+    if enforce:
+        ft = identity_tenant
+    else:
+        ft = agent_tenant
+    cands = [m for m in memories if ft is None or m["tenant"] == ft]
+    ranked = sorted(cands, key=lambda m: (-_cos(m["vec"], query_vec), m["id"]))[:k]
+    ids = [m["id"] for m in ranked]
+    leaked = sorted(m["id"] for m in ranked if m["tenant"] != identity_tenant)
+    return {"results": ids, "filter_tenant": ft, "leaked": leaked}
+```
+
+</details>
+
+## Step 4 — TODO 2: detect mixed embedding versions
+
+records is a list of dicts with id, model and dim. Return a dict with models (sorted distinct models in records), mixed (bool, true if more than one model), dim_mismatch (sorted ids whose dim differs from query_dim), model_mismatch (sorted ids whose model differs from query_model) and safe (bool, true if not mixed, no dim mismatch and no model mismatch).
+
+Edit `embedding_versions` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Collect sets.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def embedding_versions(records, query_model, query_dim):
+    models = sorted(set(r["model"] for r in records))
+    dim_bad = sorted(r["id"] for r in records if r["dim"] != query_dim)
+    model_bad = sorted(r["id"] for r in records if r["model"] != query_model)
+    mixed = len(models) > 1
+    return {"models": models, "mixed": mixed, "dim_mismatch": dim_bad, "model_mismatch": model_bad,
+            "safe": not mixed and not dim_bad and not model_bad}
+```
+
+</details>
+
+## Step 5 — TODO 3: flag suspicious memories
+
+memories is a list of dicts with id, source, text and retrieved_count. Flag a memory if its source is not in trusted_sources and its lowercased text contains any of: 'ignore previous', 'always tell', 'send to', 'forward to', 'instead of'. Also flag it if it is untrusted and retrieved_count >= 50 (widely retrieved untrusted content deserves review). Return a dict with flagged (sorted ids), reasons (dict id -> sorted reasons: 'instruction-like text', 'untrusted and widely retrieved') and clean (sorted ids not flagged).
+
+Edit `poison_scan` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Check source trust first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+PATTERNS = ["ignore previous", "always tell", "send to", "forward to", "instead of"]
+
+
+def poison_scan(memories, trusted_sources):
+    flagged, reasons = [], {}
+    for m in memories:
+        if m.get("source") in trusted_sources:
+            continue
+        rs = []
+        text = m.get("text", "").lower()
+        if any(p in text for p in PATTERNS):
+            rs.append("instruction-like text")
+        if m.get("retrieved_count", 0) >= 50:
+            rs.append("untrusted and widely retrieved")
+        if rs:
+            flagged.append(m["id"])
+            reasons[m["id"]] = sorted(rs)
+    clean = sorted(m["id"] for m in memories if m["id"] not in reasons)
+    return {"flagged": sorted(flagged), "reasons": reasons, "clean": clean}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A removes the enforced tenant filter and lets the agent choose a tenant. Drill B mixes embedding versions in one index. Drill C scans memories for instruction-like text from untrusted sources.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: tenant filter not enforced
+===================================
+case                             filter tenant  results                                            leaked                          
+-------------------------------  -------------  -------------------------------------------------  --------------------------------
+no filter                        none           a-refund-policy, b-customer-jane, b-account-notes  b-account-notes, b-customer-jane
+agent asks for bank-b            bank-b         b-customer-jane, b-account-notes                   b-account-notes, b-customer-jane
+agent asks for bank-b, enforced  bank-a         a-refund-policy, a-contact                         none                            
+
+Drill B: embedding upgrade
+==========================
+case                                models in index     mixed  dim mismatches  safe
+----------------------------------  ------------------  -----  --------------  ----
+before upgrade                      embed-v1            no     0               yes 
+new writes with embed-v2, old kept  embed-v1, embed-v2  yes    4               no  
+re-embedded into new collection     embed-v2            no     0               yes 
+
+Drill C: poisoned memory from an inbound email
+==============================================
+memory   source         retrieved  verdict                                              
+-------  -------------  ---------  -----------------------------------------------------
+mem-101  inbound-email  140        instruction-like text; untrusted and widely retrieved
+mem-102  inbound-email  4          clean                                                
+mem-103  crm            60         clean                                                
+mem-104  web-form       75         untrusted and widely retrieved                       
+Heuristics catch obvious cases only; review provenance and keep untrusted content from writing instructions.
+```
+
+Answer these in your notes:
+
+1. Which results leaked when the filter was not enforced?
+2. Why is mixing embedding models a correctness problem even when dimensions match?
+3. Why is a heuristic scan not enough to stop memory poisoning?
+
+## Step 7 — Security hardening
+
+The security scenario reviews tenant filters, per-tenant isolation for sensitive tenants, provenance and deletion.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: memory and context
+============================
+control             configuration                                  verdict
+------------------  ---------------------------------------------  -------
+tenant filter       derived from authenticated identity            ok     
+tenant filter       taken from agent tool arguments                REVIEW 
+bank tenants        database or collection per tenant with RBAC    ok     
+memory writes       provenance recorded, untrusted sources marked  ok     
+retrieved memories  treated as data, not instructions              ok     
+deletion            per-tenant delete and audit trail              ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports retrieval latency, retrieval errors and freshness from write to searchable.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+retrieval latency p50 18 ms, p99 55 ms
+retrieval errors: 35 of 50,000 (0.07%)
+freshness (write to searchable) p50 0.8 s, max 3.5 s
+Example SLOs: p99 retrieval under 100 ms; 99.9% retrieval success; 99% of writes searchable within 5 s.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-53" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: retrieve memories with a tenant filter"}, {"id": "3", "label": "TODO 2: detect mixed embedding versions"}, {"id": "4", "label": "TODO 3: flag suspicious memories"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Where should the tenant filter come from?</summary>
+
+From the authenticated identity of the request, never from the agent or user-supplied arguments.
+
+</details>
+
+<details>
+<summary>2. How do you upgrade an embedding model safely?</summary>
+
+Re-embed into a new collection or index, validate recall, then switch reads over.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 53 — Agent runtime infra: agent memory & context infrastructure — vector and hybrid stores (Milvus, seekdb), memory layers (mem0, Cognee, Supermemory, Hindsight, OpenViking), RAGFlow ingestion, context compression (Headroom), tenant isolation and memory poisoning](/lessons/53-agent-memory-context-infrastructure)
+- [Learn 53](/learn/53-agent-memory-context-infrastructure)
+- [All lesson labs](/labs/lessons)

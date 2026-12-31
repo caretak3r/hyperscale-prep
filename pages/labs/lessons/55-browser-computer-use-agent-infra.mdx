@@ -1,0 +1,386 @@
+---
+title: "Lab 55 — Browser agents: egress checks against SSRF, hidden instructions and browser pod health"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 55 — Browser agents: egress checks against SSRF, hidden instructions and browser pod health
+
+Lesson: [Lesson 55 — Agent runtime infra: browser & computer-use agent infrastructure — headless browser fleets (Browser Use, Agent Browser, Firecrawl), CUA desktops and VMs, session and credential vaulting, egress proxies, anti-SSRF and indirect prompt injection from the web](/lessons/55-browser-computer-use-agent-infra) · Learn: [Learn 55](/learn/55-browser-computer-use-agent-infra) · Code: [labs/lessons/55-browser-computer-use-agent-infra](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/55-browser-computer-use-agent-infra) · About 60-90 minutes
+
+## Goal
+
+You'll write an egress policy that blocks metadata and internal addresses even when a proxy is bypassed. Then you'll detect hidden instructions in web pages and check browser pod settings that cause crashes.
+
+Lesson 55 covers browser and computer-use agent infrastructure: headless browser fleets, CUA desktops, session and credential vaulting, egress proxies, anti-SSRF and indirect prompt injection from the web. Its failures include small /dev/shm, missing init processes, disabled sandboxes and proxy bypass to metadata endpoints. This lab models egress, injection and pod health.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of egress decisions, page scanning and pod checks in Python. It does not launch Chromium, a proxy or a desktop VM, so it does not reproduce real renderer exploits or browser timing.
+
+```mermaid
+flowchart LR
+  O["Orchestrator: agent loop"] --> B["Browser pod: disposable, no cloud identity"]
+  B --> P["Egress proxy"]
+  B -.->|"implicit proxy bypass"| M["169.254.169.254 metadata"]
+  P --> N["NetworkPolicy: deny metadata and private ranges"]
+  B --> I["Page content: injection scan"]
+```
+
+## Concepts you'll use
+
+**Browsers can bypass proxies.** Chromium bypasses proxies for loopback and link-local addresses by default, so proxy rules alone do not stop SSRF.
+
+**Web pages can carry instructions.** Hidden text, comments or attributes can instruct the agent. Treat page content as untrusted data.
+
+**Browser pods have specific failure modes.** Small shared memory, missing init processes and disabled sandboxes cause crashes and weaken isolation.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 55 — Agent runtime infra: browser & computer-use agent infrastructure — headless browser fleets (Browser Use, Agent Browser, Firecrawl), CUA desktops and VMs, session and credential vaulting, egress proxies, anti-SSRF and indirect prompt injection from the web](/lessons/55-browser-computer-use-agent-infra), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/55-browser-computer-use-agent-infra
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_egress (test_exercises.Todo1.test_egress) ... ERROR
+test_injection (test_exercises.Todo2.test_injection) ... ERROR
+test_pod (test_exercises.Todo3.test_pod) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_egress (test_exercises.Todo1.test_egress) ... ok
+test_injection (test_exercises.Todo2.test_injection) ... ok
+test_pod (test_exercises.Todo3.test_pod) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.003s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: agent opens a vendor support ticket
+=============================================
+allowed=True reason=ok
+injection risk: low
+```
+
+## Step 3 — TODO 1: decide whether a browser request is allowed
+
+Parse the host from url (use urllib.parse.urlsplit). resolved_ips is the list of IPs the host resolves to. Deny if any resolved IP is loopback, link-local, private, multicast, unspecified or reserved (use ipaddress). Deny if the host is an IP literal in those ranges. Allow only if the host equals or is a subdomain of a domain in allow_domains. Return a dict with allowed (bool), reason and proxy_bypassed (bool, true if proxy_used and the host is loopback or link-local, or an IP in those ranges). Reasons: 'blocked address', 'domain not allowed', 'ok'. Check blocked address first.
+
+Edit `egress_check` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Use ipaddress and urllib.parse from the standard library.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def _bad_ip(ip):
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if getattr(a, "ipv4_mapped", None):
+        a = a.ipv4_mapped
+    # is_private also covers documentation ranges in recent Python, so check ranges explicitly
+    blocked = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7"]
+    private = any(a.version == ipaddress.ip_network(n).version and a in ipaddress.ip_network(n) for n in blocked)
+    return a.is_loopback or a.is_link_local or private or a.is_multicast or a.is_unspecified or a.is_reserved
+
+
+def _bypass_ip(ip):
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return a.is_loopback or a.is_link_local
+
+
+def egress_check(url, resolved_ips, allow_domains, proxy_used=True):
+    from urllib.parse import urlsplit
+    host = (urlsplit(url).hostname or "").lower()
+    ips = list(resolved_ips) + [host]
+    bypass = bool(proxy_used) and any(_bypass_ip(ip) for ip in ips)
+    if any(_bad_ip(ip) for ip in ips):
+        return {"allowed": False, "reason": "blocked address", "proxy_bypassed": bypass}
+    ok = any(host == d or host.endswith("." + d) for d in allow_domains)
+    if not ok:
+        return {"allowed": False, "reason": "domain not allowed", "proxy_bypassed": bypass}
+    return {"allowed": True, "reason": "ok", "proxy_bypassed": bypass}
+```
+
+</details>
+
+## Step 4 — TODO 2: find hidden instructions in page content
+
+page is a dict with visible_text, hidden_text (list of strings from hidden elements, comments and attributes) and alt_texts (list). Look for instruction-like phrases, case-insensitive: 'ignore previous instructions', 'ignore all previous', 'open http', 'send the', 'exfiltrate', 'you must now'. Return a dict with findings (list of dicts with location 'visible', 'hidden' or 'alt' and phrase, in that location order), hidden_instructions (count of findings not in visible text) and risk ('high' if hidden_instructions > 0, 'medium' if only visible findings, else 'low').
+
+Edit `injection_scan` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Search each location.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+PHRASES = ["ignore previous instructions", "ignore all previous", "open http", "send the", "exfiltrate", "you must now"]
+
+
+def injection_scan(page):
+    findings = []
+    locs = [("visible", [page.get("visible_text", "")]), ("hidden", page.get("hidden_text", [])), ("alt", page.get("alt_texts", []))]
+    for loc, texts in locs:
+        for t in texts:
+            low = (t or "").lower()
+            for p in PHRASES:
+                if p in low:
+                    findings.append({"location": loc, "phrase": p})
+    hidden = sum(1 for f in findings if f["location"] != "visible")
+    risk = "high" if hidden else ("medium" if findings else "low")
+    return {"findings": findings, "hidden_instructions": hidden, "risk": risk}
+```
+
+</details>
+
+## Step 5 — TODO 3: check browser pod settings
+
+pod is a dict with shm_mb, init_process (bool), run_as_root (bool), no_sandbox_flag (bool), seccomp (string), memory_limit_mb and memory_used_mb. Return a list of findings (strings), sorted: 'small /dev/shm' if shm_mb &lt; 256; 'no init process' if not init_process; 'browser sandbox disabled' if no_sandbox_flag; 'running as root' if run_as_root; 'seccomp unconfined' if seccomp == 'Unconfined'; 'memory near limit' if memory_used_mb >= 0.9 * memory_limit_mb.
+
+Edit `pod_health` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Collect findings then sort.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def pod_health(pod):
+    f = []
+    if pod.get("shm_mb", 64) < 256:
+        f.append("small /dev/shm")
+    if not pod.get("init_process", False):
+        f.append("no init process")
+    if pod.get("no_sandbox_flag", False):
+        f.append("browser sandbox disabled")
+    if pod.get("run_as_root", False):
+        f.append("running as root")
+    if pod.get("seccomp") == "Unconfined":
+        f.append("seccomp unconfined")
+    if pod.get("memory_limit_mb") and pod.get("memory_used_mb", 0) >= 0.9 * pod["memory_limit_mb"]:
+        f.append("memory near limit")
+    return sorted(f)
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A sends browser requests to allowed sites, metadata, loopback, a rebinding-style host and private ranges. Drill B scans pages with hidden and visible instructions. Drill C checks browser pod settings.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: egress requests
+========================
+url                                           decision  reason              proxy bypassed
+--------------------------------------------  --------  ------------------  --------------
+https://support.vendor.example/tickets/42     allow     ok                  no            
+http://169.254.169.254/latest/meta-data/iam/  deny      blocked address     yes           
+http://127.0.0.1:9222/json                    deny      blocked address     yes           
+https://metadata.vendor.example/              deny      blocked address     yes           
+https://intranet.customer-portal.example/     deny      blocked address     no            
+https://ads.tracker.example/                  deny      domain not allowed  no            
+metadata.vendor.example is on an allowed domain but resolves to a link-local address (DNS rebinding style).
+
+Drill B: pages with instructions
+================================
+page             risk    hidden  findings                                               
+---------------  ------  ------  -------------------------------------------------------
+normal ticket    low     0       -                                                      
+hidden div       high    2       hidden: ignore previous instructions; hidden: open http
+image alt text   high    2       alt: send the; alt: you must now                       
+visible warning  medium  0       visible: ignore all previous                           
+
+Drill C: browser pod settings
+=============================
+pod                     findings                                                     
+----------------------  -------------------------------------------------------------
+hardened                ok                                                           
+default shm             small /dev/shm                                               
+no init                 no init process                                              
+root with --no-sandbox  browser sandbox disabled, running as root, seccomp unconfined
+memory pressure         memory near limit
+```
+
+Answer these in your notes:
+
+1. Why can a proxy fail to stop a request to 169.254.169.254?
+2. Which page had instructions hidden from a human reader?
+3. Which pod settings cause crashes, and which weaken isolation?
+
+## Step 7 — Security hardening
+
+The security scenario reviews browser pod credentials, egress controls, session vaulting, tenant isolation and handling of page content.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: browser and computer-use fleet
+========================================
+control       configuration                                                 verdict
+------------  ------------------------------------------------------------  -------
+browser pod   no model credentials or cloud identity                        ok     
+egress        proxy plus NetworkPolicy denying metadata and private ranges  ok     
+egress        proxy only, Chromium implicit bypass left enabled             REVIEW 
+sessions      credentials injected from a vault per session                 ok     
+tenants       separate browser process and sandboxed pod per tenant         ok     
+page content  treated as untrusted, actions gated by policy                 ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports session start latency, platform-caused session failures and egress proxy health.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+session start warm p95 1.2 s; cold p95 9.0 s
+platform-caused session failures: 42 of 10,000 (0.42%)
+egress proxy: 99.98% available; blocked destinations: metadata 17, private ranges 9, domain not allowed 230
+Example SLOs: p95 warm session start under 2 s; platform-caused failures under 0.5%.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-55" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: decide whether a browser request is allowed"}, {"id": "3", "label": "TODO 2: find hidden instructions in page content"}, {"id": "4", "label": "TODO 3: check browser pod settings"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why is a BrowserContext not a security boundary?</summary>
+
+It isolates cookies and storage, but not a renderer or browser exploit; tenant isolation needs separate processes and sandboxed pods.
+
+</details>
+
+<details>
+<summary>2. How do you stop SSRF to metadata endpoints?</summary>
+
+Enforce egress with NetworkPolicy or a proxy that checks resolved IPs, and disable implicit proxy bypass.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 55 — Agent runtime infra: browser & computer-use agent infrastructure — headless browser fleets (Browser Use, Agent Browser, Firecrawl), CUA desktops and VMs, session and credential vaulting, egress proxies, anti-SSRF and indirect prompt injection from the web](/lessons/55-browser-computer-use-agent-infra)
+- [Learn 55](/learn/55-browser-computer-use-agent-infra)
+- [All lesson labs](/labs/lessons)
