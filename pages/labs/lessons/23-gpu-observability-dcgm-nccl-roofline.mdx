@@ -1,0 +1,395 @@
+---
+title: "Lab 23 — GPU observability: DCGM health signals, XID errors and roofline position"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 23 — GPU observability: DCGM health signals, XID errors and roofline position
+
+Lesson: [Lesson 23 — AI/ML platform: GPU observability — DCGM, NCCL tests, roofline capacity planning](/lessons/23-gpu-observability-dcgm-nccl-roofline) · Learn: [Learn 23](/learn/23-gpu-observability-dcgm-nccl-roofline) · Code: [labs/lessons/23-gpu-observability-dcgm-nccl-roofline](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/23-gpu-observability-dcgm-nccl-roofline) · About 60-90 minutes
+
+## Goal
+
+You'll classify GPU health from DCGM-style signals, decide when to cordon and drain a node, and place workloads on a roofline to tell compute-bound from memory-bound. You'll also scrape real DCGM metrics from your RTX 3090 if Lab 0's monitoring is installed.
+
+Lesson 23 covers GPU observability with DCGM, NCCL tests and roofline capacity planning. Its failures include silent regressions without continuous scraping, XID and ECC errors without a remediation loop, and confusing low SM utilization with low demand. This lab turns those signals into decisions.
+
+This lab builds on [Lab 0: environment setup](/labs/00-env), which installs DCGM exporter and Grafana on your kind cluster.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of DCGM-style health signals, remediation decisions and roofline placement. Samples are synthetic, and peak FLOPs and bandwidth for the RTX 3090 are approximate published figures. It does not scrape real metrics unless you run the optional step, and it doesn't run NCCL tests.
+
+```mermaid
+flowchart LR
+  G["GPU"] --> D["DCGM exporter: utilization, temperature, XID, ECC"]
+  D --> P["Prometheus"]
+  P --> A["Alerts and remediation: cordon, drain, RMA"]
+  N["NCCL tests: bus bandwidth"] --> P
+  W["Workload profiling: roofline"] --> C["Capacity planning"]
+```
+
+## Concepts you'll use
+
+**DCGM exports GPU health.** DCGM exposes temperature, power, clocks, utilization, memory errors and XID errors. Scrape it continuously; a daily nvidia-smi check misses transient problems.
+
+**Some errors need hardware action.** Repeated XID errors or uncorrectable memory remapping failures mean drain and RMA, not just a reset.
+
+**Roofline explains utilization.** A workload is compute-bound or memory-bound depending on its arithmetic intensity. Low SM utilization can mean waiting on memory or on the network.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 23 — AI/ML platform: GPU observability — DCGM, NCCL tests, roofline capacity planning](/lessons/23-gpu-observability-dcgm-nccl-roofline), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/23-gpu-observability-dcgm-nccl-roofline
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_critical (test_exercises.Todo1.test_critical) ... ERROR
+test_healthy (test_exercises.Todo1.test_healthy) ... ERROR
+test_warning (test_exercises.Todo1.test_warning) ... ERROR
+test_actions (test_exercises.Todo2.test_actions) ... ERROR
+test_bounds (test_exercises.Todo3.test_bounds) ... ERROR
+Ran 5 tests in 0.001s
+FAILED (errors=5)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_critical (test_exercises.Todo1.test_critical) ... ok
+test_healthy (test_exercises.Todo1.test_healthy) ... ok
+test_warning (test_exercises.Todo1.test_warning) ... ok
+test_actions (test_exercises.Todo2.test_actions) ... ok
+test_bounds (test_exercises.Todo3.test_bounds) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: healthy GPUs and mild warnings
+========================================
+gpu    temp C  XID 1h  state    reasons           remediation
+-----  ------  ------  -------  ----------------  -----------
+gpu-0  62      0       healthy  -                 none       
+gpu-1  87      0       warning  high temperature  monitor    
+gpu-2  62      0       warning  throttled         monitor    
+
+Roofline on an RTX 3090 (approximate peaks)
+===========================================
+workload              intensity FLOP/byte  ridge  bound    attainable TFLOP/s
+--------------------  -------------------  -----  -------  ------------------
+decode, batch 1       0.5714               38.03  memory   0.5349            
+decode, batch 32      7.5                  38.03  memory   7.02              
+prefill, long prompt  93.33                38.03  compute  35.6              
+training matmul       128                  38.03  compute  35.6
+```
+
+## Step 3 — TODO 1: classify GPU health from DCGM signals
+
+sample has temperature_c, xid_count_1h, uncorrectable_remapped_rows, remap_failure (bool), throttled (bool) and ecc_uncorrected. Return a dict with state and reasons. state is critical if remap_failure, uncorrectable_remapped_rows > 0, ecc_uncorrected > 0 or xid_count_1h >= 3; warning if temperature_c >= 85, throttled, or xid_count_1h > 0; otherwise healthy. reasons is a sorted list from: remap failure, uncorrectable remapped rows, uncorrected ECC, repeated XID, high temperature, throttled, XID.
+
+Edit `gpu_health` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Collect reasons, then decide the state from the most severe reason.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def gpu_health(sample):
+    reasons, critical = [], False
+    if sample.get("remap_failure"):
+        reasons.append("remap failure")
+        critical = True
+    if sample.get("uncorrectable_remapped_rows", 0) > 0:
+        reasons.append("uncorrectable remapped rows")
+        critical = True
+    if sample.get("ecc_uncorrected", 0) > 0:
+        reasons.append("uncorrected ECC")
+        critical = True
+    xid = sample.get("xid_count_1h", 0)
+    if xid >= 3:
+        reasons.append("repeated XID")
+        critical = True
+    elif xid > 0:
+        reasons.append("XID")
+    if sample.get("temperature_c", 0) >= 85:
+        reasons.append("high temperature")
+    if sample.get("throttled"):
+        reasons.append("throttled")
+    if critical:
+        state = "critical"
+    elif reasons:
+        state = "warning"
+    else:
+        state = "healthy"
+    return {"state": state, "reasons": sorted(reasons)}
+```
+
+</details>
+
+## Step 4 — TODO 2: decide remediation for a GPU
+
+health is the dict from gpu_health. Return none for healthy; monitor for warning; drain_and_rma for critical. If xid_after_reboot >= 1 and state is not healthy, return drain_and_rma, because a fault that returns after reboot is likely hardware.
+
+Edit `remediation` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Check the reboot condition before mapping states.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def remediation(health, xid_after_reboot=0):
+    if xid_after_reboot >= 1 and health["state"] != "healthy":
+        return "drain_and_rma"
+    return {"healthy": "none", "warning": "monitor", "critical": "drain_and_rma"}[health["state"]]
+```
+
+</details>
+
+## Step 5 — TODO 3: place a workload on the roofline
+
+Arithmetic intensity = flops_per_s / bytes_per_s. The ridge point = peak_flops / peak_bandwidth. Return a dict with intensity, ridge, bound (compute if intensity >= ridge, else memory) and attainable (min(peak_flops, intensity * peak_bandwidth)). If bytes_per_s is 0, intensity is infinite and the workload is compute-bound.
+
+Edit `roofline` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Handle zero bytes.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def roofline(flops_per_s, bytes_per_s, peak_flops, peak_bandwidth):
+    intensity = flops_per_s / bytes_per_s if bytes_per_s else float("inf")
+    ridge = peak_flops / peak_bandwidth
+    return {
+        "intensity": intensity,
+        "ridge": ridge,
+        "bound": "compute" if intensity >= ridge else "memory",
+        "attainable": min(peak_flops, intensity * peak_bandwidth),
+    }
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A classifies a fleet with XID errors, memory remap failures and throttling. Drill B shows a GPU whose XID returns after reboot. Drill C places single-batch decode on the roofline to explain low compute utilization.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: fleet with XID and memory errors
+=========================================
+gpu    temp C  XID 1h  state     reasons                      remediation  
+-----  ------  ------  --------  ---------------------------  -------------
+gpu-0  62      0       healthy   -                            none         
+gpu-1  87      0       warning   high temperature             monitor      
+gpu-2  62      0       warning   throttled                    monitor      
+gpu-3  62      1       warning   XID                          monitor      
+gpu-4  62      5       critical  repeated XID                 drain_and_rma
+gpu-5  62      0       critical  uncorrectable remapped rows  drain_and_rma
+gpu-6  62      0       critical  remap failure                drain_and_rma
+
+Drill B: gpu-3 had one XID, rebooted, and the XID returned
+==========================================================
+before reboot: warning -> monitor
+after reboot, XID returned: drain_and_rma
+A fault that returns after reboot is likely hardware; stop reset loops and start RMA.
+
+Drill C: low SM utilization, slow decode
+========================================
+decode batch 1: intensity 0.57 FLOP/byte, bound: memory
+Low compute utilization during decode is expected when the workload waits on memory bandwidth.
+```
+
+Answer these in your notes:
+
+1. Which GPUs need drain and RMA, and why?
+2. Why is a returning XID after reboot treated as hardware?
+3. Why can decode show low SM utilization without being underloaded?
+
+## Step 7 — Optional: read real DCGM metrics from your RTX 3090
+
+If Lab 0's monitoring stack is installed, DCGM exporter runs in your kind cluster.
+
+```bash
+nvidia-smi --query-gpu=name,temperature.gpu,power.draw,utilization.gpu,clocks_throttle_reasons.active --format=csv
+kubectl --context kind-hyperscale-labs -n monitoring get pods | grep -i dcgm
+kubectl --context kind-hyperscale-labs -n monitoring port-forward svc/dcgm-exporter 9400:9400 &
+sleep 2
+curl -s localhost:9400/metrics | grep -E '^DCGM_FI_DEV_(GPU_TEMP|POWER_USAGE|GPU_UTIL|XID_ERRORS)' | head
+kill %1
+```
+
+**Expected:** DCGM metrics for your single GPU. With one healthy GPU you won't see XID or remap failures; the simulation provides those. Output is illustrative; the build machine has no GPU.
+
+## Step 8 — Security hardening
+
+The security scenario reviews metrics endpoint exposure, high-cardinality or sensitive labels, observability service accounts and unsigned images.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: GPU observability
+===========================
+component                configuration                               verdict
+-----------------------  ------------------------------------------  -------
+dcgm-exporter :9400      scrape-path NetworkPolicy, only Prometheus  ok     
+dcgm-exporter :9400      reachable from every pod                    REVIEW 
+metrics labels           pod and GPU UUID only                       ok     
+metrics labels           tenant or user IDs                          REVIEW 
+observability DaemonSet  dedicated service account                   ok     
+observability DaemonSet  runs as train-sa                            REVIEW 
+dcgm-exporter image      :latest, unsigned                           REVIEW 
+
+Keep long-term metrics in private, encrypted buckets.
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario computes the healthy GPU ratio, counts GPUs with XID events, and compares fabric canary bus bandwidth with a baseline.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+healthy GPUs: 1 of 7 (14.29%)
+GPUs with XID events in the last hour: 2
+fabric canary  baseline busBW  measured busBW  of baseline  verdict   
+-------------  --------------  --------------  -----------  ----------
+node-a         235             232             98.72%       ok        
+node-b         235             140             59.57%       REGRESSION
+
+Example SLOs: healthy schedulable GPUs at least 98% of capacity; fabric canary at least 85% of baseline.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-23" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: classify GPU health from DCGM signals"}, {"id": "3", "label": "TODO 2: decide remediation for a GPU"}, {"id": "4", "label": "TODO 3: place a workload on the roofline"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why scrape DCGM continuously?</summary>
+
+Transient throttling and errors are missed by occasional checks.
+
+</details>
+
+<details>
+<summary>2. What does the ridge point tell you?</summary>
+
+It is the arithmetic intensity above which a workload is compute-bound and below which it is memory-bound.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 23 — AI/ML platform: GPU observability — DCGM, NCCL tests, roofline capacity planning](/lessons/23-gpu-observability-dcgm-nccl-roofline)
+- [Learn 23](/learn/23-gpu-observability-dcgm-nccl-roofline)
+- [All lesson labs](/labs/lessons)

@@ -1,0 +1,381 @@
+---
+title: "Lab 21 — Inference serving SLOs: TTFT, TPOT, goodput and KV cache admission"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 21 — Inference serving SLOs: TTFT, TPOT, goodput and KV cache admission
+
+Lesson: [Lesson 21 — AI/ML platform: inference serving SLOs — TTFT/TPOT/goodput, continuous batching, KV cache as capacity](/lessons/21-inference-serving-slos-ttft-tpot-kvcache) · Learn: [Learn 21](/learn/21-inference-serving-slos-ttft-tpot-kvcache) · Code: [labs/lessons/21-inference-serving-slos-ttft-tpot-kvcache](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/21-inference-serving-slos-ttft-tpot-kvcache) · About 60-90 minutes
+
+## Goal
+
+You'll simulate continuous batching on one GPU, compute TTFT, TPOT and goodput, and write KV-cache admission control that stops the engine from over-admitting requests. Then you'll run a real load test against a small model on your RTX 3090 if you want, and compare.
+
+Lesson 21 covers inference serving SLOs: time to first token, time per output token, goodput, continuous batching and the KV cache as capacity. Its failures include p99 TTFT exploding while throughput looks fine, and goodput collapsing while throughput is high. This lab makes those metrics concrete.
+
+This lab pairs with [Lab 3: training and GPU serving](/labs/03-training-serving), which serves a model with vLLM on your RTX 3090 and load-tests time to first token.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of continuous batching with simple linear models for prefill and decode time. It does not run vLLM, model chunked prefill, preemption, prefix caching or real GPU kernels. The optional step uses Lab 3 for real measurements on your GPU.
+
+```mermaid
+flowchart LR
+  C["Clients"] --> Q["Waiting queue"]
+  Q --> A["Admission: KV cache budget"]
+  A --> B["Continuous batch"]
+  B --> G["GPU: prefill and decode"]
+  G --> M["Metrics: TTFT, TPOT, goodput, KV usage"]
+```
+
+## Concepts you'll use
+
+**TTFT and TPOT.** Time to first token includes queueing and prefill. Time per output token is the decode speed users feel while streaming.
+
+**KV cache is capacity.** Each active sequence holds KV cache proportional to its tokens. When the cache is full, requests wait or running sequences are preempted.
+
+**Goodput.** Goodput counts only requests that meet the TTFT and TPOT SLOs. Throughput can stay high while goodput collapses.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 21 — AI/ML platform: inference serving SLOs — TTFT/TPOT/goodput, continuous batching, KV cache as capacity](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/21-inference-serving-slos-ttft-tpot-kvcache
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_metrics (test_exercises.Todo1.test_metrics) ... ERROR
+test_single_token (test_exercises.Todo1.test_single_token) ... ERROR
+test_capacity (test_exercises.Todo2.test_capacity) ... ERROR
+test_max_seqs (test_exercises.Todo2.test_max_seqs) ... ERROR
+test_linear (test_exercises.Todo3.test_linear) ... ERROR
+Ran 5 tests in 0.002s
+FAILED (errors=5)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_metrics (test_exercises.Todo1.test_metrics) ... ok
+test_single_token (test_exercises.Todo1.test_single_token) ... ok
+test_capacity (test_exercises.Todo2.test_capacity) ... ok
+test_max_seqs (test_exercises.Todo2.test_max_seqs) ... ok
+test_linear (test_exercises.Todo3.test_linear) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: 8 requests/s
+======================
+completed  TTFT p50 ms  TTFT p99 ms  TPOT p99 ms  goodput (TTFT<=1s, TPOT<=50ms)
+---------  -----------  -----------  -----------  ------------------------------
+300        86.88        414.7        25.72        100.00%
+```
+
+## Step 3 — TODO 1: compute TTFT, TPOT and goodput
+
+requests is a list of dicts with arrival, first_token and finish (times in ms) and output_tokens. For each request, TTFT = first_token - arrival, and TPOT = (finish - first_token) / (output_tokens - 1) if output_tokens > 1 else 0. Return a dict with ttft_p50, ttft_p99, tpot_p99 (nearest-rank) and goodput (fraction of requests meeting both TTFT &lt;= ttft_slo_ms and TPOT &lt;= tpot_slo_ms).
+
+Edit `request_metrics` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Use labkit.percentile. Count a request for goodput only if both conditions hold.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+import labkit
+
+
+def request_metrics(requests, ttft_slo_ms=1000, tpot_slo_ms=50):
+    ttfts, tpots, good = [], [], 0
+    for r in requests:
+        ttft = r["first_token"] - r["arrival"]
+        n = r["output_tokens"]
+        tpot = (r["finish"] - r["first_token"]) / (n - 1) if n > 1 else 0.0
+        ttfts.append(ttft)
+        tpots.append(tpot)
+        if ttft <= ttft_slo_ms and tpot <= tpot_slo_ms:
+            good += 1
+    return {
+        "ttft_p50": labkit.percentile(ttfts, 50) if ttfts else None,
+        "ttft_p99": labkit.percentile(ttfts, 99) if ttfts else None,
+        "tpot_p99": labkit.percentile(tpots, 99) if tpots else None,
+        "goodput": good / len(requests) if requests else 0.0,
+    }
+```
+
+</details>
+
+## Step 4 — TODO 2: admit requests within the KV cache budget
+
+waiting is a list of dicts with id and tokens (prompt + max output). running is a list of dicts with id and tokens. Admit waiting requests in order while len(running) + admitted &lt; max_seqs and the total tokens of running plus admitted requests stays &lt;= kv_capacity. Stop at the first request that doesn't fit (don't skip ahead). Return a dict with admitted (ids), waiting (ids left) and kv_used (tokens after admission).
+
+Edit `kv_admit` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Track used tokens and the number of running sequences as you go.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def kv_admit(waiting, running, kv_capacity, max_seqs):
+    used = sum(r["tokens"] for r in running)
+    seqs = len(running)
+    admitted, left = [], []
+    stopped = False
+    for w in waiting:
+        if not stopped and seqs < max_seqs and used + w["tokens"] <= kv_capacity:
+            admitted.append(w["id"])
+            used += w["tokens"]
+            seqs += 1
+        else:
+            stopped = True
+            left.append(w["id"])
+    return {"admitted": admitted, "waiting": left, "kv_used": used}
+```
+
+</details>
+
+## Step 5 — TODO 3: estimate decode step time from batch size
+
+Decode is mostly memory-bandwidth bound, and each extra sequence adds KV reads. Return base_ms + per_seq_ms * batch_size, which approximates TPOT for that step.
+
+Edit `decode_step_ms` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+A linear model is enough here.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def decode_step_ms(batch_size, base_ms=8.0, per_seq_ms=0.6):
+    return base_ms + per_seq_ms * batch_size
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A compares 8 and 20 requests per second. Drill B raises the share of long prompts to 40%, which fills the KV cache faster. Drill C turns KV admission control off at 20 requests per second.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: baseline 8 requests/s
+==============================
+completed  TTFT p50 ms  TTFT p99 ms  TPOT p99 ms  goodput (TTFT<=1s, TPOT<=50ms)
+---------  -----------  -----------  -----------  ------------------------------
+300        86.88        414.7        25.72        100.00%                       
+
+Drill A: overload 20 requests/s
+===============================
+completed  TTFT p50 ms  TTFT p99 ms  TPOT p99 ms  goodput (TTFT<=1s, TPOT<=50ms)
+---------  -----------  -----------  -----------  ------------------------------
+300        6022         1.258e+04    34.64        18.00%                        
+
+Drill B: 40% long prompts
+=========================
+completed  TTFT p50 ms  TTFT p99 ms  TPOT p99 ms  goodput (TTFT<=1s, TPOT<=50ms)
+---------  -----------  -----------  -----------  ------------------------------
+300        159.9        1171         21.76        97.67%                        
+
+Drill C: admission control off at 20 requests/s
+===============================================
+
+No KV admission control
+=======================
+completed  TTFT p50 ms  TTFT p99 ms  TPOT p99 ms  goodput (TTFT<=1s, TPOT<=50ms)
+---------  -----------  -----------  -----------  ------------------------------
+300        2695         8186         47.81        34.33%                        
+Without admission control the engine admits more than the KV cache holds; in a real engine this causes preemptions or out-of-memory crashes.
+Requests completed: 300
+```
+
+Answer these in your notes:
+
+1. How did TTFT p99 and goodput change under overload?
+2. Why do long prompts hurt KV capacity more than short ones?
+3. What would a real engine do when it over-admits beyond free KV blocks?
+
+## Step 7 — Optional: measure TTFT on your RTX 3090
+
+If you built [Lab 3](/labs/03-training-serving), it serves a model with vLLM and load-tests time to first token. Run its load test and compare the TTFT curve with the simulation.
+
+```bash
+cd ~/hyperscale-prep/labs/03-training-serving
+nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv
+# follow Lab 3's serving and load-test steps, then record TTFT p50 and p99
+```
+
+**Expected:** Lab 3 reports TTFT under load on your GPU. The simulation's absolute numbers won't match; compare the shape: TTFT grows as load approaches capacity.
+
+## Step 8 — Security hardening
+
+The security scenario reviews the inference service account, gateway authentication and rate limits, and prefix cache isolation across tenants.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: inference serving checks
+==================================
+component                  configuration                                        verdict
+-------------------------  ---------------------------------------------------  -------
+inference service account  GetObject on prod weights only                       ok     
+inference service account  s3:PutObject on weight buckets                       REVIEW 
+gateway                    auth and per-tenant rate limits before KV admission  ok     
+gateway                    open endpoint, no rate limit                         REVIEW 
+prefix cache               shared across tenants without tenant in cache key    REVIEW 
+
+A shared prefix cache can leak timing information across tenants; include the tenant in cache keys or isolate caches.
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints TTFT p99, TPOT p99 and goodput at five load levels, showing where goodput drops.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+requests/s  TTFT p99 ms  TPOT p99 ms  goodput
+----------  -----------  -----------  -------
+4           407.1        16.61        100.00%
+8           414.7        25.72        100.00%
+12          4241         34.72        35.67% 
+16          9163         34.81        20.00% 
+20          1.258e+04    34.64        18.00% 
+
+Example SLOs: TTFT p99 <= 1 s and TPOT p99 <= 50 ms; goodput is the share of requests meeting both.
+Watch KV cache usage and waiting requests as leading indicators. Simulation results, not measurements.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-21" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute TTFT, TPOT and goodput"}, {"id": "3", "label": "TODO 2: admit requests within the KV cache budget"}, {"id": "4", "label": "TODO 3: estimate decode step time from batch size"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why can throughput look fine while users suffer?</summary>
+
+Throughput counts tokens, including those from requests that missed TTFT or TPOT targets; goodput counts only requests within SLO.
+
+</details>
+
+<details>
+<summary>2. Why is the KV cache a capacity limit?</summary>
+
+Each active sequence occupies KV cache proportional to its tokens, so memory, not compute, often limits concurrency.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 21 — AI/ML platform: inference serving SLOs — TTFT/TPOT/goodput, continuous batching, KV cache as capacity](/lessons/21-inference-serving-slos-ttft-tpot-kvcache)
+- [Learn 21](/learn/21-inference-serving-slos-ttft-tpot-kvcache)
+- [All lesson labs](/labs/lessons)

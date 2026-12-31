@@ -1,0 +1,372 @@
+---
+title: "Lab 22 — Prefill/decode disaggregation and MoE serving: pool sizing, KV transfer and expert balance"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 22 — Prefill/decode disaggregation and MoE serving: pool sizing, KV transfer and expert balance
+
+Lesson: [Lesson 22 — AI/ML platform: prefill/decode disaggregation & MoE serving topology on the fleet](/lessons/22-prefill-decode-disagg-moe-serving) · Learn: [Learn 22](/learn/22-prefill-decode-disagg-moe-serving) · Code: [labs/lessons/22-prefill-decode-disagg-moe-serving](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/22-prefill-decode-disagg-moe-serving) · About 60-90 minutes
+
+## Goal
+
+You'll size prefill and decode pools separately, estimate KV transfer time between them, and measure expert load imbalance in a mixture-of-experts model. Then you'll see how a slow transfer or a hot expert shows up in TTFT and TPOT.
+
+Lesson 22 covers disaggregated prefill and decode and MoE serving topology. Its failures include decode starving when prefill is under-provisioned, KV transfer stalls, and expert hotspots. This lab models those effects.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**. Pool sizing uses fixed per-GPU throughput numbers, KV transfer uses a bandwidth formula, and expert loads are generated counts. It does not run disaggregated vLLM or SGLang, NIXL transfers, or real MoE routing. One RTX 3090 can't host separate prefill and decode pools for a large model.
+
+```mermaid
+flowchart LR
+  C["Requests"] --> R["Router"]
+  R --> P["Prefill pool: compute-bound, TTFT"]
+  P -->|"KV transfer over RDMA"| D["Decode pool: memory-bound, TPOT"]
+  D --> C
+  P --> E["MoE experts: balance matters"]
+```
+
+## Concepts you'll use
+
+**Prefill and decode have different bottlenecks.** Prefill is compute-heavy and drives TTFT. Decode is memory-bandwidth-heavy and drives TPOT. Separating them lets each pool scale on its own metric.
+
+**KV transfer is on the TTFT path.** After prefill, the KV cache moves to a decode worker. Slow or failed transfers add to TTFT.
+
+**MoE experts can be imbalanced.** If routing sends too many tokens to a few experts, those experts become the bottleneck and latency skews across ranks.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 22 — AI/ML platform: prefill/decode disaggregation & MoE serving topology on the fleet](/lessons/22-prefill-decode-disagg-moe-serving), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/22-prefill-decode-disagg-moe-serving
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_minimum_one (test_exercises.Todo1.test_minimum_one) ... ERROR
+test_sizes (test_exercises.Todo1.test_sizes) ... ERROR
+test_slower_link (test_exercises.Todo2.test_slower_link) ... ERROR
+test_transfer (test_exercises.Todo2.test_transfer) ... ERROR
+test_balanced (test_exercises.Todo3.test_balanced) ... ERROR
+test_hot (test_exercises.Todo3.test_hot) ... ERROR
+test_zero (test_exercises.Todo3.test_zero) ... ERROR
+Ran 7 tests in 0.002s
+FAILED (errors=7)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_minimum_one (test_exercises.Todo1.test_minimum_one) ... ok
+test_sizes (test_exercises.Todo1.test_sizes) ... ok
+test_slower_link (test_exercises.Todo2.test_slower_link) ... ok
+test_transfer (test_exercises.Todo2.test_transfer) ... ok
+test_balanced (test_exercises.Todo3.test_balanced) ... ok
+test_hot (test_exercises.Todo3.test_hot) ... ok
+test_zero (test_exercises.Todo3.test_zero) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: pool sizing for 20 requests/s, 1000 prompt tokens, 200 output tokens
+==============================================================================
+prefill GPUs: 2; decode GPUs: 2 (30% headroom)
+
+KV transfer over RDMA at 400 Gbps
+=================================
+prompt tokens  transfer ms
+-------------  -----------
+512            3.342      
+2048           7.369      
+8192           23.47      
+32768          87.9       
+
+Expert load, balanced routing
+=============================
+expert  tokens
+------  ------
+0       935   
+1       962   
+2       906   
+3       1056  
+4       1014  
+5       947   
+6       1079  
+7       930   
+imbalance (max/mean): 1.10; hot experts: none
+```
+
+## Step 3 — TODO 1: size prefill and decode pools
+
+Return a dict with prefill_gpus and decode_gpus. Prefill demand in tokens/s is rps * prefill_tokens; decode demand is rps * output_tokens. GPUs needed = ceil(demand * (1 + headroom) / throughput_per_gpu), at least 1 each.
+
+Edit `size_pools` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Use math.ceil.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+import math
+
+
+def size_pools(rps, prefill_tokens, output_tokens, prefill_tps_per_gpu, decode_tps_per_gpu, headroom=0.3):
+    p = math.ceil(rps * prefill_tokens * (1 + headroom) / prefill_tps_per_gpu)
+    d = math.ceil(rps * output_tokens * (1 + headroom) / decode_tps_per_gpu)
+    return {"prefill_gpus": max(1, p), "decode_gpus": max(1, d)}
+```
+
+</details>
+
+## Step 4 — TODO 2: estimate KV transfer time
+
+Return overhead_ms + transfer time in ms. Transfer time = bytes * 8 / (bandwidth_gbps * 1e9) * 1000, where bytes = prompt_tokens * kv_bytes_per_token.
+
+Edit `kv_transfer_ms` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Convert GB/s? Here bandwidth is in gigabits per second.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def kv_transfer_ms(prompt_tokens, kv_bytes_per_token, bandwidth_gbps, overhead_ms=2.0):
+    bits = prompt_tokens * kv_bytes_per_token * 8
+    return overhead_ms + bits / (bandwidth_gbps * 1e9) * 1000
+```
+
+</details>
+
+## Step 5 — TODO 3: measure expert load imbalance
+
+tokens_per_expert is a list of token counts. Return a dict with max, mean, imbalance (max / mean, 0 if mean is 0) and hot_experts (indices whose count is more than 1.5 times the mean).
+
+Edit `expert_balance` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Guard against an all-zero list.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def expert_balance(tokens_per_expert):
+    n = len(tokens_per_expert)
+    mean = sum(tokens_per_expert) / n if n else 0
+    mx = max(tokens_per_expert) if tokens_per_expert else 0
+    hot = [i for i, c in enumerate(tokens_per_expert) if mean and c > 1.5 * mean]
+    return {"max": mx, "mean": mean, "imbalance": mx / mean if mean else 0.0, "hot_experts": hot}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A doubles traffic and shows how many GPUs each pool needs. Drill B compares KV transfer over RDMA and TCP for several prompt lengths. Drill C creates routing skew with one hot expert.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: traffic doubles, pools unchanged
+=========================================
+load      prefill GPUs needed  decode GPUs needed
+--------  -------------------  ------------------
+20 req/s  2                    2                 
+40 req/s  3                    4                 
+Scale each pool on its own signal: prefill on queue and TTFT, decode on TPOT and KV usage.
+
+Drill B: KV transfer falls back from RDMA (400 Gbps) to TCP (25 Gbps)
+=====================================================================
+prompt tokens  RDMA ms  TCP ms  slowdown
+-------------  -------  ------  --------
+2048           7.369    87.9    11.93   
+8192           23.47    345.6   14.72   
+32768          87.9     1376    15.66   
+Transfer time is on the TTFT path, so a fallback shows up as TTFT regression after disaggregation.
+
+Drill C: routing skew creates a hot expert
+==========================================
+expert  tokens
+------  ------
+0       4200  
+1       800   
+2       700   
+3       900   
+4       850   
+5       750   
+6       900   
+7       900   
+imbalance (max/mean): 3.36; hot experts: [0]
+The hottest expert sets the step time for the whole MoE layer.
+```
+
+Answer these in your notes:
+
+1. In Drill A, which pool needed more extra GPUs, and why?
+2. In Drill B, how much did transfer slow down, and which SLI shows it?
+3. In Drill C, why does the hottest expert determine step time?
+
+## Step 7 — Security hardening
+
+The security scenario reviews per-role service accounts and network isolation between prefill, decode and training.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: disaggregated serving
+===============================
+component                      configuration                                   verdict
+-----------------------------  ----------------------------------------------  -------
+prefill service account        read-only GetObject on weights                  ok     
+decode service account         read-only GetObject on weights                  ok     
+decode service account         shared inference SA with PutObject              REVIEW 
+prefill to decode              dedicated RDMA network, default-deny elsewhere  ok     
+prefill to training namespace  open east-west                                  REVIEW 
+
+Sign and pin images for both roles, and rate-limit at the gateway before requests reach either pool.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints simulated TTFT percentiles with RDMA and TCP transfer, and decode ITL p99.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson (simulated)
+=====================================
+KV transfer path  TTFT p50 ms  TTFT p99 ms
+----------------  -----------  -----------
+RDMA              152.7        179.2      
+TCP fallback      331.5        482        
+decode ITL p99: 23.9 ms
+Example SLOs: TTFT p99 <= 1 s including transfer; ITL p99 <= 50 ms; failed KV transfers near zero.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-22" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: size prefill and decode pools"}, {"id": "3", "label": "TODO 2: estimate KV transfer time"}, {"id": "4", "label": "TODO 3: measure expert load imbalance"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why disaggregate prefill and decode?</summary>
+
+They have different bottlenecks and scaling signals, and co-location lets prefill interfere with decode.
+
+</details>
+
+<details>
+<summary>2. Why does KV transfer affect TTFT?</summary>
+
+Decode can't produce the next tokens until it has the KV cache from prefill.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 22 — AI/ML platform: prefill/decode disaggregation & MoE serving topology on the fleet](/lessons/22-prefill-decode-disagg-moe-serving)
+- [Learn 22](/learn/22-prefill-decode-disagg-moe-serving)
+- [All lesson labs](/labs/lessons)

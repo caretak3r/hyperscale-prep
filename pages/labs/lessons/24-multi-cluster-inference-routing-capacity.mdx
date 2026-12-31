@@ -1,0 +1,346 @@
+---
+title: "Lab 24 — Multi-cluster inference routing: cell admit capacity, health-aware weights and retry budgets"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 24 — Multi-cluster inference routing: cell admit capacity, health-aware weights and retry budgets
+
+Lesson: [Lesson 24 — AI/ML platform: multi-cluster inference routing & capacity planning across cells](/lessons/24-multi-cluster-inference-routing-capacity) · Learn: [Learn 24](/learn/24-multi-cluster-inference-routing-capacity) · Code: [labs/lessons/24-multi-cluster-inference-routing-capacity](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/24-multi-cluster-inference-routing-capacity) · About 60-90 minutes
+
+## Goal
+
+You'll compute how much traffic each inference cell can admit from KV seats, queue and health, turn that into routing weights, and keep retries from overwhelming a dying cell. Then you'll drain a cell and check that the remaining cells can absorb its load.
+
+Lesson 24 covers multi-cluster inference routing and capacity planning across cells. Its failures include round robin ignoring KV seats, shallow health checks, retry storms on a dying cell, and sticky decode lost during failover. This lab builds a small cell router.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of cell admit capacity and routing weights from synthetic cell metrics. It does not run llm-d, a global load balancer or multiple real clusters, and it doesn't move traffic. Your kind cluster is a single cell.
+
+```mermaid
+flowchart TB
+  C["Clients"] --> E["Edge GLB"]
+  E --> G["Regional gateway: weights by cell admit"]
+  G --> A["Cell A: KV seats, queue, health"]
+  G --> B["Cell B"]
+  G --> D["Cell C: draining"]
+  A --> M["Per-cell TTFT, goodput, KV pressure"]
+  M --> G
+```
+
+## Concepts you'll use
+
+**Route on capacity, not request count.** A cell's admit capacity is the minimum of its limiting resources: free KV seats, queue headroom and health. Round robin by request count sends traffic to cells that are already SLO-red.
+
+**Health must reflect serving, not TCP.** A cell that accepts connections can still be in brownout. Roll TTFT burn, XID errors and fabric health into the routing weight.
+
+**Retries need a budget and outlier ejection.** Retrying every failure against a dying cell multiplies its load. Eject the outlier and cap retries as a share of requests.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 24 — AI/ML platform: multi-cluster inference routing & capacity planning across cells](/lessons/24-multi-cluster-inference-routing-capacity), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/24-multi-cluster-inference-routing-capacity
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_min_resource (test_exercises.Todo1.test_min_resource) ... ERROR
+test_unhealthy (test_exercises.Todo1.test_unhealthy) ... ERROR
+test_brownout_gets_nothing (test_exercises.Todo2.test_brownout_gets_nothing) ... ERROR
+test_weights (test_exercises.Todo2.test_weights) ... ERROR
+test_plan (test_exercises.Todo3.test_plan) ... ERROR
+Ran 5 tests in 0.002s
+FAILED (errors=5)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_min_resource (test_exercises.Todo1.test_min_resource) ... ok
+test_unhealthy (test_exercises.Todo1.test_unhealthy) ... ok
+test_brownout_gets_nothing (test_exercises.Todo2.test_brownout_gets_nothing) ... ok
+test_weights (test_exercises.Todo2.test_weights) ... ok
+test_plan (test_exercises.Todo3.test_plan) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: three healthy cells
+=============================
+cell    KV seats free  queue headroom  healthy  TTFT p99 ms  admit  weight  round robin
+------  -------------  --------------  -------  -----------  -----  ------  -----------
+cell-a  120            120             8/8      300          120    48.98%  33.33%     
+cell-b  90             80              8/8      300          80     32.65%  33.33%     
+cell-c  60             120             6/8      300          45     18.37%  33.33%     
+Weights follow admit capacity, the minimum of KV seats and queue headroom scaled by healthy replicas.
+```
+
+## Step 3 — TODO 1: compute a cell's admit capacity
+
+cell has kv_seats_free, queue_headroom (requests it can still queue within SLO), healthy_replicas, total_replicas, ttft_p99_ms and fabric_ok. Capacity is min(kv_seats_free, queue_headroom) scaled by healthy_replicas / total_replicas. Return 0 if fabric_ok is False, healthy_replicas is 0, or ttft_p99_ms > 1000 (SLO brownout). Otherwise return the scaled capacity as a float, never negative.
+
+Edit `cell_admit` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Apply the zero conditions first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def cell_admit(cell):
+    if not cell.get("fabric_ok", True) or cell["healthy_replicas"] == 0 or cell["ttft_p99_ms"] > 1000:
+        return 0.0
+    base = max(0, min(cell["kv_seats_free"], cell["queue_headroom"]))
+    return base * cell["healthy_replicas"] / cell["total_replicas"]
+```
+
+</details>
+
+## Step 4 — TODO 2: turn admit capacity into routing weights
+
+cells is a list of cell dicts with name. Compute cell_admit for each. Cells named in draining get weight 0. Return a dict name -> weight, where weight is the cell's admit divided by the total admit of non-draining cells (0 if the total is 0). Also return nothing else; just the dict.
+
+Edit `route_weights` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Exclude draining cells from the total.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def route_weights(cells, draining=()):
+    admit = {c["name"]: (0.0 if c["name"] in draining else cell_admit(c)) for c in cells}
+    total = sum(admit.values())
+    return {n: (a / total if total else 0.0) for n, a in admit.items()}
+```
+
+</details>
+
+## Step 5 — TODO 3: plan a drain and bound retries
+
+Return a dict with weights (route_weights with drain in draining), remaining_admit (sum of cell_admit of non-drained cells), fits (remaining_admit >= demand), and retry_budget (floor(retry_ratio * demand)). If the drain doesn't fit, the plan should still return the weights but fits is False.
+
+Edit `failover_plan` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Use math.floor.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+import math
+
+
+def failover_plan(cells, drain, demand, retry_ratio=0.1):
+    w = route_weights(cells, draining=(drain,))
+    remaining = sum(cell_admit(c) for c in cells if c["name"] != drain)
+    return {"weights": w, "remaining_admit": remaining, "fits": remaining >= demand, "retry_budget": math.floor(retry_ratio * demand)}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A marks a cell as brownout by TTFT while it still accepts connections. Drill B drains the largest cell at two demand levels and checks whether the remaining cells fit. Drill C compares unlimited retries with a 10% retry budget.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: cell-c accepts TCP but TTFT p99 is 2.6 s
+=================================================
+cell    KV seats free  queue headroom  healthy  TTFT p99 ms  admit  weight  round robin
+------  -------------  --------------  -------  -----------  -----  ------  -----------
+cell-a  120            120             8/8      300          120    60.00%  33.33%     
+cell-b  90             80              8/8      300          80     40.00%  33.33%     
+cell-c  60             120             6/8      2600         0      0.00%   33.33%     
+A shallow health check would keep sending cell-c its round-robin share.
+
+Drill B: drain cell-a with demand 100 and with demand 150
+=========================================================
+demand 100: remaining admit 125.0, fits: True, weights: {'cell-a': '0.00%', 'cell-b': '64.00%', 'cell-c': '36.00%'}, retry budget: 10
+demand 150: remaining admit 125.0, fits: False, weights: {'cell-a': '0.00%', 'cell-b': '64.00%', 'cell-c': '36.00%'}, retry budget: 15
+If the remaining cells can't absorb the load, shed or brown out deliberately instead of overloading them.
+
+Drill C: retry storm on a dying cell
+====================================
+policy                            failed requests  retries  extra load on cells
+--------------------------------  ---------------  -------  -------------------
+unlimited retries, 2 per failure  400              800      1200               
+10% retry budget                  400              100      500                
+Eject the outlier first, then retry within budget against healthy cells.
+```
+
+Answer these in your notes:
+
+1. Why does round robin send traffic to a brownout cell?
+2. In Drill B, at which demand does the drain stop fitting, and what should the router do?
+3. Why should outlier ejection come before retries?
+
+## Step 7 — Security hardening
+
+The security scenario reviews router credentials, east-west traffic between cells, mesh trust domains and digest-pinned releases.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: multi-cell routing
+============================
+control                 configuration                           verdict
+----------------------  --------------------------------------  -------
+router service account  no weight bucket credentials            ok     
+router service account  train SA with PutObject on weights      REVIEW 
+cell to cell            default-deny, allow only gateway paths  ok     
+cell to cell            open east-west                          REVIEW 
+mesh trust              separate trust domain per cell          ok     
+mesh trust              one shared root for every cell          REVIEW 
+model release           digest pinned, readiness on digest      ok     
+model release           tag latest, traffic before hydrate      REVIEW
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario shows per-cell admit headroom and computes failover correctness during a drain.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+cell    admit headroom  share 
+------  --------------  ------
+cell-a  120             48.98%
+cell-b  80              32.65%
+cell-c  45              18.37%
+drain cell-a: intended weights {'cell-a': '0.00%', 'cell-b': '64.00%', 'cell-c': '36.00%'}
+observed traffic share still on cell-a: 4.00%; failover correctness (shifted / intended): 96.00%
+Example SLOs: 99.9% global availability; each cell TTFT <= 1 s for 99% of requests; drains finish (below 1% traffic) within 5 min.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-24" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute a cell's admit capacity"}, {"id": "3", "label": "TODO 2: turn admit capacity into routing weights"}, {"id": "4", "label": "TODO 3: plan a drain and bound retries"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What is cell admit capacity?</summary>
+
+The minimum of the cell's limiting resources, such as free KV seats and queue headroom, reduced by unhealthy replicas and zeroed when the cell is in brownout or fabric failure.
+
+</details>
+
+<details>
+<summary>2. Why avoid cross-cell KV transfer during failover?</summary>
+
+It adds latency and coupling between cells; accepting reconnects and re-prefill is usually safer.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 24 — AI/ML platform: multi-cluster inference routing & capacity planning across cells](/lessons/24-multi-cluster-inference-routing-capacity)
+- [Learn 24](/learn/24-multi-cluster-inference-routing-capacity)
+- [All lesson labs](/labs/lessons)
