@@ -1,0 +1,388 @@
+---
+title: "Lab 15 — Infrastructure as code: plan review, policy on plan JSON and stale plan protection"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 15 — Infrastructure as code: plan review, policy on plan JSON and stale plan protection
+
+Lesson: [Lesson 15 — IaC: Terraform + Atlantis at fleet scale](/lessons/15-terraform-atlantis-fleet-scale) · Learn: [Learn 15](/learn/15-terraform-atlantis-fleet-scale) · Code: [labs/lessons/15-terraform-atlantis-fleet-scale](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/15-terraform-atlantis-fleet-scale) · About 60-90 minutes
+
+## Goal
+
+You'll summarize a Terraform-style plan, write policy checks against the plan (not just the source), and decide whether a plan is safe to apply based on approvals, locks and drift. Then you'll measure plan and apply success and change lead time.
+
+Lesson 15 covers Terraform and Atlantis at fleet scale. Its failures include stale plans applied after main moved, policy that passes on source but misses a public bucket in the plan, and applies to the wrong target. This lab implements plan review and apply gates.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of Terraform plan review, policy checks and apply gates using plan data in Python. It does not run Terraform, Atlantis, OPA or Conftest, and it doesn't touch any cloud account. SRE values are illustrative.
+
+```mermaid
+flowchart LR
+  PR["Pull request"] --> P["atlantis plan"]
+  P --> J["Plan JSON"]
+  J --> POL["Policy checks on plan"]
+  POL --> R["Review and approval"]
+  R --> A["atlantis apply if plan is current"]
+  A --> ST["State"]
+```
+
+## Concepts you'll use
+
+**Review the plan, not just the code.** The plan shows what will actually change, including defaults and computed values. Policy on plan JSON catches changes that source checks miss.
+
+**Stale plans are dangerous.** If main moved after the plan, applying the old plan can undo someone else's change. Require the plan to be current.
+
+**Separate plan and apply.** Planning needs read access; applying needs scoped write access. Approvals gate the apply.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 15 — IaC: Terraform + Atlantis at fleet scale](/lessons/15-terraform-atlantis-fleet-scale), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/15-terraform-atlantis-fleet-scale
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_counts (test_exercises.Todo1.test_counts) ... ERROR
+test_public_and_open (test_exercises.Todo2.test_public_and_open) ... ERROR
+test_all_reasons (test_exercises.Todo3.test_all_reasons) ... ERROR
+test_ok (test_exercises.Todo3.test_ok) ... ERROR
+Ran 4 tests in 0.001s
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_counts (test_exercises.Todo1.test_counts) ... ok
+test_public_and_open (test_exercises.Todo2.test_public_and_open) ... ok
+test_all_reasons (test_exercises.Todo3.test_all_reasons) ... ok
+test_ok (test_exercises.Todo3.test_ok) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: plan review
+=====================
+resource                                   actions      
+-----------------------------------------  -------------
+module.gpu_pool.aws_autoscaling_group.gpu  update       
+aws_s3_bucket.weights                      update       
+module.cell.aws_instance.node[3]           delete/create
+aws_iam_role.reader                        create       
+aws_instance.old                           no-op        
+summary: create 1, update 2, delete 0, replace 1
+policy violations: none
+apply allowed: True []
+```
+
+## Step 3 — TODO 1: summarize a plan by action
+
+plan is a list of dicts with address, actions (a list such as ['create'], ['update'], ['delete'], ['delete', 'create'] for replacement, or ['no-op']) and after (dict of planned attributes). Return a dict with create, update, delete and replace counts. A replacement has both delete and create in actions. Ignore no-op.
+
+Edit `plan_summary` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Check replacement before single actions.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def plan_summary(plan):
+    out = {"create": 0, "update": 0, "delete": 0, "replace": 0}
+    for r in plan:
+        a = set(r.get("actions", []))
+        if "delete" in a and "create" in a:
+            out["replace"] += 1
+        elif "create" in a:
+            out["create"] += 1
+        elif "update" in a:
+            out["update"] += 1
+        elif "delete" in a:
+            out["delete"] += 1
+    return out
+```
+
+</details>
+
+## Step 4 — TODO 2: policy checks on plan JSON
+
+Return a sorted list of strings 'address: reason'. Reasons: public bucket if a resource of type aws_s3_bucket or google_storage_bucket sets acl to public-read or public-read-write, or public_access_prevention to inherited, or uniform_bucket_level_access to False; unencrypted if a storage resource sets encryption to none; open ingress if a security group rule allows 0.0.0.0/0 on port 22 or 3389; destructive prod change if the address starts with prod. and the actions include delete. Each resource has type, address, actions and after.
+
+Edit `policy_violations` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Skip resources whose actions are only delete for attribute checks, since they are being removed; still flag destructive prod changes.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+STORAGE = ("aws_s3_bucket", "google_storage_bucket")
+
+
+def policy_violations(plan):
+    out = []
+    for r in plan:
+        addr, after, actions = r["address"], r.get("after") or {}, set(r.get("actions", []))
+        if addr.startswith("prod.") and "delete" in actions:
+            out.append(addr + ": destructive prod change")
+        if actions == {"delete"}:
+            continue
+        if r.get("type") in STORAGE:
+            if after.get("acl") in ("public-read", "public-read-write") or after.get("public_access_prevention") == "inherited" \
+                    or after.get("uniform_bucket_level_access") is False:
+                out.append(addr + ": public bucket")
+            if after.get("encryption") == "none":
+                out.append(addr + ": unencrypted")
+        if r.get("type") in ("aws_security_group_rule", "google_compute_firewall"):
+            if "0.0.0.0/0" in (after.get("cidr_blocks") or []) and after.get("from_port") in (22, 3389):
+                out.append(addr + ": open ingress")
+    return sorted(out)
+```
+
+</details>
+
+## Step 5 — TODO 3: gate applies on approvals, locks and freshness
+
+state is a dict with approved (bool), violations (list), plan_commit, main_commit, locked_by (None or a PR id) and pr (this PR id). Return a dict with allowed and reasons (sorted). Reasons: not approved, policy violations, stale plan (plan_commit differs from main_commit), locked by another PR (locked_by is set and differs from pr).
+
+Edit `apply_allowed` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Collect all reasons, don't stop at the first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def apply_allowed(state):
+    reasons = []
+    if not state.get("approved"):
+        reasons.append("not approved")
+    if state.get("violations"):
+        reasons.append("policy violations")
+    if state.get("plan_commit") != state.get("main_commit"):
+        reasons.append("stale plan")
+    lb = state.get("locked_by")
+    if lb is not None and lb != state.get("pr"):
+        reasons.append("locked by another PR")
+    return {"allowed": not reasons, "reasons": sorted(reasons)}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A changes the weights bucket to public-read in the plan, which a source-only check could miss. Drill B tries to apply a plan after main moved. Drill C deletes a prod checkpoint bucket and opens SSH to 0.0.0.0/0.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: source check passed, plan makes the weights bucket public
+==================================================================
+resource                                   actions      
+-----------------------------------------  -------------
+module.gpu_pool.aws_autoscaling_group.gpu  update       
+aws_s3_bucket.weights                      update       
+module.cell.aws_instance.node[3]           delete/create
+aws_iam_role.reader                        create       
+aws_instance.old                           no-op        
+summary: create 1, update 2, delete 0, replace 1
+policy violations: aws_s3_bucket.weights: public bucket
+apply allowed: False ['policy violations']
+
+Drill B: main moved after the plan
+==================================
+apply allowed: False ['stale plan']
+
+Drill C: prod checkpoint bucket deleted and SSH opened to the world
+===================================================================
+resource                                   actions      
+-----------------------------------------  -------------
+module.gpu_pool.aws_autoscaling_group.gpu  update       
+aws_s3_bucket.weights                      update       
+module.cell.aws_instance.node[3]           delete/create
+aws_iam_role.reader                        create       
+aws_instance.old                           no-op        
+prod.google_storage_bucket.checkpoints     delete       
+aws_security_group_rule.ssh                create       
+summary: create 2, update 2, delete 1, replace 1
+policy violations: aws_security_group_rule.ssh: open ingress; prod.google_storage_bucket.checkpoints: destructive prod change
+```
+
+Answer these in your notes:
+
+1. Why check policy on plan JSON instead of only on the source?
+2. In Drill B, what could a stale plan undo?
+3. Which Drill C change is destructive, and how should it be gated?
+
+## Step 7 — Security hardening
+
+The security scenario reviews automation identities and flags an Atlantis runner with AdministratorAccess and laptop applies with long-lived keys.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: automation identities
+===============================
+identity         permissions                                           verdict
+---------------  ----------------------------------------------------  -------
+atlantis-plan    state read, Describe/List                             ok     
+atlantis-apply   scoped Create/Update/Delete on allow-listed services  ok     
+atlantis-runner  AdministratorAccess                                   REVIEW 
+developer        apply from laptop with long-lived keys                REVIEW 
+
+Also: allow-list repositories, verify webhook secrets, pin providers, and keep secrets out of .tf and tfvars files.
+Don't let a PR redefine workflow run steps that could exfiltrate credentials.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints illustrative plan/apply success, change lead time, change failure rate and drift.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson (illustrative values)
+===============================================
+change  applied cleanly  lead time hours  after   
+------  ---------------  ---------------  --------
+pr-40   yes              3.5              -       
+pr-41   yes              6                -       
+pr-42   no               2                -       
+pr-43   yes              26               rollback
+pr-44   yes              4.5              -       
+
+plan/apply success: 80.00%
+change lead time p50 4.5 h, p95 26.0 h
+change failure rate: 20.00%
+drift: 2 of 30 stacks have a non-empty scheduled plan
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-15" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: summarize a plan by action"}, {"id": "3", "label": "TODO 2: policy checks on plan JSON"}, {"id": "4", "label": "TODO 3: gate applies on approvals, locks and freshness"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What makes a plan stale?</summary>
+
+The target branch moved after the plan was created, so the plan no longer reflects current state and configuration.
+
+</details>
+
+<details>
+<summary>2. Why separate plan and apply identities?</summary>
+
+Planning only needs read access; limiting write access to apply reduces the blast radius of a compromised plan step.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 15 — IaC: Terraform + Atlantis at fleet scale](/lessons/15-terraform-atlantis-fleet-scale)
+- [Learn 15](/learn/15-terraform-atlantis-fleet-scale)
+- [All lesson labs](/labs/lessons)

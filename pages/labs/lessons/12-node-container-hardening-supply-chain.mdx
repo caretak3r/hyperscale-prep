@@ -1,0 +1,385 @@
+---
+title: "Lab 12 — Supply-chain provenance: digest pinning, signature verification and container hardening"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 12 — Supply-chain provenance: digest pinning, signature verification and container hardening
+
+Lesson: [Lesson 12 — Node/container hardening & supply-chain provenance (images, SBOM, signing)](/lessons/12-node-container-hardening-supply-chain) · Learn: [Learn 12](/learn/12-node-container-hardening-supply-chain) · Code: [labs/lessons/12-node-container-hardening-supply-chain](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/12-node-container-hardening-supply-chain) · About 60-90 minutes
+
+## Goal
+
+You'll pin images by digest, verify image signatures with a local signing key, check container hardening settings, and see how a moved tag or a missing signature gets through weak admission. Then you'll measure pull failures and patch latency.
+
+Lesson 12 covers node and container hardening and supply-chain provenance: images, SBOMs and signing. Its failures include signature verification failing after a tag moved, deploys that work with a tag but fail with a digest, and privileged debug pods. This lab builds a small signing and admission pipeline.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**. Signatures are HMAC-SHA256 with a shared key, standing in for cosign signatures, which use asymmetric keys or keyless OIDC and a transparency log. It does not run a registry, pull images, generate SBOMs or check nodes against CIS benchmarks. SRE values are illustrative.
+
+```mermaid
+flowchart LR
+  CI["CI builds image"] --> REG["Registry: image by digest"]
+  CI --> SIG["Sign digest with release key"]
+  SIG --> REG
+  REG --> ADM["Admission: digest pinned and signature verified"]
+  ADM --> POD["Hardened container"]
+```
+
+## Concepts you'll use
+
+**Tags move, digests don't.** A tag like v1 can point at a different image tomorrow. Deploy by digest so the image you verified is the image you run.
+
+**Signatures bind content to a signer.** A signature covers the digest. Admission verifies it against trusted keys before the pod starts.
+
+**Hardening defaults.** seccomp RuntimeDefault, dropped capabilities, read-only root filesystem and non-root users reduce the damage if a container is compromised.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 12 — Node/container hardening & supply-chain provenance (images, SBOM, signing)](/lessons/12-node-container-hardening-supply-chain), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/12-node-container-hardening-supply-chain
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_pinned (test_exercises.Todo1.test_pinned) ... ERROR
+test_tag_not_allowed (test_exercises.Todo1.test_tag_not_allowed) ... ERROR
+test_unknown_digest (test_exercises.Todo1.test_unknown_digest) ... ERROR
+test_untrusted (test_exercises.Todo2.test_untrusted) ... ERROR
+test_valid (test_exercises.Todo2.test_valid) ... ERROR
+test_wrong_digest (test_exercises.Todo2.test_wrong_digest) ... ERROR
+test_default (test_exercises.Todo3.test_default) ... ERROR
+test_hardened (test_exercises.Todo3.test_hardened) ... ERROR
+Ran 8 tests in 0.006s
+FAILED (errors=8)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_pinned (test_exercises.Todo1.test_pinned) ... ok
+test_tag_not_allowed (test_exercises.Todo1.test_tag_not_allowed) ... ok
+test_unknown_digest (test_exercises.Todo1.test_unknown_digest) ... ok
+test_untrusted (test_exercises.Todo2.test_untrusted) ... ok
+test_valid (test_exercises.Todo2.test_valid) ... ok
+test_wrong_digest (test_exercises.Todo2.test_wrong_digest) ... ok
+test_default (test_exercises.Todo3.test_default) ... ok
+test_hardened (test_exercises.Todo3.test_hardened) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.001s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: admission by digest and signature
+===========================================
+image ref                      digest      pinned  verified by  admission
+-----------------------------  ----------  ------  -----------  ---------
+registry.local/api@sha256:aaa  sha256:aaa  yes     release      admit    
+registry.local/api@sha256:bbb  sha256:bbb  yes     release      admit    
+registry.local/api:v1          sha256:aaa  no      release      REJECT   
+
+The tag reference resolves to a signed digest but is rejected because tags can move.
+```
+
+## Step 3 — TODO 1: require digest-pinned images
+
+ref is an image reference like registry.local/api:v1 or registry.local/api@sha256:abc. registry maps 'name:tag' to a digest. Return a dict with digest (the resolved digest or None), pinned (True if the ref uses @sha256:), and allowed (True only if pinned and the digest exists as a value in registry). If the ref uses a tag, resolve the digest from registry for information but allowed is False.
+
+Edit `resolve_image` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Split on @sha256: first. For tags, look up the full 'name:tag' key.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def resolve_image(ref, registry):
+    known = set(registry.values())
+    if "@sha256:" in ref:
+        digest = "sha256:" + ref.split("@sha256:", 1)[1]
+        return {"digest": digest, "pinned": True, "allowed": digest in known}
+    digest = registry.get(ref)
+    if digest is None and ":" not in ref.rsplit("/", 1)[-1]:
+        digest = registry.get(ref + ":latest")
+    return {"digest": digest, "pinned": False, "allowed": False}
+```
+
+</details>
+
+## Step 4 — TODO 2: verify an image signature
+
+Signatures here are HMAC-SHA256 hex digests of the image digest string, keyed by a signer key. trusted_keys maps key names to key bytes. Return the name of the trusted key that verifies the signature, or None. Use hmac.compare_digest for the comparison.
+
+Edit `verify_signature` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+For each trusted key compute hmac.new(key, digest.encode(), hashlib.sha256).hexdigest() and compare.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def verify_signature(digest, signature, trusted_keys):
+    if not signature:
+        return None
+    for name, key in trusted_keys.items():
+        expected = hmac.new(key, digest.encode(), hashlib.sha256).hexdigest()
+        if hmac.compare_digest(expected, signature):
+            return name
+    return None
+```
+
+</details>
+
+## Step 5 — TODO 3: check container hardening settings
+
+container has privileged, runAsNonRoot, readOnlyRootFilesystem, allowPrivilegeEscalation, seccompProfile and capabilities_drop. Return a sorted list of findings among: privileged, root user, writable root filesystem, privilege escalation allowed, seccomp not set, capabilities not dropped. Missing booleans default to the insecure value, except privileged which defaults to False.
+
+Edit `hardening_findings` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+capabilities not dropped means ALL is not in capabilities_drop.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def hardening_findings(container):
+    f = []
+    if container.get("privileged", False):
+        f.append("privileged")
+    if not container.get("runAsNonRoot", False):
+        f.append("root user")
+    if not container.get("readOnlyRootFilesystem", False):
+        f.append("writable root filesystem")
+    if container.get("allowPrivilegeEscalation", True):
+        f.append("privilege escalation allowed")
+    if container.get("seccompProfile") not in ("RuntimeDefault", "Localhost"):
+        f.append("seccomp not set")
+    if "ALL" not in [c.upper() for c in container.get("capabilities_drop", [])]:
+        f.append("capabilities not dropped")
+    return sorted(f)
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A moves tag v1 to a malicious image signed by an attacker key, and compares tag deploys with digest-pinned deploys. Drill B shows a mirror that copied images but not signatures. Drill C compares hardening findings for a hardened, a default and a privileged debug container.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: before the tag moves
+=============================
+image ref                      digest      pinned  verified by  admission
+-----------------------------  ----------  ------  -----------  ---------
+registry.local/api:v1          sha256:aaa  no      release      REJECT   
+registry.local/api@sha256:aaa  sha256:aaa  yes     release      admit    
+
+Drill A: attacker moves tag v1 to a malicious image
+===================================================
+image ref                      digest       pinned  verified by  admission
+-----------------------------  -----------  ------  -----------  ---------
+registry.local/api:v1          sha256:evil  no      -            REJECT   
+registry.local/api@sha256:aaa  sha256:aaa   yes     release      admit    
+
+The digest-pinned deploy still runs sha256:aaa. A tag deploy would now pull sha256:evil, which is signed by an untrusted key.
+
+Drill B: mirror copied images but not signatures
+================================================
+
+Mirror without signatures
+=========================
+image ref                    digest      pinned  verified by  admission
+---------------------------  ----------  ------  -----------  ---------
+mirror.local/api@sha256:bbb  sha256:bbb  yes     -            REJECT   
+Mirror signatures and referrers along with images.
+
+Drill C: container hardening
+============================
+container  findings                                                                                                                
+---------  ------------------------------------------------------------------------------------------------------------------------
+hardened   -                                                                                                                       
+default    capabilities not dropped; privilege escalation allowed; root user; seccomp not set; writable root filesystem            
+debug      capabilities not dropped; privilege escalation allowed; privileged; root user; seccomp not set; writable root filesystem
+```
+
+Answer these in your notes:
+
+1. In Drill A, which deploys were affected by the moved tag?
+2. Why did the attacker-signed image fail verification?
+3. In Drill B, what must a mirror copy besides image layers?
+
+## Step 7 — Security hardening
+
+The security scenario lists provenance admission rules and checks a :latest reference and an image signed by an untrusted key.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: provenance admission rules
+====================================
+rule                                           policy  
+---------------------------------------------  --------
+deploy only by digest                          required
+verify signature against trusted release keys  required
+mirror signatures with images                  required
+allow :latest in prod                          deny    
+privileged debug pods in app namespaces        deny    
+
+Unsigned-by-trusted-key and latest
+==================================
+image ref                      digest      pinned  verified by  admission
+-----------------------------  ----------  ------  -----------  ---------
+registry.local/api:latest      sha256:ccc  no      -            REJECT   
+registry.local/api@sha256:ccc  sha256:ccc  yes     -            REJECT   
+
+Prefer workload identity for registry pulls over long-lived imagePullSecrets, and keep registries private.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario lists the lesson's SLIs with illustrative values and example targets: pull duration and failures, signature verification latency, patch latency and mirror availability.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson (illustrative values)
+===============================================
+SLI                                              value   example target
+-----------------------------------------------  ------  --------------
+image pull duration p95                          6.2 s   < 30 s        
+pull failures                                    0.3%    < 1%          
+signature verification p99 at admission          85 ms   < 100 ms      
+patch latency for critical CVEs (90% of images)  5 days  < 7 days      
+mirror pull success                              99.97%  > 99.9%       
+
+admission check for signed digest: admit
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-12" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: require digest-pinned images"}, {"id": "3", "label": "TODO 2: verify an image signature"}, {"id": "4", "label": "TODO 3: check container hardening settings"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why deploy by digest instead of tag?</summary>
+
+Tags can be moved to different content; a digest identifies exact content.
+
+</details>
+
+<details>
+<summary>2. What does a signature prove?</summary>
+
+That a trusted signer signed this exact digest.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 12 — Node/container hardening & supply-chain provenance (images, SBOM, signing)](/lessons/12-node-container-hardening-supply-chain)
+- [Learn 12](/learn/12-node-container-hardening-supply-chain)
+- [All lesson labs](/labs/lessons)

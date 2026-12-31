@@ -1,0 +1,388 @@
+---
+title: "Lab 14 — Securing inference and training deployments: admission checks, GPU pool isolation and egress"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 14 — Securing inference and training deployments: admission checks, GPU pool isolation and egress
+
+Lesson: [Lesson 14 — AI/ML security: securing inference/training deployments (admission, network policy, secrets, GPU isolation)](/lessons/14-ml-inference-training-deploy-hardening) · Learn: [Learn 14](/learn/14-ml-inference-training-deploy-hardening) · Code: [labs/lessons/14-ml-inference-training-deploy-hardening](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/14-ml-inference-training-deploy-hardening) · About 60-90 minutes
+
+## Goal
+
+You'll write an admission check for model workloads, decide whether a pod landed on the right GPU pool, and evaluate egress rules for serving pods, then measure admission denials and GPU pool isolation.
+
+Lesson 14 covers securing inference and training deployments with admission, network policy, secrets and GPU pool isolation. Its failures include training jobs scheduled on serving GPU nodes, inference pulling from public model hubs at runtime, and policy that matches Pods but misses Job templates. This lab implements those checks.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of admission decisions, GPU pool placement and egress rules. It does not run an admission webhook, a scheduler or a network policy engine, and it doesn't use the GPU. SRE values for secret sync are illustrative.
+
+```mermaid
+flowchart LR
+  D["Deployment, Job or CronJob"] --> A["Admission: signed image, pinned model, restricted security"]
+  A --> S["Scheduler: pool taints and selectors"]
+  S --> GS["Serving GPU pool"]
+  S --> GT["Training GPU pool"]
+  GS --> E["Egress policy: private weights store only"]
+```
+
+## Concepts you'll use
+
+**Admission checks the pod template.** Policy must apply to the pod spec wherever it is defined, including Job and CronJob templates, or workloads can bypass it.
+
+**GPU pool isolation.** Serving and training GPU pools are separated with taints and node selectors. A training pod on a serving node breaks isolation.
+
+**Egress control for serving.** Serving pods should reach only the private weights store and approved services, never public model hubs at runtime.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 14 — AI/ML security: securing inference/training deployments (admission, network policy, secrets, GPU isolation)](/lessons/14-ml-inference-training-deploy-hardening), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/14-ml-inference-training-deploy-hardening
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_cronjob_checked (test_exercises.Todo1.test_cronjob_checked) ... ERROR
+test_good (test_exercises.Todo1.test_good) ... ERROR
+test_security (test_exercises.Todo1.test_security) ... ERROR
+test_missing_selector (test_exercises.Todo2.test_missing_selector) ... ERROR
+test_ok (test_exercises.Todo2.test_ok) ... ERROR
+test_train_on_serve_with_toleration (test_exercises.Todo2.test_train_on_serve_with_toleration) ... ERROR
+test_wrong_pool (test_exercises.Todo2.test_wrong_pool) ... ERROR
+test_rules (test_exercises.Todo3.test_rules) ... ERROR
+Ran 8 tests in 0.002s
+FAILED (errors=8)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_cronjob_checked (test_exercises.Todo1.test_cronjob_checked) ... ok
+test_good (test_exercises.Todo1.test_good) ... ok
+test_security (test_exercises.Todo1.test_security) ... ok
+test_missing_selector (test_exercises.Todo2.test_missing_selector) ... ok
+test_ok (test_exercises.Todo2.test_ok) ... ok
+test_train_on_serve_with_toleration (test_exercises.Todo2.test_train_on_serve_with_toleration) ... ok
+test_wrong_pool (test_exercises.Todo2.test_wrong_pool) ... ok
+test_rules (test_exercises.Todo3.test_rules) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: admission
+===================
+kind        namespace       admission
+----------  --------------  ---------
+Deployment  model-serving   admit    
+Job         model-training  admit    
+
+Baseline: GPU pools
+===================
+pod        workload  node         pool ok
+---------  --------  -----------  -------
+serve-api  serve     gpu-serve-1  yes    
+train-job  train     gpu-train-1  yes    
+
+Baseline: egress from serving pods
+==================================
+destination       egress
+----------------  ------
+weights.internal  ALLOW 
+metrics.internal  ALLOW 
+huggingface.co    DENY  
+example.com       DENY
+```
+
+## Step 3 — TODO 1: admission checks for model workloads
+
+workload is a dict with kind (Deployment, Job, CronJob or Pod), namespace, image, image_signed, model_ref, model_signed, privileged, host_path and run_as_non_root. Return a sorted list of denial reasons: unsigned image, model not pinned (model_ref does not contain @sha256:), unsigned model, privileged, hostPath, not runAsNonRoot. Apply the checks to every kind, including Job and CronJob. An empty list means admit.
+
+Edit `admit_workload` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+model_ref may be None; treat that as not pinned and unsigned.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def admit_workload(workload):
+    reasons = []
+    if not workload.get("image_signed"):
+        reasons.append("unsigned image")
+    ref = workload.get("model_ref") or ""
+    if "@sha256:" not in ref:
+        reasons.append("model not pinned")
+    if not workload.get("model_signed"):
+        reasons.append("unsigned model")
+    if workload.get("privileged"):
+        reasons.append("privileged")
+    if workload.get("host_path"):
+        reasons.append("hostPath")
+    if not workload.get("run_as_non_root"):
+        reasons.append("not runAsNonRoot")
+    return sorted(reasons)
+```
+
+</details>
+
+## Step 4 — TODO 2: check GPU pool isolation
+
+pod has workload (serve or train) and node_selector (a dict). node has labels (dict) and taints (list of strings like workload=serve:NoSchedule). Return True only if the node label pool equals the pod's workload, the pod's node_selector includes pool equal to its workload, and every NoSchedule taint on the node is tolerated by the pod (pod tolerations list contains the taint string).
+
+Edit `pool_ok` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+A pod without the right selector could land anywhere. Check taints even if labels match.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def pool_ok(pod, node):
+    want = pod["workload"]
+    if node.get("labels", {}).get("pool") != want:
+        return False
+    if pod.get("node_selector", {}).get("pool") != want:
+        return False
+    tol = set(pod.get("tolerations", []))
+    for t in node.get("taints", []):
+        if t.endswith(":NoSchedule") and t not in tol:
+            return False
+    return True
+```
+
+</details>
+
+## Step 5 — TODO 3: evaluate serving egress rules
+
+destination is a hostname. rules is a list of dicts with host (exact hostname or a suffix pattern starting with *.) and action (allow or deny). The first matching rule decides. If no rule matches, return DENY. Return ALLOW or DENY.
+
+Edit `egress_allowed` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+A pattern *.example.com matches sub.example.com but not example.com.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def egress_allowed(destination, rules):
+    for r in rules:
+        h = r["host"]
+        if h.startswith("*."):
+            match = destination.endswith(h[1:])
+        else:
+            match = destination == h
+        if match:
+            return "ALLOW" if r["action"] == "allow" else "DENY"
+    return "DENY"
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A submits a CronJob with a mutable, unsigned model reference and a privileged Job, which bypass policy that only matches Pods. Drill B places a training job on a serving GPU node because it lacks the right selector but tolerates the serving taint. Drill C checks egress to public model hubs.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: policy that only matched Pods and Deployments
+======================================================
+kind     your admission result           
+-------  --------------------------------
+CronJob  model not pinned; unsigned model
+Job      privileged                      
+If your TODO 1 skips Job or CronJob, these slip through. Check every kind.
+
+Drill B: training job schedules on serving GPU nodes
+====================================================
+pod        workload  node         pool ok
+---------  --------  -----------  -------
+train-job  train     gpu-serve-1  no     
+serve-api  serve     gpu-serve-1  yes    
+
+Drill C: serving pod pulls from a public model hub at runtime
+=============================================================
+destination             egress
+----------------------  ------
+weights.internal        ALLOW 
+huggingface.co          DENY  
+cdn-lfs.huggingface.co  DENY  
+
+Promote models into a private store instead of pulling from public hubs at runtime.
+```
+
+Answer these in your notes:
+
+1. Which workload kinds must admission check to avoid Drill A?
+2. In Drill B, why did the training job land on a serving node?
+3. Why should serving pods never pull from public hubs at runtime?
+
+## Step 7 — Security hardening
+
+The security scenario checks layered controls using your TODO functions: signed and pinned artifacts, no privileged pods, pool isolation, and default-deny egress.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: layered controls
+==========================
+control                                  result
+---------------------------------------  ------
+signed images and signed, pinned models  pass  
+no privileged or hostPath                pass  
+serving pods only on serving pool        pass  
+public model hubs denied                 pass  
+unknown destinations denied by default   pass  
+
+Also: default-deny NetworkPolicy between training and serving namespaces, secrets from an external secrets store, and no public LoadBalancer without auth.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario counts admission denials by reason, pods outside their GPU pool, and notes secret sync health.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+workloads: 6; admitted: 3
+denial reason     count
+----------------  -----
+model not pinned  1    
+privileged        1    
+unsigned image    1    
+
+GPU pool isolation: 1 of 4 pods outside their pool
+secret sync: 1 ExternalSecret failing (illustrative); it later shows up as pods failing to start.
+Example SLOs: serving pods outside their pool: zero; egress denies toward the weights endpoint: zero.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-14" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: admission checks for model workloads"}, {"id": "3", "label": "TODO 2: check GPU pool isolation"}, {"id": "4", "label": "TODO 3: evaluate serving egress rules"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why must admission check Job and CronJob templates?</summary>
+
+Otherwise workloads defined through those controllers can bypass pod-level policy.
+
+</details>
+
+<details>
+<summary>2. How do taints and selectors isolate GPU pools?</summary>
+
+Taints repel pods without matching tolerations, and selectors keep pods on nodes with the right pool label.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 14 — AI/ML security: securing inference/training deployments (admission, network policy, secrets, GPU isolation)](/lessons/14-ml-inference-training-deploy-hardening)
+- [Learn 14](/learn/14-ml-inference-training-deploy-hardening)
+- [All lesson labs](/labs/lessons)
