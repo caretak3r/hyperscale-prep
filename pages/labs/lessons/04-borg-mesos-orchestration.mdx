@@ -1,0 +1,446 @@
+---
+title: "Lab 04 — Orchestration patterns: priority bands, preemption and gang scheduling"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 04 — Orchestration patterns: priority bands, preemption and gang scheduling
+
+Lesson: [Lesson 4 — Borg/Mesos-like orchestration patterns](/lessons/04-borg-mesos-orchestration) · Learn: [Learn 04](/learn/04-borg-mesos-orchestration) · Code: [labs/lessons/04-borg-mesos-orchestration](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/04-borg-mesos-orchestration) · About 60-90 minutes
+
+## Goal
+
+You'll write a small scheduler that places pods by priority band, preempts lower-priority pods when needed, schedules gangs all-or-nothing, and classifies pending pods by queue, then measure scheduling latency per band.
+
+Lesson 4 explains Borg and Mesos ideas that Kubernetes inherited: priority bands, preemption, and all-or-nothing placement for tightly coupled jobs. Its SRE section tracks scheduling latency per band, pending pods by queue, preemption victims and gang scheduling. This lab builds those mechanisms in miniature.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of scheduling decisions on CPU units. It does not reproduce kube-scheduler plugins, real timing, GPU topology, Kueue or Volcano gang admission, or multi-scheduler setups. The optional kind step shows real PriorityClass objects and scheduler metrics on an idle cluster.
+
+```mermaid
+flowchart LR
+  P["Pods with priority bands"] --> Q["Scheduling queues: active, backoff, unschedulable, gated"]
+  Q --> S["Scheduler: filter, score, preempt"]
+  G["Gang: all workers or none"] --> S
+  S --> N["Nodes with free capacity"]
+```
+
+## Concepts you'll use
+
+**Priority bands.** Production work outranks batch and best-effort work. When the cluster is full, the scheduler can preempt lower bands to place higher ones, but prod pods should almost never be victims.
+
+**Gang scheduling.** A distributed training job needs all of its workers at once. Placing half of them wastes GPUs and can deadlock with another half-placed job.
+
+**Pending queues.** Pods wait in different queues: active (ready to try), backoff (recently failed), unschedulable (no fit) and gated (waiting for a gate such as a gang or quota). The queue tells you why.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 4 — Borg/Mesos-like orchestration patterns](/lessons/04-borg-mesos-orchestration), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/04-borg-mesos-orchestration
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_batch_cannot_preempt_prod (test_exercises.Todo1.test_batch_cannot_preempt_prod) ... ERROR
+test_best_effort_never_preempts (test_exercises.Todo1.test_best_effort_never_preempts) ... ERROR
+test_fits_most_free (test_exercises.Todo1.test_fits_most_free) ... ERROR
+test_prod_preempts_best_effort (test_exercises.Todo1.test_prod_preempts_best_effort) ... ERROR
+test_gang_does_not_partially_place (test_exercises.Todo2.test_gang_does_not_partially_place) ... ERROR
+test_gang_fits (test_exercises.Todo2.test_gang_fits) ... ERROR
+test_queues (test_exercises.Todo3.test_queues) ... ERROR
+Ran 7 tests in 0.002s
+FAILED (errors=7)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_batch_cannot_preempt_prod (test_exercises.Todo1.test_batch_cannot_preempt_prod) ... ok
+test_best_effort_never_preempts (test_exercises.Todo1.test_best_effort_never_preempts) ... ok
+test_fits_most_free (test_exercises.Todo1.test_fits_most_free) ... ok
+test_prod_preempts_best_effort (test_exercises.Todo1.test_prod_preempts_best_effort) ... ok
+test_gang_does_not_partially_place (test_exercises.Todo2.test_gang_does_not_partially_place) ... ok
+test_gang_fits (test_exercises.Todo2.test_gang_fits) ... ok
+test_queues (test_exercises.Todo3.test_queues) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: cluster before scheduling
+===================================
+node    cpu used  cpu by band                   
+------  --------  ------------------------------
+node-1  10/16     batch:4, prod:6               
+node-2  10/16     best-effort:8, prod:2         
+node-3  10/16     batch:6, prod:4               
+node-4  10/16     best-effort:4, prod:6         
+node-5  12/16     batch:6, best-effort:2, prod:4
+node-6  12/16     batch:4, best-effort:4, prod:4
+
+Placements
+==========
+pod        band         cpu  node    victims  pending
+---------  -----------  ---  ------  -------  -------
+batch-new  batch        4    node-4  -        no     
+prod-new   prod         2    node-3  -        no     
+be-new     best-effort  2    node-2  -        no     
+
+Cluster after scheduling
+========================
+node    cpu used  cpu by band                   
+------  --------  ------------------------------
+node-1  10/16     batch:4, prod:6               
+node-2  12/16     best-effort:10, prod:2        
+node-3  12/16     batch:6, prod:6               
+node-4  14/16     batch:4, best-effort:4, prod:6
+node-5  12/16     batch:6, best-effort:2, prod:4
+node-6  12/16     batch:4, best-effort:4, prod:4
+```
+
+## Step 3 — TODO 1: place a pod, preempting lower bands if needed
+
+Place pod (with cpu and band, where band is prod, batch or best-effort) on the node with the most free CPU that fits it. If none fits, and the pod is prod or batch, preempt: choose the node where removing lower-band pods frees enough CPU, preferring the node that needs the fewest victims; remove the lowest band first, then largest pods. best-effort pods never preempt. Return a dict with node (name or None), victims (list of pod names) and pending (True if not placed). nodes is a list of dicts with name, cpu and pods (list of dicts with name, cpu and band). Update the chosen node in place.
+
+Edit `schedule` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Band order: prod > batch > best-effort. A pod may only preempt pods of a strictly lower band. Try fitting without preemption first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+BANDS = {"prod": 3, "batch": 2, "best-effort": 1}
+
+
+def free(node):
+    return node["cpu"] - sum(p["cpu"] for p in node["pods"])
+
+
+def schedule(pod, nodes):
+    fits = [n for n in nodes if free(n) >= pod["cpu"]]
+    if fits:
+        node = max(fits, key=lambda n: (free(n), n["name"]))
+        node["pods"].append(dict(pod))
+        return {"node": node["name"], "victims": [], "pending": False}
+    if pod["band"] == "best-effort":
+        return {"node": None, "victims": [], "pending": True}
+    best = None
+    for n in nodes:
+        lower = sorted([p for p in n["pods"] if BANDS[p["band"]] < BANDS[pod["band"]]],
+                       key=lambda p: (BANDS[p["band"]], -p["cpu"]))
+        freed, victims = free(n), []
+        for p in lower:
+            if freed >= pod["cpu"]:
+                break
+            freed += p["cpu"]
+            victims.append(p["name"])
+        if freed >= pod["cpu"]:
+            key = (len(victims), n["name"])
+            if best is None or key < best[0]:
+                best = (key, n, victims)
+    if best is None:
+        return {"node": None, "victims": [], "pending": True}
+    _, node, victims = best
+    node["pods"] = [p for p in node["pods"] if p["name"] not in victims]
+    node["pods"].append(dict(pod))
+    return {"node": node["name"], "victims": victims, "pending": False}
+```
+
+</details>
+
+## Step 4 — TODO 2: schedule a gang all-or-nothing
+
+gang is a dict with name, workers and cpu_each. Place all workers, each on a node with enough free CPU for cpu_each, or place none. Return a dict with placed (True or False) and assignments (list of node names, one per worker). Update nodes in place only if the whole gang fits.
+
+Edit `gang_schedule` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Simulate placement on a copy or track tentative free capacity. Only commit if every worker fits.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def gang_schedule(gang, nodes):
+    tentative = {n["name"]: n["cpu"] - sum(p["cpu"] for p in n["pods"]) for n in nodes}
+    assignments = []
+    for w in range(gang["workers"]):
+        candidates = [name for name, f in tentative.items() if f >= gang["cpu_each"]]
+        if not candidates:
+            return {"placed": False, "assignments": []}
+        pick = max(candidates, key=lambda name: (tentative[name], name))
+        tentative[pick] -= gang["cpu_each"]
+        assignments.append(pick)
+    by_name = {n["name"]: n for n in nodes}
+    for w, name in enumerate(assignments):
+        by_name[name]["pods"].append({"name": "%s-%d" % (gang["name"], w), "cpu": gang["cpu_each"], "band": "batch"})
+    return {"placed": True, "assignments": assignments}
+```
+
+</details>
+
+## Step 5 — TODO 3: classify pending pods by queue
+
+Return the queue a pending pod belongs to: gated if pod gated is True, backoff if it failed its last attempt less than 10 seconds ago (seconds_since_failure below 10), unschedulable if no node can fit it even after preemption (fits_somewhere is False), otherwise active.
+
+Edit `pending_queue` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Check in the order gated, backoff, unschedulable, active.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def pending_queue(pod):
+    if pod.get("gated"):
+        return "gated"
+    s = pod.get("seconds_since_failure")
+    if s is not None and s < 10:
+        return "backoff"
+    if not pod.get("fits_somewhere", True):
+        return "unschedulable"
+    return "active"
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A fills the cluster and submits prod, batch and best-effort pods; only higher bands should preempt, and prod pods should not be victims. Drill B submits two gangs that together need more capacity than exists; the second must stay unplaced without holding partial capacity. Drill C classifies pending pods by queue.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: full cluster
+=====================
+node    cpu used  cpu by band                   
+------  --------  ------------------------------
+node-1  16/16     batch:4, best-effort:4, prod:8
+node-2  14/16     batch:6, best-effort:4, prod:4
+node-3  16/16     batch:2, prod:14              
+node-4  14/16     batch:4, best-effort:10       
+node-5  14/16     batch:4, best-effort:10       
+node-6  16/16     batch:4, best-effort:4, prod:8
+pod          band         node    victims  pending
+-----------  -----------  ------  -------  -------
+prod-urgent  prod         node-1  be-1-5   no     
+batch-late   batch        node-2  be-2-0   no     
+be-late      best-effort  node-5  -        no     
+
+preemption victims: 2; prod victims: 0
+
+Drill B: two gangs compete for 5 free slots of 4 CPU
+====================================================
+train-a: placed=yes assignments=g2, g1, g3
+train-b: placed=no assignments=-
+
+After gang attempts
+===================
+node  cpu used  cpu by band    
+----  --------  ---------------
+g1    4/8       batch:4        
+g2    4/8       batch:4        
+g3    8/8       batch:4, prod:4
+
+With all-or-nothing placement, the gang that doesn't fit waits as a whole instead of holding partial capacity.
+
+Drill C: pending pods by queue
+==============================
+pod  queue        
+---  -------------
+p1   gated        
+p2   backoff      
+p3   unschedulable
+p4   active
+```
+
+Answer these in your notes:
+
+1. Which pods were preempted in Drill A, and were any of them prod?
+2. In Drill B, what would happen if the scheduler placed gangs partially?
+3. Which pending queue points at a capacity problem rather than a transient failure?
+
+## Step 7 — Optional: priority and preemption on your kind cluster
+
+```bash
+kubectl --context kind-hyperscale-labs get priorityclass
+kubectl --context kind-hyperscale-labs create priorityclass lab04-low --value=100 --preemption-policy=Never
+kubectl --context kind-hyperscale-labs create priorityclass lab04-high --value=100000
+kubectl --context kind-hyperscale-labs get priorityclass lab04-low lab04-high
+kubectl --context kind-hyperscale-labs get --raw /metrics | grep -E '^scheduler_(preemption_attempts_total|pending_pods)' | head
+```
+
+**Expected:** the default priority classes plus your two. The scheduler metrics show pending pods by queue and preemption attempts. Clean up with kubectl --context kind-hyperscale-labs delete priorityclass lab04-low lab04-high.
+
+## Step 8 — Security hardening
+
+The security scenario lists who may use which PriorityClass. One subject can create prod-priority pods without a quota, which lets it preempt other tenants. Find it and describe the RBAC and quota fix.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: PriorityClass access
+==============================
+subject             allowed priority classes  resource quota  verdict
+------------------  ------------------------  --------------  -------
+ml-training-team    batch, best-effort        yes             ok     
+inference-platform  prod                      yes             ok     
+notebook-users      prod, batch, best-effort  no              REVIEW 
+
+If any user can create prod-priority pods, they can preempt everyone else's work: a denial of service through the scheduler.
+Restrict PriorityClasses with RBAC, and cap each tenant with ResourceQuota on priority classes.
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints scheduling latency per band and pending pods per queue, the SLIs from the lesson. Example SLOs: prod scheduling p99 under 5 s and prod preemption victims close to zero. The latencies are generated, not measured.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+band         pods  p50 s   p99 s
+-----------  ----  ------  -----
+prod         500   0.2854  1.99 
+batch        500   2.018   12.77
+best-effort  500   5.332   39.27
+
+queue          pending pods
+-------------  ------------
+active         2           
+backoff        3           
+unschedulable  4           
+gated          6           
+
+Example SLOs: prod scheduling p99 under 5 s; prod preemption victims close to zero.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+kubectl --context kind-hyperscale-labs delete priorityclass lab04-low lab04-high --ignore-not-found  # only if you ran the optional step
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-04" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: place a pod, preempting lower bands if needed"}, {"id": "3", "label": "TODO 2: schedule a gang all-or-nothing"}, {"id": "4", "label": "TODO 3: classify pending pods by queue"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why is gang scheduling all-or-nothing?</summary>
+
+A partly placed distributed job holds resources without making progress and can deadlock with other gangs.
+
+</details>
+
+<details>
+<summary>2. What does the unschedulable queue tell you?</summary>
+
+No node can fit the pod even after preemption, which usually means a capacity, affinity or taint problem.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 4 — Borg/Mesos-like orchestration patterns](/lessons/04-borg-mesos-orchestration)
+- [Learn 04](/learn/04-borg-mesos-orchestration)
+- [All lesson labs](/labs/lessons)

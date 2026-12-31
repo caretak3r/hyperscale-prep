@@ -1,0 +1,386 @@
+---
+title: "Lab 03 — Cluster provisioning and lifecycle: readiness gates, lead time and upgrade waves"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 03 — Cluster provisioning and lifecycle: readiness gates, lead time and upgrade waves
+
+Lesson: [Lesson 3 — Cluster provisioning & lifecycle systems](/lessons/03-cluster-provisioning-lifecycle) · Learn: [Learn 03](/learn/03-cluster-provisioning-lifecycle) · Code: [labs/lessons/03-cluster-provisioning-lifecycle](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/03-cluster-provisioning-lifecycle) · About 60-90 minutes
+
+## Goal
+
+You'll model clusters moving through provisioning states, decide when a cluster is truly Ready, measure provisioning success and lead time, and run node-pool upgrades that stop when a wave fails.
+
+Lesson 3 covers how clusters are created, validated, upgraded and retired as cattle. Its SRE section measures provisioning success, lead time, node join time and upgrade success. This lab implements those gates and measurements on a simulated fleet.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**. Clusters, templates and node upgrades are records and lists with scripted outcomes. It does not reproduce cloud provisioning APIs, Cluster API controllers, real boot times, or image pulls. The optional kind step shows a node registering, but kind nodes are containers.
+
+```mermaid
+flowchart LR
+  Q["Cluster request"] --> P["Provision control plane"]
+  P --> A["Install CNI, DNS, CSI"]
+  A --> T["Synthetic probe"]
+  T --> R["Mark Ready in inventory"]
+  R --> U["Upgrade waves: surge, drain, verify"]
+```
+
+## Concepts you'll use
+
+**A cluster is Ready only when it can run workloads.** Control plane healthy is not enough. CNI, CoreDNS, the CSI driver and a synthetic probe must pass before inventory marks the cluster Ready and traffic arrives.
+
+**Lead time is an SLI.** The time from request to Ready tells you whether self-service provisioning works. Report p95, not the average, and split by template or version.
+
+**Upgrades roll in waves.** Node pools upgrade a few nodes at a time. If a wave produces NotReady nodes, stop before the next wave.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 3 — Cluster provisioning & lifecycle systems](/lessons/03-cluster-provisioning-lifecycle), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/03-cluster-provisioning-lifecycle
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_dns_csi (test_exercises.Todo1.test_dns_csi) ... ERROR
+test_nodes (test_exercises.Todo1.test_nodes) ... ERROR
+test_probe (test_exercises.Todo1.test_probe) ... ERROR
+test_ready (test_exercises.Todo1.test_ready) ... ERROR
+test_none_ready (test_exercises.Todo2.test_none_ready) ... ERROR
+test_p95 (test_exercises.Todo2.test_p95) ... ERROR
+test_success (test_exercises.Todo2.test_success) ... ERROR
+test_all_ok (test_exercises.Todo3.test_all_ok) ... ERROR
+test_halt (test_exercises.Todo3.test_halt) ... ERROR
+Ran 9 tests in 0.002s
+FAILED (errors=9)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_dns_csi (test_exercises.Todo1.test_dns_csi) ... ok
+test_nodes (test_exercises.Todo1.test_nodes) ... ok
+test_probe (test_exercises.Todo1.test_probe) ... ok
+test_ready (test_exercises.Todo1.test_ready) ... ok
+test_none_ready (test_exercises.Todo2.test_none_ready) ... ok
+test_p95 (test_exercises.Todo2.test_p95) ... ok
+test_success (test_exercises.Todo2.test_success) ... ok
+test_all_ok (test_exercises.Todo3.test_all_ok) ... ok
+test_halt (test_exercises.Todo3.test_halt) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: readiness gate
+========================
+cluster     control plane  dns  probe  nodes ready  Ready
+----------  -------------  ---  -----  -----------  -----
+cluster-01  yes            yes  yes    12/12        yes  
+cluster-02  yes            no   no     12/12        no   
+cluster-03  yes            yes  yes    9/12         no   
+
+cluster-02 has a healthy control plane but broken DNS; cluster-03 is missing nodes.
+
+Baseline: provisioning over 40 requests
+=======================================
+provisioning success: 95.00%
+p95 lead time (minutes): 40
+template  success rate
+--------  ------------
+cpu-v1    1           
+gpu-v2    0.9167      
+gpu-v3    0.9167
+```
+
+## Step 3 — TODO 1: gate cluster readiness on probes
+
+A cluster dict has boolean keys control_plane_ok, cni_ok, dns_ok, csi_ok and probe_ok, plus nodes_ready and nodes_desired. Return True only if every flag is true and nodes_ready is at least nodes_desired.
+
+Edit `cluster_ready` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Check all five flags and the node count. Missing flags should count as not ready.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def cluster_ready(c):
+    flags = ("control_plane_ok", "cni_ok", "dns_ok", "csi_ok", "probe_ok")
+    return all(c.get(k, False) for k in flags) and c.get("nodes_ready", 0) >= c.get("nodes_desired", 0)
+```
+
+</details>
+
+## Step 4 — TODO 2: measure provisioning success and lead time
+
+Each record has template, requested_at and ready_at (minutes; ready_at is None if the cluster never became Ready). Return a dict with success_rate (fraction that became Ready), p95_lead_minutes (nearest-rank p95 of lead times for successful clusters, or None if none succeeded) and by_template (success rate per template).
+
+Edit `provisioning_stats` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Nearest-rank p95: sort the values and pick index ceil(0.95 * n) - 1. Use labkit.percentile(values, 95), which does this.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+import labkit
+
+
+def provisioning_stats(records):
+    ok = [r for r in records if r["ready_at"] is not None]
+    leads = [r["ready_at"] - r["requested_at"] for r in ok]
+    by = {}
+    for r in records:
+        t = by.setdefault(r["template"], [0, 0])
+        t[1] += 1
+        if r["ready_at"] is not None:
+            t[0] += 1
+    return {
+        "success_rate": len(ok) / len(records) if records else 0.0,
+        "p95_lead_minutes": labkit.percentile(leads, 95) if leads else None,
+        "by_template": {k: v[0] / v[1] for k, v in by.items()},
+    }
+```
+
+</details>
+
+## Step 5 — TODO 3: roll a node pool in waves and stop on failure
+
+Upgrade nodes in order, wave_size at a time. A node named in fail_nodes fails to come back Ready. After each wave, if any node in that wave failed, stop. Return a dict with upgraded (nodes upgraded successfully, in order), failed (nodes that failed) and halted.
+
+Edit `upgrade_pool` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Slice the node list into waves. Record failures, and break out of the loop after a wave with any failure.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def upgrade_pool(nodes, wave_size, fail_nodes=()):
+    bad = set(fail_nodes)
+    upgraded, failed, halted = [], [], False
+    for i in range(0, len(nodes), wave_size):
+        wave = nodes[i:i + wave_size]
+        wave_failed = [n for n in wave if n in bad]
+        upgraded.extend(n for n in wave if n not in bad)
+        failed.extend(wave_failed)
+        if wave_failed:
+            halted = True
+            break
+    return {"upgraded": upgraded, "failed": failed, "halted": halted}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A makes the gpu-v3 template fail often, while the overall success rate still looks acceptable. Drill B upgrades a node pool in waves of 3, once with a good image and once with a bad image that leaves n07 and n08 NotReady, which should halt the upgrade.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: gpu-v3 template fails often
+====================================
+provisioning success: 77.50%
+p95 lead time (minutes): 38
+template  success rate
+--------  ------------
+cpu-v1    1           
+gpu-v2    0.9231      
+gpu-v3    0.3333      
+
+The overall success rate hides the bad template. Split by template before blaming the platform.
+
+Drill B: node-pool upgrade, wave size 3
+=======================================
+good image: upgraded 12, failed none, halted no
+bad node image from n07: upgraded 7, failed n07, n08, halted yes
+
+Without the halt, later waves would keep replacing healthy nodes with the bad image.
+```
+
+Answer these in your notes:
+
+1. Why did the overall provisioning success rate hide the gpu-v3 problem?
+2. How many nodes were upgraded before the halt in Drill B?
+3. What would you check before resuming the upgrade?
+
+## Step 7 — Optional: watch a node join your kind cluster
+
+```bash
+kubectl --context kind-hyperscale-labs get nodes -o wide
+kubectl --context kind-hyperscale-labs get --raw /metrics >/dev/null && echo "apiserver reachable"
+docker exec hyperscale-labs-worker journalctl -u kubelet --no-pager | grep -i 'node registered\|successfully registered' | tail -3
+```
+
+**Expected:** the kubelet log shows the node registering with the API server. The time from container start to Node Ready stands in for node join time. kind creates nodes as containers, so it doesn't reproduce PXE boot, machine images or cloud quotas.
+
+## Step 8 — Security hardening
+
+The security scenario compares provisioning templates. One template uses a shared bootstrap token that never expires, leaves SSH open and turns audit logs off. Find it and list the fixes.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: provisioning templates and credentials
+================================================
+template  bootstrap token        ssh                    audit logs  verdict
+--------  ---------------------  ---------------------  ----------  -------
+cpu-v1    short-lived, per node  disabled               on          ok     
+gpu-v2    short-lived, per node  break-glass only       on          ok     
+gpu-v3    shared, never expires  open to all operators  off         REVIEW 
+
+A shared bootstrap token that never expires lets anyone who finds it join nodes to the cluster.
+Templates are code: review changes, sign the images they reference, and keep audit logs on from first boot.
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints provisioning success, p95 lead time and success per template, then compares a clean upgrade with one that halts. Example SLOs: 99% provisioning success per template and p95 lead time under 45 minutes.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: provisioning SLIs
+======================
+provisioning success: 98.33%
+p95 lead time (minutes): 39
+template  success rate
+--------  ------------
+cpu-v1    0.9615      
+gpu-v2    1           
+gpu-v3    1           
+
+upgrade success: good run upgraded 20/20; run with a failure upgraded 11/20 and halted=yes
+Example SLOs: provisioning success at least 99%% per template; p95 lead time under 45 minutes.
+Provisioning success below the 99%% example SLO: investigate by template
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-03" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: gate cluster readiness on probes"}, {"id": "3", "label": "TODO 2: measure provisioning success and lead time"}, {"id": "4", "label": "TODO 3: roll a node pool in waves and stop on failure"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why gate Ready on a synthetic probe?</summary>
+
+Because the control plane can be healthy while DNS, CNI or storage is broken, and workloads would fail.
+
+</details>
+
+<details>
+<summary>2. Why split provisioning success by template?</summary>
+
+A bad template can fail often while the overall rate still looks fine.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 3 — Cluster provisioning & lifecycle systems](/lessons/03-cluster-provisioning-lifecycle)
+- [Learn 03](/learn/03-cluster-provisioning-lifecycle)
+- [All lesson labs](/labs/lessons)

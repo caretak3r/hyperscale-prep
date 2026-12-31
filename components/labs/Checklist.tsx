@@ -159,8 +159,8 @@ const all: Record<string, Item[]> = {
   ]
 };
 
-export default function Checklist({ lab }: { lab: string }) {
-  const items = all[lab] ?? []
+export default function Checklist({ lab, items: given }: { lab: string; items?: Item[] }) {
+  const items = given ?? all[lab] ?? []
   const storageKey = 'hyperscale-prep:labs:' + lab
   const [checked, setChecked] = useState<Record<string, boolean>>({})
 
