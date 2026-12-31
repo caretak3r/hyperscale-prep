@@ -1,0 +1,503 @@
+---
+title: "Lab 83 — Long-context reasoning: attention cost, length routing, chunked prefill and KV admission"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 83 — Long-context reasoning: attention cost, length routing, chunked prefill and KV admission
+
+Lesson: [Lesson 83](/lessons/83-long-context-reasoning-model-serving) · Learn: [Learn 83](/learn/83-long-context-reasoning-model-serving) · Code: [labs/lessons/83-long-context-reasoning-model-serving](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/83-long-context-reasoning-model-serving) · About 60-90 minutes
+
+## Goal
+
+You'll implement 5 small functions that capture the decisions in Lesson 83, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 83 covers Long-context & reasoning-model serving at scale (128K–1M+ context windows, Context Parallelism, chunked prefill & thinking-token fleets). This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: formulas and a simulation of long-context request routing and KV cache admission. It does not run a long-context model or context parallelism across GPUs. FLOP counts are approximations. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+KV cache admission overlaps [Lab 21](/labs/lessons/21-inference-serving-slos-ttft-tpot-kvcache).
+
+```mermaid
+flowchart LR
+  L["Lesson 83"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 83](/lessons/83-long-context-reasoning-model-serving), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 83](/learn/83-long-context-reasoning-model-serving).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/83-long-context-reasoning-model-serving
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_bad (test_exercises.Todo1.test_bad) ... ERROR
+test_flops (test_exercises.Todo1.test_flops) ... ERROR
+test_route (test_exercises.Todo2.test_route) ... ERROR
+test_bad (test_exercises.Todo3.test_bad) ... ERROR
+test_chunks (test_exercises.Todo3.test_chunks) ... ERROR
+test_admit (test_exercises.Todo4.test_admit) ... ERROR
+test_ulysses (test_exercises.Todo5.test_ulysses) ... ERROR
+
+======================================================================
+ERROR: test_bad (test_exercises.Todo1.test_bad)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/test_exercises.py", line 15, in test_bad
+    impl.attention_flops(0, 2, 4)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/exercises.py", line 14, in attention_flops
+    raise NotImplementedError("TODO 1: implement attention_flops in exercises.py")
+NotImplementedError: TODO 1: implement attention_flops in exercises.py
+
+======================================================================
+ERROR: test_flops (test_exercises.Todo1.test_flops)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/test_exercises.py", line 10, in test_flops
+    self.assertEqual(impl.attention_flops(100, 2, 4), 2 * 10000 * 4 * 2)
+                     ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/exercises.py", line 14, in attention_flops
+    raise NotImplementedError("TODO 1: implement attention_flops in exercises.py")
+NotImplementedError: TODO 1: implement attention_flops in exercises.py
+
+======================================================================
+ERROR: test_route (test_exercises.Todo2.test_route)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/test_exercises.py", line 20, in test_route
+    self.assertEqual(impl.route_by_length(32768), "interactive")
+                     ~~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/exercises.py", line 22, in route_by_length
+    raise NotImplementedError("TODO 2: implement route_by_length in exercises.py")
+NotImplementedError: TODO 2: implement route_by_length in exercises.py
+
+======================================================================
+ERROR: test_bad (test_exercises.Todo3.test_bad)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/test_exercises.py", line 32, in test_bad
+    impl.chunk_schedule(10, 0)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/exercises.py", line 32, in chunk_schedule
+    raise NotImplementedError("TODO 3: implement chunk_schedule in exercises.py")
+NotImplementedError: TODO 3: implement chunk_schedule in exercises.py
+
+======================================================================
+ERROR: test_chunks (test_exercises.Todo3.test_chunks)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/test_exercises.py", line 27, in test_chunks
+    self.assertEqual(impl.chunk_schedule(2500, 1000), [1000, 1000, 500])
+                     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/exercises.py", line 32, in chunk_schedule
+    raise NotImplementedError("TODO 3: implement chunk_schedule in exercises.py")
+NotImplementedError: TODO 3: implement chunk_schedule in exercises.py
+
+======================================================================
+ERROR: test_admit (test_exercises.Todo4.test_admit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/test_exercises.py", line 37, in test_admit
+    self.assertTrue(impl.admit_by_kv(50, 30, 100, 0.1))
+                    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/exercises.py", line 42, in admit_by_kv
+    raise NotImplementedError("TODO 4: implement admit_by_kv in exercises.py")
+NotImplementedError: TODO 4: implement admit_by_kv in exercises.py
+
+======================================================================
+ERROR: test_ulysses (test_exercises.Todo5.test_ulysses)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/test_exercises.py", line 44, in test_ulysses
+    self.assertFalse(impl.ulysses_ok(8, 16))
+                     ~~~~~~~~~~~~~~~^^^^^^^
+  File "/workspace/hle4/labs3/83-long-context-reasoning-model-serving/exercises.py", line 47, in ulysses_ok
+    raise NotImplementedError("TODO 5: implement ulysses_ok in exercises.py")
+NotImplementedError: TODO 5: implement ulysses_ok in exercises.py
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.002s
+
+FAILED (errors=7)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_bad (test_exercises.Todo1.test_bad) ... ok
+test_flops (test_exercises.Todo1.test_flops) ... ok
+test_route (test_exercises.Todo2.test_route) ... ok
+test_bad (test_exercises.Todo3.test_bad) ... ok
+test_chunks (test_exercises.Todo3.test_chunks) ... ok
+test_admit (test_exercises.Todo4.test_admit) ... ok
+test_ulysses (test_exercises.Todo5.test_ulysses) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: prefill FLOPs for a dense 70B model (formula)
+=======================================================
+prompt tokens  attention FLOPs  FFN FLOPs  attention/FFN
+-------------  ---------------  ---------  -------------
+2048           5.498e+12        2.867e+14  0.02         
+32768          1.407e+15        4.588e+15  0.31         
+107000         1.501e+16        1.498e+16  1            
+131072         2.252e+16        1.835e+16  1.23         
+262144         9.007e+16        3.670e+16  2.45         
+1000000        1.311e+18        1.400e+17  9.36         
+
+1M vs 100K attention FLOPs ratio: 100.0x. The lesson: nearly 100x, not 10x.
+```
+
+## Step 3 — TODO 1: `attention_flops`
+
+Approximate causal attention FLOPs for one prefill.
+
+Use 2 * seq_len^2 * d_model * layers (the quadratic term, ignoring the 1/2
+causal factor). Raise ValueError if seq_len &lt;= 0.
+
+Edit `attention_flops` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `attention_flops` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def attention_flops(seq_len, layers, d_model):
+    if seq_len <= 0:
+        raise ValueError("seq_len must be positive")
+    return 2 * seq_len ** 2 * d_model * layers
+```
+
+</details>
+
+## Step 4 — TODO 2: `route_by_length`
+
+Length-stratified routing.
+
+Return "interactive" if prompt_tokens &lt;= threshold, else "long-prefill".
+
+Edit `route_by_length` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `route_by_length` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def route_by_length(prompt_tokens, threshold=32768):
+    return "interactive" if prompt_tokens <= threshold else "long-prefill"
+```
+
+</details>
+
+## Step 5 — TODO 3: `chunk_schedule`
+
+Split a prefill into chunks.
+
+Return a list of chunk lengths, each at most chunk_size, summing to
+prompt_tokens. Example: chunk_schedule(2500, 1000) == [1000, 1000, 500].
+Raise ValueError if chunk_size &lt;= 0.
+
+Edit `chunk_schedule` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `chunk_schedule` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def chunk_schedule(prompt_tokens, chunk_size):
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    chunks = []
+    left = prompt_tokens
+    while left > 0:
+        c = min(chunk_size, left)
+        chunks.append(c)
+        left -= c
+    return chunks
+```
+
+</details>
+
+## Step 6 — TODO 4: `admit_by_kv`
+
+KV-aware admission for reasoning requests.
+
+Admit (return True) only if active_kv_tokens + new_request_kv_tokens
+&lt;= kv_capacity_tokens * (1 - headroom). This reserves headroom so running
+reasoning sessions can keep growing without preemption.
+
+Edit `admit_by_kv` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `admit_by_kv` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def admit_by_kv(active_kv_tokens, new_request_kv_tokens, kv_capacity_tokens, headroom=0.1):
+    return active_kv_tokens + new_request_kv_tokens <= kv_capacity_tokens * (1 - headroom)
+```
+
+</details>
+
+## Step 7 — TODO 5: `ulysses_ok`
+
+Ulysses sequence parallelism needs num_kv_heads % sp_degree == 0.
+
+Edit `ulysses_ok` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo5` tests should pass.
+
+<details>
+<summary>Hint for TODO 5</summary>
+
+Re-read the docstring of `ulysses_ok` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 5</summary>
+
+```python
+def ulysses_ok(num_kv_heads, sp_degree):
+    return sp_degree > 0 and num_kv_heads % sp_degree == 0
+```
+
+</details>
+
+## Step 8 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: a 128K RAG prompt on a colocated interactive worker
+============================================================
+prefill mode                       chunks  worst decode step ms  decode step p99 ms
+---------------------------------  ------  --------------------  ------------------
+unchunked (one 131072-token step)  1       949.6                 949.6             
+chunked 8192                       16      85.6                  85.6              
+chunked 2048                       64      42.4                  42.4              
+chunked 512                        256     31.6                  31.6              
+The lesson: decode ITL spikes from 28 ms to >4,000 ms when one 128K prompt lands unchunked.
+
+Drill B: length-stratified routing
+==================================
+pool          requests
+------------  --------
+interactive   938     
+long-prefill  62      
+
+Drill C: reasoning burst, naive admission vs KV-aware admission
+===============================================================
+policy                             preemptions (recompute)  rejected at admission
+---------------------------------  -----------------------  ---------------------
+naive admission                    8                        0                    
+KV-aware admission (10% headroom)  0                        25                   
+Naive admission lets sessions in until KV runs out; victims are recomputed while others grow.
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 9 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: signed chat template
+==============================
+artifact           sha256 (first 16)  decision
+-----------------  -----------------  --------
+approved template  99ec183df2734f7a   load    
+tampered template  2bc0a78b8ebcfca5   REJECT  
+Tampering with chat_template.jinja can bypass max_thinking_tokens or leak hidden CoT.
+Sign weights, tokenizer and chat template together as one digest-pinned artifact.
+```
+
+Compare this with the Security & hardening section of [Lesson 83](/lessons/83-long-context-reasoning-model-serving).
+
+## Step 10 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: TTFT by prompt-length bucket (simulated)
+=============================================
+prompt length  TTFT p50 ms  TTFT p95 ms
+-------------  -----------  -----------
+<=2K           120          197        
+2K-32K         886          1459       
+32K-128K       8994         15227      
+128K-1M        90509        146580     
+
+Reasoning: time to first thinking token vs first answer token
+=============================================================
+metric  p50 ms  p95 ms
+------  ------  ------
+TTFTT   803     1280  
+TTFAT   35821   99693 
+A fixed TTFAT promise in an SLA lets hard prompts burn the error budget.
+```
+
+Compare this with the SRE focus section of [Lesson 83](/lessons/83-long-context-reasoning-model-serving).
+
+## Step 11 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-83" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Approximate causal attention FLOPs for one prefill"}, {"id": "3", "label": "TODO 2: Length-stratified routing"}, {"id": "4", "label": "TODO 3: Split a prefill into chunks"}, {"id": "5", "label": "TODO 4: KV-aware admission for reasoning requests"}, {"id": "6", "label": "TODO 5: Ulysses sequence parallelism needs num_kv_heads % sp_degree == 0"}, {"id": "7", "label": "Ran the failure drill and explained what happened"}, {"id": "8", "label": "Completed the security-hardening step"}, {"id": "9", "label": "Recorded the SRE/SLI check"}, {"id": "10", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not run a long-context model or context parallelism across GPUs. FLOP counts are approximations.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 83](/lessons/83-long-context-reasoning-model-serving)
+- [Learn 83](/learn/83-long-context-reasoning-model-serving)
+- [All lesson labs](/labs/lessons)

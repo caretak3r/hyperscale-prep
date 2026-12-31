@@ -1,0 +1,448 @@
+---
+title: "Lab 84 — Compilation and CUDA Graphs: buckets, padding waste, decode step time and cache mounts"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 84 — Compilation and CUDA Graphs: buckets, padding waste, decode step time and cache mounts
+
+Lesson: [Lesson 84](/lessons/84-inference-compilation-cudagraphs-kernel-caches) · Learn: [Learn 84](/learn/84-inference-compilation-cudagraphs-kernel-caches) · Code: [labs/lessons/84-inference-compilation-cudagraphs-kernel-caches](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/84-inference-compilation-cudagraphs-kernel-caches) · About 60-90 minutes
+
+## Goal
+
+You'll implement 4 small functions that capture the decisions in Lesson 84, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 84 covers Inference engine compilation, CUDA Graphs & kernel cache engineering at fleet scale (`torch.compile`, Triton, FlashInfer JIT/AOT & cold-start vs TPOT economics). This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: arithmetic models of padding, kernel launch overhead and CUDA Graph replay. It does not call torch.compile, capture CUDA Graphs or use your RTX 3090. Timings are assumptions. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+Cold-start trade-offs overlap [Lab 28](/labs/lessons/28-inference-autoscaling-scale-to-zero).
+
+```mermaid
+flowchart LR
+  L["Lesson 84"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 84](/lessons/84-inference-compilation-cudagraphs-kernel-caches), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 84](/learn/84-inference-compilation-cudagraphs-kernel-caches).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/84-inference-compilation-cudagraphs-kernel-caches
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_none (test_exercises.Todo1.test_none) ... ERROR
+test_pad (test_exercises.Todo1.test_pad) ... ERROR
+test_waste (test_exercises.Todo2.test_waste) ... ERROR
+test_bad (test_exercises.Todo3.test_bad) ... ERROR
+test_modes (test_exercises.Todo3.test_modes) ... ERROR
+test_mounts (test_exercises.Todo4.test_mounts) ... ERROR
+
+======================================================================
+ERROR: test_none (test_exercises.Todo1.test_none)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/test_exercises.py", line 16, in test_none
+    impl.pad_to_bucket(200, POW2)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/exercises.py", line 10, in pad_to_bucket
+    raise NotImplementedError("TODO 1: implement pad_to_bucket in exercises.py")
+NotImplementedError: TODO 1: implement pad_to_bucket in exercises.py
+
+======================================================================
+ERROR: test_pad (test_exercises.Todo1.test_pad)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/test_exercises.py", line 11, in test_pad
+    self.assertEqual(impl.pad_to_bucket(35, POW2), 64)
+                     ~~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/exercises.py", line 10, in pad_to_bucket
+    raise NotImplementedError("TODO 1: implement pad_to_bucket in exercises.py")
+NotImplementedError: TODO 1: implement pad_to_bucket in exercises.py
+
+======================================================================
+ERROR: test_waste (test_exercises.Todo2.test_waste)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/test_exercises.py", line 21, in test_waste
+    self.assertAlmostEqual(impl.padding_waste(35, POW2), 29 / 64)
+                           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/exercises.py", line 18, in padding_waste
+    raise NotImplementedError("TODO 2: implement padding_waste in exercises.py")
+NotImplementedError: TODO 2: implement padding_waste in exercises.py
+
+======================================================================
+ERROR: test_bad (test_exercises.Todo3.test_bad)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/test_exercises.py", line 32, in test_bad
+    impl.decode_step_ms(12, 400, 10, "fast")
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/exercises.py", line 28, in decode_step_ms
+    raise NotImplementedError("TODO 3: implement decode_step_ms in exercises.py")
+NotImplementedError: TODO 3: implement decode_step_ms in exercises.py
+
+======================================================================
+ERROR: test_modes (test_exercises.Todo3.test_modes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/test_exercises.py", line 27, in test_modes
+    self.assertAlmostEqual(impl.decode_step_ms(12, 400, 10, "eager"), 16.0)
+                           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/exercises.py", line 28, in decode_step_ms
+    raise NotImplementedError("TODO 3: implement decode_step_ms in exercises.py")
+NotImplementedError: TODO 3: implement decode_step_ms in exercises.py
+
+======================================================================
+ERROR: test_mounts (test_exercises.Todo4.test_mounts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/test_exercises.py", line 40, in test_mounts
+    self.assertEqual(impl.cache_violations(mounts), ["/cache/triton"])
+                     ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+  File "/workspace/hle4/labs3/84-inference-compilation-cudagraphs-kernel-caches/exercises.py", line 38, in cache_violations
+    raise NotImplementedError("TODO 4: implement cache_violations in exercises.py")
+NotImplementedError: TODO 4: implement cache_violations in exercises.py
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.002s
+
+FAILED (errors=6)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_none (test_exercises.Todo1.test_none) ... ok
+test_pad (test_exercises.Todo1.test_pad) ... ok
+test_waste (test_exercises.Todo2.test_waste) ... ok
+test_bad (test_exercises.Todo3.test_bad) ... ok
+test_modes (test_exercises.Todo3.test_modes) ... ok
+test_mounts (test_exercises.Todo4.test_mounts) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: decode step time, eager vs CUDA Graph (arithmetic)
+============================================================
+kernels per step  eager ms  graph ms  eager/graph
+----------------  --------  --------  -----------
+200               14        12.03     1.16       
+400               16        12.03     1.33       
+800               20        12.03     1.66       
+
+The lesson: eager dispatch adds 5-15 ms per token, turning a 12 ms step into 25+ ms.
+```
+
+## Step 3 — TODO 1: `pad_to_bucket`
+
+Return the smallest bucket >= batch. Raise ValueError if none fits.
+
+Edit `pad_to_bucket` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `pad_to_bucket` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def pad_to_bucket(batch, buckets):
+    for b in sorted(buckets):
+        if b >= batch:
+            return b
+    raise ValueError(f"no bucket fits batch {batch}")
+```
+
+</details>
+
+## Step 4 — TODO 2: `padding_waste`
+
+Fraction of the padded batch that is dummy tokens.
+
+Return (padded - batch) / padded, where padded = pad_to_bucket(batch, buckets).
+
+Edit `padding_waste` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `padding_waste` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def padding_waste(batch, buckets):
+    padded = pad_to_bucket(batch, buckets)
+    return (padded - batch) / padded
+```
+
+</details>
+
+## Step 5 — TODO 3: `decode_step_ms`
+
+Decode step time.
+
+mode "eager": gpu_ms + kernels * launch_overhead_us / 1000.
+mode "graph": gpu_ms + one graph replay cost of 30 us (0.03 ms).
+Raise ValueError for any other mode.
+
+Edit `decode_step_ms` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `decode_step_ms` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def decode_step_ms(gpu_ms, kernels, launch_overhead_us, mode):
+    if mode == "eager":
+        return gpu_ms + kernels * launch_overhead_us / 1000.0
+    if mode == "graph":
+        return gpu_ms + 0.03
+    raise ValueError(f"unknown mode {mode}")
+```
+
+</details>
+
+## Step 6 — TODO 4: `cache_violations`
+
+Check compile-cache mounts.
+
+mounts is a list of dicts with path, shared (bool) and read_only (bool).
+Return a sorted list of paths that are shared and not read_only: a writable
+shared compile cache lets one pod poison native code loaded by others.
+
+Edit `cache_violations` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `cache_violations` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def cache_violations(mounts):
+    return sorted(m["path"] for m in mounts if m.get("shared") and not m.get("read_only"))
+```
+
+</details>
+
+## Step 7 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: padding waste and capture cost by bucket layout
+========================================================
+buckets            count  mean padding waste  max padding waste  capture s (1 s/bucket assumed)
+-----------------  -----  ------------------  -----------------  ------------------------------
+power-of-2         9      20.2%               49.2%              9                             
+14 traffic-shaped  14     12.1%               37.5%              14                            
+59 fine-grained    59     0.7%                8.3%               59                            
+Batch 35 with power-of-2 buckets pads to 64:
+  waste = 45.3% (lesson: 45% of GEMM FLOPs on dummy tokens)
+
+Drill B: someone passes --enforce-eager to fix slow startup
+===========================================================
+mode             decode step ms  startup                                
+---------------  --------------  ---------------------------------------
+CUDA Graphs      12.03           slow first start unless caches are warm
+--enforce-eager  16              fast start, permanent decode regression
+Decode step ratio eager/graph: 1.33x. Pre-bake signed AOT kernel bundles in CI instead.
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 8 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: compile-cache mounts before hardening
+===============================================
+path                     shared  read_only
+-----------------------  ------  ---------
+/root/.cache/vllm        no      no       
+/shared/inductor         yes     no       
+/shared/triton           yes     no       
+/root/.cache/flashinfer  yes     yes      
+violations: ['/shared/inductor', '/shared/triton']
+
+After hardening: shared caches mounted read-only
+================================================
+violations: none
+
+TorchInductor, Triton and FlashInfer dlopen compiled artifacts from these directories.
+Pin all five cache layers, set FLASHINFER_DISABLE_JIT=1, and mount caches read-only.
+```
+
+Compare this with the Security & hardening section of [Lesson 84](/lessons/84-inference-compilation-cudagraphs-kernel-caches).
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: compilation SLIs across a rollout (simulated)
+==================================================
+state                          pod-to-Ready s  AOT cache hit  eager fallback  decode ITL p99 ms
+-----------------------------  --------------  -------------  --------------  -----------------
+before patch bump              50              0.99           0               24.1             
+after patch bump, cold caches  560             0.02           0               24.3             
+after patch bump, pre-baked    58              0.98           0               24               
+enforce-eager workaround       35              0              1               41.5             
+
+Alert on cold-start latency, AOT cache hit rate, graph replay vs eager fallback, and ITL delta.
+```
+
+Compare this with the SRE focus section of [Lesson 84](/lessons/84-inference-compilation-cudagraphs-kernel-caches).
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-84" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Return the smallest bucket >= batch. Raise ValueError if none fits"}, {"id": "3", "label": "TODO 2: Fraction of the padded batch that is dummy tokens"}, {"id": "4", "label": "TODO 3: Decode step time"}, {"id": "5", "label": "TODO 4: Check compile-cache mounts"}, {"id": "6", "label": "Ran the failure drill and explained what happened"}, {"id": "7", "label": "Completed the security-hardening step"}, {"id": "8", "label": "Recorded the SRE/SLI check"}, {"id": "9", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not call torch.compile, capture CUDA Graphs or use your RTX 3090. Timings are assumptions.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 84](/lessons/84-inference-compilation-cudagraphs-kernel-caches)
+- [Learn 84](/learn/84-inference-compilation-cudagraphs-kernel-caches)
+- [All lesson labs](/labs/lessons)

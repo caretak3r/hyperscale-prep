@@ -1,0 +1,452 @@
+---
+title: "Lab 85 — GPU profiling: counter-based bottleneck classification, profiling blast radius and regression gates"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 85 — GPU profiling: counter-based bottleneck classification, profiling blast radius and regression gates
+
+Lesson: [Lesson 85](/lessons/85-gpu-profiling-telemetry-perf-regression-fleet) · Learn: [Learn 85](/learn/85-gpu-profiling-telemetry-perf-regression-fleet) · Code: [labs/lessons/85-gpu-profiling-telemetry-perf-regression-fleet](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/85-gpu-profiling-telemetry-perf-regression-fleet) · About 60-90 minutes
+
+## Goal
+
+You'll implement 4 small functions that capture the decisions in Lesson 85, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 85 covers Production GPU profiling, kernel telemetry & performance regression engineering at fleet scale (DCGM DCP, eBPF, Kineto/Nsight & CI Pareto gates). This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: synthetic DCGM-style counter samples and benchmark runs. It does not read real DCGM counters, run Nsight or Kineto, or profile your RTX 3090. Counter values are synthetic. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+DCGM signals overlap [Lab 23](/labs/lessons/23-gpu-observability-dcgm-nccl-roofline).
+
+```mermaid
+flowchart LR
+  L["Lesson 85"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 85](/lessons/85-gpu-profiling-telemetry-perf-regression-fleet), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 85](/learn/85-gpu-profiling-telemetry-perf-regression-fleet).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/85-gpu-profiling-telemetry-perf-regression-fleet
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_classes (test_exercises.Todo1.test_classes) ... ERROR
+test_ladder (test_exercises.Todo2.test_ladder) ... ERROR
+test_regression (test_exercises.Todo3.test_regression) ... ERROR
+test_violations (test_exercises.Todo4.test_violations) ... ERROR
+
+======================================================================
+ERROR: test_classes (test_exercises.Todo1.test_classes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/85-gpu-profiling-telemetry-perf-regression-fleet/test_exercises.py", line 14, in test_classes
+    self.assertEqual(impl.classify_bottleneck(m(0.40, 0.30, 0.30, 0.40)), "host-bound")
+                     ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/85-gpu-profiling-telemetry-perf-regression-fleet/exercises.py", line 19, in classify_bottleneck
+    raise NotImplementedError("TODO 1: implement classify_bottleneck in exercises.py")
+NotImplementedError: TODO 1: implement classify_bottleneck in exercises.py
+
+======================================================================
+ERROR: test_ladder (test_exercises.Todo2.test_ladder)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/85-gpu-profiling-telemetry-perf-regression-fleet/test_exercises.py", line 23, in test_ladder
+    self.assertTrue(impl.profiling_allowed("dcgm", "fleet"))
+                    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/85-gpu-profiling-telemetry-perf-regression-fleet/exercises.py", line 30, in profiling_allowed
+    raise NotImplementedError("TODO 2: implement profiling_allowed in exercises.py")
+NotImplementedError: TODO 2: implement profiling_allowed in exercises.py
+
+======================================================================
+ERROR: test_regression (test_exercises.Todo3.test_regression)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/85-gpu-profiling-telemetry-perf-regression-fleet/test_exercises.py", line 33, in test_regression
+    self.assertTrue(impl.regression(20.0, 23.6, 0.10))
+                    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/85-gpu-profiling-telemetry-perf-regression-fleet/exercises.py", line 38, in regression
+    raise NotImplementedError("TODO 3: implement regression in exercises.py")
+NotImplementedError: TODO 3: implement regression in exercises.py
+
+======================================================================
+ERROR: test_violations (test_exercises.Todo4.test_violations)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/85-gpu-profiling-telemetry-perf-regression-fleet/test_exercises.py", line 41, in test_violations
+    self.assertEqual(impl.profiling_config_violations(cfg), ["counters-unrestricted", "host-pid", "privileged-caps"])
+                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "/workspace/hle4/labs3/85-gpu-profiling-telemetry-perf-regression-fleet/exercises.py", line 51, in profiling_config_violations
+    raise NotImplementedError("TODO 4: implement profiling_config_violations in exercises.py")
+NotImplementedError: TODO 4: implement profiling_config_violations in exercises.py
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.001s
+
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_classes (test_exercises.Todo1.test_classes) ... ok
+test_ladder (test_exercises.Todo2.test_ladder) ... ok
+test_regression (test_exercises.Todo3.test_regression) ... ok
+test_violations (test_exercises.Todo4.test_violations) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: GPU_UTIL vs DCGM profiling counters (synthetic samples)
+=================================================================
+sample                    GPU_UTIL %  GR_ENGINE  PIPE_TENSOR  DRAM  SM    classification      
+------------------------  ----------  ---------  -----------  ----  ----  --------------------
+healthy FP8 GEMM          100         0.97       0.72         0.55  0.96  compute-bound       
+decode, bandwidth-bound   100         0.93       0.18         0.86  0.9   hbm-bound           
+Python launch bubbles     100         0.48       0.22         0.4   0.47  host-bound          
+NCCL straggler spin-wait  100         0.96       0.04         0.08  0.95  collective-straggler
+
+Every sample reports 100% GPU utilization. Only the profiling counters tell them apart.
+```
+
+## Step 3 — TODO 1: `classify_bottleneck`
+
+Classify a GPU bottleneck from DCGM profiling counters.
+
+m has keys GR_ENGINE_ACTIVE, PIPE_TENSOR_ACTIVE, DRAM_ACTIVE, SM_ACTIVE (fractions 0-1).
+Rules, in order:
+  GR_ENGINE_ACTIVE &lt; 0.60                                  -> "host-bound"
+  PIPE_TENSOR_ACTIVE > 0.60                                -> "compute-bound"
+  DRAM_ACTIVE > 0.75                                       -> "hbm-bound"
+  SM_ACTIVE > 0.60 and PIPE_TENSOR_ACTIVE &lt; 0.15           -> "collective-straggler"
+  otherwise                                                -> "mixed"
+
+Edit `classify_bottleneck` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `classify_bottleneck` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def classify_bottleneck(m):
+    if m["GR_ENGINE_ACTIVE"] < 0.60:
+        return "host-bound"
+    if m["PIPE_TENSOR_ACTIVE"] > 0.60:
+        return "compute-bound"
+    if m["DRAM_ACTIVE"] > 0.75:
+        return "hbm-bound"
+    if m["SM_ACTIVE"] > 0.60 and m["PIPE_TENSOR_ACTIVE"] < 0.15:
+        return "collective-straggler"
+    return "mixed"
+```
+
+</details>
+
+## Step 4 — TODO 2: `profiling_allowed`
+
+Profiling blast-radius ladder.
+
+tier is "dcgm", "ebpf", "kineto", "nsys" or "ncu".
+target is "fleet", "canary" or "lab".
+dcgm and ebpf: allowed anywhere. kineto: only "canary" or "lab".
+nsys and ncu: only "lab". Unknown tier: False.
+
+Edit `profiling_allowed` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `profiling_allowed` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def profiling_allowed(tier, target):
+    if tier in ("dcgm", "ebpf"):
+        return target in ("fleet", "canary", "lab")
+    if tier == "kineto":
+        return target in ("canary", "lab")
+    if tier in ("nsys", "ncu"):
+        return target == "lab"
+    return False
+```
+
+</details>
+
+## Step 5 — TODO 3: `regression`
+
+Return True if candidate is worse than baseline by more than threshold (fraction).
+
+For latency metrics higher is worse: (candidate - baseline) / baseline > threshold.
+
+Edit `regression` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `regression` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def regression(baseline, candidate, threshold):
+    return (candidate - baseline) / baseline > threshold
+```
+
+</details>
+
+## Step 6 — TODO 4: `profiling_config_violations`
+
+Return a sorted list of profiling security violations.
+
+cfg keys: restrict_profiling_to_admin (0 or 1), capabilities (list),
+host_pid (bool), start_profile_public (bool), multi_tenant (bool).
+  restrict_profiling_to_admin == 0 and multi_tenant -> "counters-unrestricted"
+  any of CAP_SYS_ADMIN, SYS_PTRACE, CAP_SYS_PTRACE in capabilities -> "privileged-caps"
+  host_pid True -> "host-pid"
+  start_profile_public True -> "profile-endpoint-public"
+
+Edit `profiling_config_violations` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `profiling_config_violations` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def profiling_config_violations(cfg):
+    v = []
+    if cfg.get("restrict_profiling_to_admin") == 0 and cfg.get("multi_tenant"):
+        v.append("counters-unrestricted")
+    caps = set(cfg.get("capabilities", []))
+    if caps & {"CAP_SYS_ADMIN", "SYS_PTRACE", "CAP_SYS_PTRACE"}:
+        v.append("privileged-caps")
+    if cfg.get("host_pid"):
+        v.append("host-pid")
+    if cfg.get("start_profile_public"):
+        v.append("profile-endpoint-public")
+    return sorted(v)
+```
+
+</details>
+
+## Step 7 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: the observer effect
+============================
+profiler setting                 mean step ms (simulated)
+-------------------------------  ------------------------
+with_stack=False (pass 1)        24.05                   
+with_stack=True + record_shapes  31.3                    
+with_stack=True adds 20-40% Python overhead and creates fake host bubbles.
+
+Drill B: profiling blast-radius ladder
+======================================
+tier    fleet    canary   lab    
+------  -------  -------  -------
+dcgm    allowed  allowed  allowed
+ebpf    allowed  allowed  allowed
+kineto  blocked  allowed  allowed
+nsys    blocked  blocked  allowed
+ncu     blocked  blocked  allowed
+
+Drill C: CI performance gate, unlocked vs locked clocks
+=======================================================
+setup                        false alarms on identical commits  caught 6% slower build
+---------------------------  ---------------------------------  ----------------------
+unlocked boost clocks        5/30                               22/30                 
+locked clocks + 60 s warmup  0/30                               29/30                 
+Closed-loop benchmarks with unlocked clocks lie; the lesson's gate locks clocks.
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 8 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: profiling configuration checks
+========================================
+config           violations                 verdict
+---------------  -------------------------  -------
+hardened         -                          ok     
+counters-open    counters-unrestricted      fix    
+privileged-pod   host-pid, privileged-caps  fix    
+public-endpoint  profile-endpoint-public    fix    
+
+NVreg_RestrictProfilingToAdminUsers=0 on multi-tenant nodes reopens CVE-2018-6260.
+Strip /start_profile at the proxy: it is a one-request latency and disk DoS.
+```
+
+Compare this with the Security & hardening section of [Lesson 85](/lessons/85-gpu-profiling-telemetry-perf-regression-fleet).
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: regression check (simulated)
+=================================
+build          TPOT ms  TPOT change  MFU    gate 
+-------------  -------  -----------  -----  -----
+baseline       20       0.0%         0.46   pass 
+router change  23.6     18.0%        0.37   BLOCK
+minor drift    20.4     2.0%         0.455  pass 
+The lesson's incident: p99 TPOT up 18% and MFU from 46% to 37%, while GPU_UTIL stayed 100%.
+```
+
+Compare this with the SRE focus section of [Lesson 85](/lessons/85-gpu-profiling-telemetry-perf-regression-fleet).
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-85" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Classify a GPU bottleneck from DCGM profiling counters"}, {"id": "3", "label": "TODO 2: Profiling blast-radius ladder"}, {"id": "4", "label": "TODO 3: Return True if candidate is worse than baseline by more than threshold (fraction)"}, {"id": "5", "label": "TODO 4: Return a sorted list of profiling security violations"}, {"id": "6", "label": "Ran the failure drill and explained what happened"}, {"id": "7", "label": "Completed the security-hardening step"}, {"id": "8", "label": "Recorded the SRE/SLI check"}, {"id": "9", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not read real DCGM counters, run Nsight or Kineto, or profile your RTX 3090. Counter values are synthetic.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 85](/lessons/85-gpu-profiling-telemetry-perf-regression-fleet)
+- [Learn 85](/learn/85-gpu-profiling-telemetry-perf-regression-fleet)
+- [All lesson labs](/labs/lessons)

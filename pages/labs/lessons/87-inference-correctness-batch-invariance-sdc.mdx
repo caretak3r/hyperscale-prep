@@ -1,0 +1,469 @@
+---
+title: "Lab 87 — Inference correctness: batch-dependent reductions, golden references and SDC quarantine"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 87 — Inference correctness: batch-dependent reductions, golden references and SDC quarantine
+
+Lesson: [Lesson 87](/lessons/87-inference-correctness-batch-invariance-sdc) · Learn: [Learn 87](/learn/87-inference-correctness-batch-invariance-sdc) · Code: [labs/lessons/87-inference-correctness-batch-invariance-sdc](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/87-inference-correctness-batch-invariance-sdc) · About 60-90 minutes
+
+## Goal
+
+You'll implement 4 small functions that capture the decisions in Lesson 87, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 87 covers Inference numerical correctness, batch-invariance & Silent Data Corruption (SDC) detection at fleet scale. This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: real float32 arithmetic whose reduction order changes with the simulated batch shape. It does not run GPU kernels, vLLM batch-invariant mode, or real faulty hardware. The float32 rounding is real; the batch-shape mapping is a model. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+Release gating overlaps [Lab 31](/labs/lessons/31-evaluation-release-gating-canary-weights).
+
+```mermaid
+flowchart LR
+  L["Lesson 87"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 87](/lessons/87-inference-correctness-batch-invariance-sdc), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 87](/learn/87-inference-correctness-batch-invariance-sdc).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/87-inference-correctness-batch-invariance-sdc
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_bad (test_exercises.Todo1.test_bad) ... ERROR
+test_split (test_exercises.Todo1.test_split) ... ERROR
+test_invariant (test_exercises.Todo2.test_invariant) ... ERROR
+test_drift (test_exercises.Todo3.test_drift) ... ERROR
+test_len (test_exercises.Todo3.test_len) ... ERROR
+test_recurrence (test_exercises.Todo4.test_recurrence) ... ERROR
+
+======================================================================
+ERROR: test_bad (test_exercises.Todo1.test_bad)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/test_exercises.py", line 18, in test_bad
+    impl.reduce_split([1.0], 0)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/exercises.py", line 22, in reduce_split
+    raise NotImplementedError("TODO 1: implement reduce_split in exercises.py")
+NotImplementedError: TODO 1: implement reduce_split in exercises.py
+
+======================================================================
+ERROR: test_split (test_exercises.Todo1.test_split)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/test_exercises.py", line 11, in test_split
+    self.assertAlmostEqual(impl.reduce_split(vals, 1), sum(vals))
+                           ~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/exercises.py", line 22, in reduce_split
+    raise NotImplementedError("TODO 1: implement reduce_split in exercises.py")
+NotImplementedError: TODO 1: implement reduce_split in exercises.py
+
+======================================================================
+ERROR: test_invariant (test_exercises.Todo2.test_invariant)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/test_exercises.py", line 24, in test_invariant
+    self.assertEqual(impl.invariant_reduce(vals), impl.reduce_split(vals, 4))
+                     ~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/exercises.py", line 30, in invariant_reduce
+    raise NotImplementedError("TODO 2: implement invariant_reduce in exercises.py")
+NotImplementedError: TODO 2: implement invariant_reduce in exercises.py
+
+======================================================================
+ERROR: test_drift (test_exercises.Todo3.test_drift)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/test_exercises.py", line 29, in test_drift
+    self.assertFalse(impl.drift_detected([1.0, 2.0], [1.001, 2.0], 0.01))
+                     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/exercises.py", line 39, in drift_detected
+    raise NotImplementedError("TODO 3: implement drift_detected in exercises.py")
+NotImplementedError: TODO 3: implement drift_detected in exercises.py
+
+======================================================================
+ERROR: test_len (test_exercises.Todo3.test_len)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/test_exercises.py", line 34, in test_len
+    impl.drift_detected([1.0], [1.0, 2.0], 0.1)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/exercises.py", line 39, in drift_detected
+    raise NotImplementedError("TODO 3: implement drift_detected in exercises.py")
+NotImplementedError: TODO 3: implement drift_detected in exercises.py
+
+======================================================================
+ERROR: test_recurrence (test_exercises.Todo4.test_recurrence)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/test_exercises.py", line 39, in test_recurrence
+    self.assertEqual(impl.quarantine_decision(["ok", "bad"], 2, 5, 0), "keep")
+                     ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/87-inference-correctness-batch-invariance-sdc/exercises.py", line 51, in quarantine_decision
+    raise NotImplementedError("TODO 4: implement quarantine_decision in exercises.py")
+NotImplementedError: TODO 4: implement quarantine_decision in exercises.py
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.002s
+
+FAILED (errors=6)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_bad (test_exercises.Todo1.test_bad) ... ok
+test_split (test_exercises.Todo1.test_split) ... ok
+test_invariant (test_exercises.Todo2.test_invariant) ... ok
+test_drift (test_exercises.Todo3.test_drift) ... ok
+test_len (test_exercises.Todo3.test_len) ... ok
+test_recurrence (test_exercises.Todo4.test_recurrence) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: one request's logit under different batch shapes
+==========================================================
+batch size  reduced logit   difference from invariant reduction
+----------  --------------  -----------------------------------
+1           -2532.6640625   2.197e-03                          
+2           -2532.66552734  7.324e-04                          
+4           -2532.66625977  0.000e+00                          
+8           -2532.66601562  2.441e-04                          
+16          -2532.66625977  0.000e+00                          
+32          -2532.66650391  -2.441e-04                         
+64          -2532.66601562  2.441e-04                          
+
+Floating-point addition is not associative. Temperature 0 fixes sampling, not arithmetic.
+```
+
+## Step 3 — TODO 1: `reduce_split`
+
+Sum values in splits contiguous chunks, then sum the chunk sums.
+
+This imitates a kernel whose reduction order depends on the batch shape.
+Add the elements of each chunk left to right in float32, using f32() after every addition, then add the chunk sums the same way. Chunks should be as equal as
+possible; the first len(values) % splits chunks get one extra element.
+Raise ValueError if splits &lt; 1.
+
+Edit `reduce_split` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `reduce_split` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def reduce_split(values, splits):
+    if splits < 1:
+        raise ValueError("splits must be >= 1")
+    n = len(values)
+    splits = min(splits, n) if n else 1
+    base, extra = divmod(n, splits)
+    out = []
+    i = 0
+    for s in range(splits):
+        size = base + (1 if s < extra else 0)
+        acc = 0.0
+        for v in values[i:i + size]:
+            acc = f32(acc + v)
+        out.append(acc)
+        i += size
+    acc = 0.0
+    for v in out:
+        acc = f32(acc + v)
+    return acc
+```
+
+</details>
+
+## Step 4 — TODO 2: `invariant_reduce`
+
+A batch-invariant reduction: always sum in the same fixed order.
+
+Use splits=4 regardless of batch size, via reduce_split.
+
+Edit `invariant_reduce` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `invariant_reduce` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def invariant_reduce(values):
+    return reduce_split(values, 4)
+```
+
+</details>
+
+## Step 5 — TODO 3: `drift_detected`
+
+True if any position differs by more than tolerance.
+
+golden and candidate are lists of floats of equal length.
+Raise ValueError if lengths differ.
+
+Edit `drift_detected` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `drift_detected` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def drift_detected(golden, candidate, tolerance):
+    if len(golden) != len(candidate):
+        raise ValueError("length mismatch")
+    return any(abs(a - b) > tolerance for a, b in zip(golden, candidate))
+```
+
+</details>
+
+## Step 6 — TODO 4: `quarantine_decision`
+
+Decide whether to quarantine a node after probe results.
+
+history is a list of recent probe results for one node, each "ok" or "bad",
+oldest first. Quarantine only if the last recurrences results are all "bad".
+If quarantining would make current_quarantines + 1 > max_quarantines, return
+"hold" instead (never let a bad probe drain the fleet).
+Otherwise return "quarantine" or "keep".
+
+Edit `quarantine_decision` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `quarantine_decision` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def quarantine_decision(history, recurrences, max_quarantines, current_quarantines):
+    if recurrences < 1 or len(history) < recurrences:
+        return "keep"
+    if all(h == "bad" for h in history[-recurrences:]):
+        if current_quarantines + 1 > max_quarantines:
+            return "hold"
+        return "quarantine"
+    return "keep"
+```
+
+</details>
+
+## Step 7 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: 1,000 greedy runs of the same prompt at varying batch size
+===================================================================
+kernel                     unique outputs out of 1,000 runs
+-------------------------  --------------------------------
+batch-dependent reduction  7                               
+batch-invariant reduction  1                               
+Thinking Machines Lab saw 80 unique outputs from 1,000 greedy runs, all identical with
+batch-invariant kernels. This toy model shows the same mechanism at smaller scale.
+
+Drill B: release drift against a golden reference
+=================================================
+candidate              tolerance  golden gate
+---------------------  ---------  -----------
+same engine            1e-06      match      
+FP8 scale drift        0.001      DRIFT      
+new attention backend  1e-06      match
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 8 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: signed golden reference
+=================================
+oracle                            sha256 (first 16)  decision
+--------------------------------  -----------------  --------
+approved, read-only               ade9ed893bd18b2d   use     
+tampered oracle                   ddb4edbafe24f89d   REJECT  
+approved, but writable by probes  ade9ed893bd18b2d   REJECT  
+If an attacker can rewrite the oracle, every correctness check becomes a rubber stamp.
+```
+
+Compare this with the Security & hardening section of [Lesson 87](/lessons/87-inference-correctness-batch-invariance-sdc).
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: probe decisions across a fleet (simulated)
+===============================================
+policy                   quarantined  held by cap
+-----------------------  -----------  -----------
+quarantine on first bad  5            0          
+2 recurrences            1            0          
+2 recurrences, cap 3     1            0          
+
+Probe false-positive drain storm: a bad fixture marks every node bad
+====================================================================
+no cap: quarantined=200 held=0
+cap 3: quarantined=3 held=197
+ECC protects memory; it doesn't prove the Tensor Core multiplied correctly.
+```
+
+Compare this with the SRE focus section of [Lesson 87](/lessons/87-inference-correctness-batch-invariance-sdc).
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-87" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Sum values in splits contiguous chunks, then sum the chunk sums"}, {"id": "3", "label": "TODO 2: A batch-invariant reduction: always sum in the same fixed order"}, {"id": "4", "label": "TODO 3: True if any position differs by more than tolerance"}, {"id": "5", "label": "TODO 4: Decide whether to quarantine a node after probe results"}, {"id": "6", "label": "Ran the failure drill and explained what happened"}, {"id": "7", "label": "Completed the security-hardening step"}, {"id": "8", "label": "Recorded the SRE/SLI check"}, {"id": "9", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not run GPU kernels, vLLM batch-invariant mode, or real faulty hardware. The float32 rounding is real; the batch-shape mapping is a model.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 87](/lessons/87-inference-correctness-batch-invariance-sdc)
+- [Learn 87](/learn/87-inference-correctness-batch-invariance-sdc)
+- [All lesson labs](/labs/lessons)

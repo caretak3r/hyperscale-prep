@@ -1,0 +1,472 @@
+---
+title: "Lab 82 — Heterogeneous accelerators: FP8 compatibility, pool placement, compile caches and isolation"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 82 — Heterogeneous accelerators: FP8 compatibility, pool placement, compile caches and isolation
+
+Lesson: [Lesson 82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium) · Learn: [Learn 82](/learn/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium) · Code: [labs/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium) · About 60-90 minutes
+
+## Goal
+
+You'll implement 4 small functions that capture the decisions in Lesson 82, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 82 covers Heterogeneous accelerator fleets at scale (NVIDIA, AMD ROCm, Google TPU & AWS Trainium as one platform). This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: a CPU simulation of placement across NVIDIA, AMD, TPU and Trainium pools. It does not run on AMD, TPU or Trainium hardware, and it does not compile models. Pool behavior is modeled with simple rules. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+GPU pool isolation overlaps [Lab 18](/labs/lessons/18-gpu-node-pools-mig-timeslicing).
+
+```mermaid
+flowchart LR
+  L["Lesson 82"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 82](/learn/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_fp8 (test_exercises.Todo1.test_fp8) ... ERROR
+test_first_certified (test_exercises.Todo2.test_first_certified) ... ERROR
+test_none (test_exercises.Todo2.test_none) ... ERROR
+test_session_pinned (test_exercises.Todo2.test_session_pinned) ... ERROR
+test_cache (test_exercises.Todo3.test_cache) ... ERROR
+test_isolation (test_exercises.Todo4.test_isolation) ... ERROR
+
+======================================================================
+ERROR: test_fp8 (test_exercises.Todo1.test_fp8)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/test_exercises.py", line 10, in test_fp8
+    self.assertTrue(impl.fp8_compatible("E4M3FN", "E4M3FN", False))
+                    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/exercises.py", line 15, in fp8_compatible
+    raise NotImplementedError("TODO 1: implement fp8_compatible in exercises.py")
+NotImplementedError: TODO 1: implement fp8_compatible in exercises.py
+
+======================================================================
+ERROR: test_first_certified (test_exercises.Todo2.test_first_certified)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/test_exercises.py", line 21, in test_first_certified
+    self.assertEqual(impl.place({"certified": ["amd", "tpu"], "session_pool": None}, POOLS), "amd")
+                     ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/exercises.py", line 30, in place
+    raise NotImplementedError("TODO 2: implement place in exercises.py")
+NotImplementedError: TODO 2: implement place in exercises.py
+
+======================================================================
+ERROR: test_none (test_exercises.Todo2.test_none)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/test_exercises.py", line 28, in test_none
+    self.assertIsNone(impl.place({"certified": ["tpu"], "session_pool": None}, POOLS))
+                      ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/exercises.py", line 30, in place
+    raise NotImplementedError("TODO 2: implement place in exercises.py")
+NotImplementedError: TODO 2: implement place in exercises.py
+
+======================================================================
+ERROR: test_session_pinned (test_exercises.Todo2.test_session_pinned)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/test_exercises.py", line 24, in test_session_pinned
+    self.assertEqual(impl.place({"certified": ["nvidia", "amd"], "session_pool": "amd"}, POOLS), "amd")
+                     ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/exercises.py", line 30, in place
+    raise NotImplementedError("TODO 2: implement place in exercises.py")
+NotImplementedError: TODO 2: implement place in exercises.py
+
+======================================================================
+ERROR: test_cache (test_exercises.Todo3.test_cache)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/test_exercises.py", line 34, in test_cache
+    self.assertTrue(impl.compile_cache_ready(pool, {"warm": True, "read_only": True, "compiler_version": "2.1"}))
+                    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/exercises.py", line 41, in compile_cache_ready
+    raise NotImplementedError("TODO 3: implement compile_cache_ready in exercises.py")
+NotImplementedError: TODO 3: implement compile_cache_ready in exercises.py
+
+======================================================================
+ERROR: test_isolation (test_exercises.Todo4.test_isolation)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/test_exercises.py", line 42, in test_isolation
+    self.assertTrue(impl.isolation_ok({"isolation": "mig"}, True))
+                    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium/exercises.py", line 51, in isolation_ok
+    raise NotImplementedError("TODO 4: implement isolation_ok in exercises.py")
+NotImplementedError: TODO 4: implement isolation_ok in exercises.py
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.002s
+
+FAILED (errors=6)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_fp8 (test_exercises.Todo1.test_fp8) ... ok
+test_first_certified (test_exercises.Todo2.test_first_certified) ... ok
+test_none (test_exercises.Todo2.test_none) ... ok
+test_session_pinned (test_exercises.Todo2.test_session_pinned) ... ok
+test_cache (test_exercises.Todo3.test_cache) ... ok
+test_isolation (test_exercises.Todo4.test_isolation) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: placement across silicon pools (simulated)
+====================================================
+request        certified on            session pool  placed on  
+-------------  ----------------------  ------------  -----------
+chat-new       nvidia-h100,amd-mi300x  -             nvidia-h100
+chat-followup  nvidia-h100,amd-mi300x  amd-mi300x    amd-mi300x 
+batch-embed    tpu-v6e,trainium2       -             tpu-v6e    
+uncertified    trainium2               -             pending    
+
+Fallback to secondary silicon happens only when the model is certified on both.
+```
+
+## Step 3 — TODO 1: `fp8_compatible`
+
+Return True if an FP8 checkpoint can run on a device.
+
+If checkpoint_format == device_format, return True.
+Otherwise return True only if recalibrated is True.
+Example formats: "E4M3FN" (H100), "E4M3FNUZ" (MI300X).
+
+Edit `fp8_compatible` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `fp8_compatible` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def fp8_compatible(checkpoint_format, device_format, recalibrated):
+    return checkpoint_format == device_format or bool(recalibrated)
+```
+
+</details>
+
+## Step 4 — TODO 2: `place`
+
+Choose a silicon pool for a serving request.
+
+request has keys certified (list of pool names the model is certified on) and
+session_pool (pool name of an earlier turn, or None).
+pools is a list of dicts with name, free (accelerators) and ready (bool).
+Rules, in order:
+  1. If session_pool is set, use it only if that pool is ready, has free > 0 and is
+     certified; otherwise return None (never move a session across vendors).
+  2. Otherwise pick the first pool in list order that is ready, has free > 0 and is certified.
+  3. If none fits, return None.
+
+Edit `place` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `place` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def place(request, pools):
+    certified = request.get("certified", [])
+    session_pool = request.get("session_pool")
+    if session_pool:
+        for p in pools:
+            if p["name"] == session_pool and _usable(p, certified):
+                return p["name"]
+        return None
+    for p in pools:
+        if _usable(p, certified):
+            return p["name"]
+    return None
+```
+
+</details>
+
+## Step 5 — TODO 3: `compile_cache_ready`
+
+Return True if a TPU/Trainium pool may autoscale.
+
+cache has keys warm (bool), read_only (bool) and compiler_version.
+pool has key compiler_version.
+Ready only if warm and read_only are True and the compiler versions match.
+NVIDIA and AMD pools (pool["needs_aot_cache"] is False) are always ready.
+
+Edit `compile_cache_ready` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `compile_cache_ready` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def compile_cache_ready(pool, cache):
+    if not pool.get("needs_aot_cache", False):
+        return True
+    return (cache.get("warm") is True and cache.get("read_only") is True
+            and cache.get("compiler_version") == pool.get("compiler_version"))
+```
+
+</details>
+
+## Step 6 — TODO 4: `isolation_ok`
+
+Return True if the pool's isolation meets the requirement.
+
+pool["isolation"] is one of "mig", "partition", "time-slicing", "none".
+If tenant_isolation_required is False, return True.
+Otherwise return True only for "mig" or "partition".
+
+Edit `isolation_ok` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `isolation_ok` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def isolation_ok(pool, tenant_isolation_required):
+    if not tenant_isolation_required:
+        return True
+    return pool.get("isolation") in ("mig", "partition")
+```
+
+</details>
+
+## Step 7 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: FP8 checkpoint formats
+===============================
+checkpoint  device    recalibrated  decision                
+----------  --------  ------------  ------------------------
+E4M3FN      E4M3FN    no            run                     
+E4M3FN      E4M3FNUZ  no            BLOCK: recalibrate first
+E4M3FN      E4M3FNUZ  yes           run                     
+Deploying an H100 E4M3FN checkpoint on MI300X (E4M3FNUZ) without recalibration silently degrades accuracy.
+
+Drill B: prefix-cache hits when follow-up turns are routed across vendors
+=========================================================================
+routing                            prefix-cache hit rate (simulated)
+---------------------------------  ---------------------------------
+round-robin across NVIDIA and AMD  43.0%                            
+session pinned to one pool         81.8%                            
+The lesson reports a collapse from 75% to 20% under multi-silicon round-robin.
+
+Drill C: autoscale readiness for TPU/Trainium compile caches
+============================================================
+cache state                     scale-out              
+------------------------------  -----------------------
+warm, read-only, same compiler  scale out (~30 s)      
+compiler patch bump             compile storm (~15 min)
+cold cache                      compile storm (~15 min)
+writable cache                  compile storm (~15 min)
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 8 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: isolation per pool for multi-tenant serving
+=====================================================
+pool         isolation     multi-tenant verdict        
+-----------  ------------  ----------------------------
+nvidia-h100  mig           ok                          
+amd-mi300x   partition     ok                          
+tpu-v6e      partition     ok                          
+trainium2    time-slicing  NOT ALLOWED for multi-tenant
+
+Security is only as strong as the weakest silicon pool: hardware MIG on NVIDIA doesn't
+protect tenants if failover drops them onto unisolated time-sliced GPUs elsewhere.
+```
+
+Compare this with the Security & hardening section of [Lesson 82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium).
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: per-silicon SLIs (simulated)
+=================================
+silicon_pool  TTFT p95 ms  TPOT ms  golden-set drift  AOT cache hit  verdict    
+------------  -----------  -------  ----------------  -------------  -----------
+nvidia-h100   182.2        22       0                 1              ok         
+amd-mi300x    199.7        21       0.012             1              ok         
+tpu-v6e       216.2        24       0.018             0.97           ok         
+trainium2     250.6        26       0.041             0.62           investigate
+
+Normalize vendor metrics into accel_* recording rules. Promise statistical quality
+equivalence, never bit-exact identical outputs across vendors.
+```
+
+Compare this with the SRE focus section of [Lesson 82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium).
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-82" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Return True if an FP8 checkpoint can run on a device"}, {"id": "3", "label": "TODO 2: Choose a silicon pool for a serving request"}, {"id": "4", "label": "TODO 3: Return True if a TPU/Trainium pool may autoscale"}, {"id": "5", "label": "TODO 4: Return True if the pool's isolation meets the requirement"}, {"id": "6", "label": "Ran the failure drill and explained what happened"}, {"id": "7", "label": "Completed the security-hardening step"}, {"id": "8", "label": "Recorded the SRE/SLI check"}, {"id": "9", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not run on AMD, TPU or Trainium hardware, and it does not compile models. Pool behavior is modeled with simple rules.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 82](/lessons/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium)
+- [Learn 82](/learn/82-heterogeneous-accelerator-fleets-nvidia-amd-tpu-trainium)
+- [All lesson labs](/labs/lessons)
