@@ -1,0 +1,383 @@
+---
+title: "Lab 77 — Multimodal serving: measure image token costs and encoder caching on your RTX 3090 and simulate media admission and EPD capacity"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 77 — Multimodal serving: measure image token costs and encoder caching on your RTX 3090 and simulate media admission and EPD capacity
+
+Lesson: [Lesson 77 — Multimodal serving as a platform product: encoder/prefill/decode disaggregation and vision-encoder pools, multimodal processor and encoder caches, image and audio preprocessing CPU budgets, per-modality capacity math and SLOs, and securing media inputs](/lessons/77-multimodal-serving-platform) · Learn: [Learn 77](/learn/77-multimodal-serving-platform) · Code: [labs/lessons/77-multimodal-serving-platform](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/77-multimodal-serving-platform) · About 60-90 minutes
+
+## Goal
+
+You'll serve SmolVLM-256M on your RTX 3090, with a CPU fallback, and measure how images change prompt tokens and time to first token, how processor settings decide tokens per image, and what an encoder cache saves. Then you'll simulate media admission limits, processor and encoder caches, and encoder/prefill/decode capacity, and break the platform with oversized media and a cache shared across tenants.
+
+Lesson 77 covers multimodal serving as a platform product: encoder/prefill/decode disaggregation and vision-encoder pools, multimodal processor and encoder caches, image and audio preprocessing CPU budgets, per-modality capacity math and SLOs, and securing media inputs. This lab runs a real small vision-language model on one GPU and simulates fleet behavior.
+
+## What this lab simulates, and what it doesn't
+
+The GPU step runs a real small vision-language model on one GPU and a small encoder cache keyed by image digest. It does not run vLLM or SGLang multimodal serving, encoder disaggregation, remote media fetches or production processor caches. Admission, cache isolation and EPD capacity scenarios are **simulations** with assumed throughputs.
+
+```mermaid
+flowchart LR
+  U["Request with media URL or upload"] --> G["Gateway: host allowlist, bytes and pixel budgets"]
+  G --> P["Processor: decode, resize, tiles"]
+  P --> E["Vision encoder or encoder cache"]
+  E --> L["Language model prefill and decode"]
+  L --> R["Response"]
+```
+
+## Concepts you'll use
+
+**Media becomes tokens.** Images, audio and video are turned into tokens by the processor; processor settings decide how many, and tokens drive GPU cost.
+
+**Encoder caches save repeated work.** Caching encoder outputs by media digest avoids re-encoding repeated images, but cache keys must include tenant identity.
+
+**Media inputs are untrusted.** Check hosts, redirects, bytes and pixel dimensions before fetching and decoding; decoders are native code.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 77 — Multimodal serving as a platform product: encoder/prefill/decode disaggregation and vision-encoder pools, multimodal processor and encoder caches, image and audio preprocessing CPU budgets, per-modality capacity math and SLOs, and securing media inputs](/lessons/77-multimodal-serving-platform), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/77-multimodal-serving-platform
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_admit (test_exercises.Todo1.test_admit) ... ERROR
+test_cache (test_exercises.Todo2.test_cache) ... ERROR
+test_capacity (test_exercises.Todo3.test_capacity) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_admit (test_exercises.Todo1.test_admit) ... ok
+test_cache (test_exercises.Todo2.test_cache) ... ok
+test_capacity (test_exercises.Todo3.test_capacity) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: media admission
+=========================
+request                  decision  reasons
+-----------------------  --------  -------
+allowed host, 1024x1024  admit     -      
+uploaded image, 512x512  admit     -      
+EPD capacity for 20 requests/s with 1 image each: encoder 1, prefill 1, decode 2, total 4 GPUs
+```
+
+## Step 3 — TODO 1: admit or reject media inputs
+
+item is a dict with optional keys host, redirects (int), bytes, width, height, items (int, number of media items in the request). policy has allowed_hosts (list), max_redirects, max_bytes, max_pixels and max_items. Return dict with admitted (bool) and reasons (sorted list). Reasons: 'host_not_allowed' if host is set and not in allowed_hosts; 'redirect' if redirects > max_redirects; 'bytes' if bytes > max_bytes; 'pixels' if width * height > max_pixels; 'too_many_items' if items > max_items. Missing item keys skip that check.
+
+Edit `admit_media` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Collect all reasons, then sort.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def admit_media(item, policy):
+    reasons = []
+    if "host" in item and item["host"] not in policy.get("allowed_hosts", []):
+        reasons.append("host_not_allowed")
+    if item.get("redirects", 0) > policy.get("max_redirects", 0):
+        reasons.append("redirect")
+    if item.get("bytes", 0) > policy.get("max_bytes", float("inf")):
+        reasons.append("bytes")
+    if item.get("width", 0) * item.get("height", 0) > policy.get("max_pixels", float("inf")):
+        reasons.append("pixels")
+    if item.get("items", 1) > policy.get("max_items", float("inf")):
+        reasons.append("too_many_items")
+    return {"admitted": not reasons, "reasons": sorted(reasons)}
+```
+
+</details>
+
+## Step 4 — TODO 2: simulate an encoder cache keyed by tenant and media
+
+requests is a list of (tenant, media_digest). Keep an LRU cache of capacity entries. The key is (tenant, media_digest) if isolate_tenants else media_digest. A hit costs 0 encoder ms; a miss costs encode_ms and inserts the key, evicting the least recently used entry if over capacity. A hit is 'cross_tenant' if the cached entry was last stored by a different tenant. Return dict with hits, misses, cross_tenant_hits, evictions and encoder_ms.
+
+Edit `encoder_cache` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Store the tenant that inserted each key alongside the LRU order.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def encoder_cache(requests, capacity, isolate_tenants=True, encode_ms=40.0):
+    order = []
+    owner = {}
+    hits = misses = cross = evictions = 0
+    encoder_ms = 0.0
+    for tenant, digest in requests:
+        key = (tenant, digest) if isolate_tenants else digest
+        if key in order:
+            hits += 1
+            if owner.get(key) != tenant:
+                cross += 1
+            order.remove(key)
+        else:
+            misses += 1
+            encoder_ms += encode_ms
+        order.append(key)
+        owner[key] = tenant
+        if len(order) > capacity:
+            old = order.pop(0)
+            owner.pop(old, None)
+            evictions += 1
+    return {"hits": hits, "misses": misses, "cross_tenant_hits": cross, "evictions": evictions, "encoder_ms": encoder_ms}
+```
+
+</details>
+
+## Step 5 — TODO 3: size encoder, prefill and decode pools
+
+Compute GPUs per stage, rounding up: encoder = requests_per_s * images_per_request / encoder_images_per_s; prefill = requests_per_s * (images_per_request * tokens_per_image + text_tokens) / prefill_tokens_per_s; decode = requests_per_s * output_tokens / decode_tokens_per_s. Return dict with encoder, prefill, decode and total. If images_per_request is 0, encoder is 0.
+
+Edit `epd_capacity` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Use math.ceil.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def epd_capacity(requests_per_s, images_per_request, encoder_images_per_s, prefill_tokens_per_s, tokens_per_image, text_tokens, decode_tokens_per_s, output_tokens):
+    import math
+    encoder = math.ceil(requests_per_s * images_per_request / encoder_images_per_s) if images_per_request else 0
+    prefill = math.ceil(requests_per_s * (images_per_request * tokens_per_image + text_tokens) / prefill_tokens_per_s)
+    decode = math.ceil(requests_per_s * output_tokens / decode_tokens_per_s)
+    return {"encoder": encoder, "prefill": prefill, "decode": decode, "total": encoder + prefill + decode}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A sends hostile or oversized media through admission. Drill B compares an encoder cache isolated by tenant with one shared across tenants. Drill C varies images per request and shows how the encoder, prefill and decode balance changes.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: hostile or oversized media
+===================================
+request                         decision  reasons         
+------------------------------  --------  ----------------
+metadata address                reject    host_not_allowed
+allowlisted host redirects      reject    redirect        
+decompression bomb 30000x30000  reject    pixels          
+oversized upload                reject    bytes           
+20 images in one request        reject    too_many_items  
+
+Drill B: encoder cache with and without tenant isolation
+========================================================
+cache                  hits  misses  cross-tenant hits  evictions  encoder ms
+---------------------  ----  ------  -----------------  ---------  ----------
+isolated by tenant     231   369     0                  337        14760     
+shared across tenants  474   126     324                94         5040      
+Cross-tenant hits can leak, through timing, that another tenant processed the same media.
+
+Drill C: images per request change the EPD balance
+==================================================
+images per request  encoder GPUs  prefill GPUs  decode GPUs  total GPUs
+------------------  ------------  ------------  -----------  ----------
+0                   0             1             2            3         
+1                   1             1             2            4         
+2                   2             2             2            6         
+4                   4             3             2            9
+```
+
+Answer these in your notes:
+
+1. Which media requests were rejected, and for which reasons?
+2. What did sharing the encoder cache across tenants expose?
+3. Which stage grew fastest as images per request increased?
+
+## Step 7 — Measure multimodal costs on your RTX 3090
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install torch transformers pillow
+python3 gpu_multimodal.py
+```
+
+CPU fallback:
+
+```bash
+LAB_DEVICE=cpu python3 gpu_multimodal.py
+```
+
+
+**Expected (CPU fallback measured on the build machine; illustrative for the GPU):** a text-only request had 21 prompt tokens, while one image raised it to 1,142 tokens and took much longer to produce its first tokens. With image splitting on, every image size from 256x256 to 2048x2048 became 17 tiles and 1,142 prompt tokens; with splitting off, each image became 1 tile and 82 tokens. Processor settings, not the uploaded resolution, decided tokens per image. Two and four images scaled prompt tokens to 2,269 and 4,523. Encoding a repeated 1024x1024 image took about 5.7 s on CPU the first time and about 16 ms on a cache hit. Admission rejected 2048x2048 and 8000x8000 images against a 4-megapixel budget using only the header.
+
+## Step 8 — Security hardening
+
+The security scenario reviews URL fetch policy, media budgets, decoder sandboxing, cache keys and precomputed embeddings.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: multimodal media inputs
+=================================
+control                 configuration                                                                     verdict
+----------------------  --------------------------------------------------------------------------------  -------
+URL fetch               host allowlist, no redirects, egress proxy blocks private and metadata addresses  ok     
+URL fetch               engine fetches any URL the request supplies                                       REVIEW 
+budgets                 bytes, pixels, items and duration checked before decode                           ok     
+decoders                run sandboxed with resource limits                                                ok     
+caches                  keys include tenant identity                                                      ok     
+precomputed embeddings  validated shapes and sizes like media                                             ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports per-class TTFT, TPOT and goodput, processor cache hits and media rejections.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+class        TTFT p95  TPOT p95  goodput
+-----------  --------  --------  -------
+text         240 ms    21 ms     99.2%  
+image        780 ms    23 ms     97.5%  
+multi-image  1,650 ms  26 ms     94.1%  
+processor cache hit ratio: 31% (illustrative)
+media rejections: host_not_allowed 12, pixels 7, too_many_items 3 (illustrative)
+Example SLOs: per-class TTFT and TPOT within target; goodput per class within target.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-77" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: admit or reject media inputs"}, {"id": "3", "label": "TODO 2: simulate an encoder cache keyed by tenant and media"}, {"id": "4", "label": "TODO 3: size encoder, prefill and decode pools"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why check pixel dimensions before decoding?</summary>
+
+A small compressed file can decode into a huge image that exhausts memory or CPU; the header gives dimensions cheaply.
+
+</details>
+
+<details>
+<summary>2. Why include tenant identity in encoder cache keys?</summary>
+
+Shared cache entries can reveal through timing that another tenant processed the same media.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 77 — Multimodal serving as a platform product: encoder/prefill/decode disaggregation and vision-encoder pools, multimodal processor and encoder caches, image and audio preprocessing CPU budgets, per-modality capacity math and SLOs, and securing media inputs](/lessons/77-multimodal-serving-platform)
+- [Learn 77](/learn/77-multimodal-serving-platform)
+- [All lesson labs](/labs/lessons)

@@ -1,0 +1,378 @@
+---
+title: "Lab 78 — Realtime speech and voice serving: transcribe on your RTX 3090 and simulate turn latency, barge-in and stream slots"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 78 — Realtime speech and voice serving: transcribe on your RTX 3090 and simulate turn latency, barge-in and stream slots
+
+Lesson: [Lesson 78 — Realtime speech and voice serving as a platform product: streaming ASR/TTS and realtime APIs (WebSocket/WebRTC), per-stream capacity and session affinity, barge-in and end-of-turn latency budgets as SLOs, audio-specific autoscaling, and securing live audio streams](/lessons/78-realtime-speech-voice-serving-platform) · Learn: [Learn 78](/learn/78-realtime-speech-voice-serving-platform) · Code: [labs/lessons/78-realtime-speech-voice-serving-platform](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/78-realtime-speech-voice-serving-platform) · About 60-90 minutes
+
+## Goal
+
+You'll synthesize a short utterance with ffmpeg, transcribe it with Whisper tiny on your RTX 3090, with a CPU fallback, and measure latency, real-time factor, partial transcripts and batching. Then you'll simulate turn latency budgets, barge-in, end-of-turn timeouts and stream-slot capacity, and break the platform with slow turns and leaked slots.
+
+Lesson 78 covers realtime speech and voice serving platforms: streaming ASR, LLM and TTS pipelines, turn detection, barge-in, stream slots and concurrency, and securing voice sessions. This lab runs real speech recognition on one GPU and simulates voice-agent behavior.
+
+## What this lab simulates, and what it doesn't
+
+The GPU step runs real speech recognition with Whisper tiny on synthesized audio, including partial transcripts on growing prefixes and batching. It does not run streaming ASR servers, TTS, a voice agent, WebRTC, an SFU or TURN. Turn latency, barge-in and slot scenarios are **simulations** with assumed stage timings; the end-of-turn detector is a simple energy threshold.
+
+```mermaid
+flowchart LR
+  U["User audio"] --> V["VAD and end-of-turn detection"]
+  V --> A["Streaming ASR"]
+  A --> L["LLM"]
+  L --> T["TTS"]
+  T --> S["First agent audio"]
+  U -. barge-in .-> T
+```
+
+## Concepts you'll use
+
+**Turn latency is a budget.** From the end of the user's turn to the first agent audio, endpointing, ASR, LLM and TTS each spend part of a budget around 1.2 s.
+
+**Real-time factor.** RTF is compute time divided by audio duration; below 1 means faster than real time, and TTS with RTF at or above 1 causes audible gaps.
+
+**Slots bound concurrency.** Each streaming session holds a slot; leaked slots reduce capacity even when traffic is flat.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 78 — Realtime speech and voice serving as a platform product: streaming ASR/TTS and realtime APIs (WebSocket/WebRTC), per-stream capacity and session affinity, barge-in and end-of-turn latency budgets as SLOs, audio-specific autoscaling, and securing live audio streams](/lessons/78-realtime-speech-voice-serving-platform), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/78-realtime-speech-voice-serving-platform
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_turn (test_exercises.Todo1.test_turn) ... ERROR
+test_barge (test_exercises.Todo2.test_barge) ... ERROR
+test_slots (test_exercises.Todo3.test_slots) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_turn (test_exercises.Todo1.test_turn) ... ok
+test_barge (test_exercises.Todo2.test_barge) ... ok
+test_slots (test_exercises.Todo3.test_slots) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: turn latency budget of 1,200 ms
+=========================================
+stage            ms  
+---------------  ----
+endpoint         500 
+asr              150 
+llm_ttft         250 
+tts_first_audio  120 
+network          60  
+total            1080
+within budget: yes; largest stage: endpoint
+```
+
+## Step 3 — TODO 1: compute turn latency and budget status
+
+stages maps stage name -> milliseconds, for example endpoint, asr, llm_ttft, tts_first_audio and network. Return dict with total_ms (sum), budget_ms, within_budget (total &lt;= budget), over_ms (max(0, total - budget)) and largest_stage (name with the largest value; ties choose the alphabetically first name).
+
+Edit `turn_latency` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Sort by (-value, name) to break ties.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def turn_latency(stages, budget_ms=1200):
+    total = sum(stages.values())
+    largest = sorted(stages, key=lambda k: (-stages[k], k))[0] if stages else None
+    return {"total_ms": total, "budget_ms": budget_ms, "within_budget": total <= budget_ms,
+            "over_ms": max(0, total - budget_ms), "largest_stage": largest}
+```
+
+</details>
+
+## Step 4 — TODO 2: simulate barge-in stop latency
+
+events is a list of dicts with time_ms (user starts speaking during agent speech) and buffered_ms (agent audio already buffered ahead of real time). For each event, stop latency = detect_ms + flush_ms + buffered_ms, because buffered audio keeps playing until flushed. Return dict with stop_latencies (list), p95_ms (nearest-rank p95: sort and take index ceil(0.95 * n) - 1) and max_ms.
+
+Edit `barge_in` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Use math.ceil for nearest rank.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def barge_in(events, detect_ms=120, flush_ms=80):
+    import math
+    lat = [detect_ms + flush_ms + e.get("buffered_ms", 0) for e in events]
+    if not lat:
+        return {"stop_latencies": [], "p95_ms": 0, "max_ms": 0}
+    s = sorted(lat)
+    p95 = s[max(0, math.ceil(0.95 * len(s)) - 1)]
+    return {"stop_latencies": lat, "p95_ms": p95, "max_ms": s[-1]}
+```
+
+</details>
+
+## Step 5 — TODO 3: track stream slots and leaked slots
+
+events is a list of (kind, session) where kind is 'start', 'end' or 'leak' (a session that ended without releasing its slot). Track active sessions and leaked slots. A start is admitted if active + leaked &lt; capacity, otherwise rejected. 'end' releases the session's slot if it holds one. 'leak' moves the session's slot to leaked if it holds one. Return dict with admitted, rejected, leaked, in_use (active + leaked at the end), saturation (in_use / capacity) and peak.
+
+Edit `slot_capacity` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Keep a set of active sessions and a count of leaked slots.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def slot_capacity(events, capacity):
+    active = set()
+    leaked = admitted = rejected = peak = 0
+    for kind, session in events:
+        if kind == "start":
+            if len(active) + leaked < capacity:
+                active.add(session)
+                admitted += 1
+            else:
+                rejected += 1
+        elif kind == "end":
+            active.discard(session)
+        elif kind == "leak":
+            if session in active:
+                active.discard(session)
+                leaked += 1
+        peak = max(peak, len(active) + leaked)
+    in_use = len(active) + leaked
+    return {"admitted": admitted, "rejected": rejected, "leaked": leaked, "in_use": in_use,
+            "saturation": in_use / capacity if capacity else 0.0, "peak": peak}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A adds slow endpointing, LLM TTFT and TTS stages to the turn budget. Drill B increases audio buffered ahead of real time and measures barge-in stop latency. Drill C leaks stream slots and shows rejected sessions.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: turn latency under slow stages
+=======================================
+case                    turn ms  within budget  over ms  largest stage
+----------------------  -------  -------------  -------  -------------
+healthy                 1080     yes            0        endpoint     
+turn-detector fallback  1680     no             480      endpoint     
+LLM TTFT tail           1730     no             530      llm_ttft     
+slow TTS first audio    1410     no             210      endpoint     
+
+Drill B: barge-in with audio buffered ahead of real time
+========================================================
+case                stop latency p95 ms  max ms
+------------------  -------------------  ------
+small buffer        380                  380   
+moderate buffer     680                  680   
+TTS runs far ahead  1480                 1480  
+
+Drill C: leaked stream slots
+============================
+leak share  admitted  rejected  leaked slots  final saturation
+----------  --------  --------  ------------  ----------------
+0.00%       215       0         0             75.00%          
+5.00%       215       0         10            100.00%         
+20.00%      184       31        28            100.00%         
+Capacity 40 slots.
+```
+
+Answer these in your notes:
+
+1. Which slow stage pushed the turn over budget?
+2. How did buffered audio change barge-in stop latency?
+3. How did leaked slots affect rejected sessions?
+
+## Step 7 — Transcribe speech on your RTX 3090
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install torch transformers numpy
+ffmpeg -version | head -1
+python3 gpu_speech.py
+```
+
+CPU fallback:
+
+```bash
+LAB_DEVICE=cpu python3 gpu_speech.py
+```
+
+The script uses ffmpeg's flite filter to synthesize the utterance. If ffmpeg has no flite support, record or supply a 16 kHz mono WAV and adapt the script to read it.
+
+**Expected (CPU fallback measured on the build machine; illustrative for the GPU):** the 5.38 s synthesized utterance was transcribed as "Please schedule the training job on 4GPUS and send me the results when it finishes." with WER 0.12 against the reference sentence. Partial transcripts on growing prefixes became more complete as more audio arrived. A batch of 8 utterances had higher throughput than transcribing them one at a time. The end-of-turn detector declared the end of the turn 0.22 s, 0.52 s and 1.12 s after the audio ended for silence timeouts of 300, 600 and 1,200 ms.
+
+## Step 8 — Security hardening
+
+The security scenario reviews stream tokens, TURN credentials, abuse limits, recordings and voice cloning consent.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: realtime voice sessions
+=================================
+control        configuration                                             verdict
+-------------  --------------------------------------------------------  -------
+stream tokens  ephemeral, scoped, short TTL, minted server-side          ok     
+stream tokens  long-lived tokens embedded in clients                     REVIEW 
+TURN           ephemeral credentials, no private or metadata peers       ok     
+abuse          limits on session length and audio faster than real time  ok     
+recordings     encrypted, retention enforced, recorder-only access       ok     
+voice cloning  consent and provenance recorded per voice                 ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports turn latency, barge-in stop latency and stream-slot saturation.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+turn latency: 1160 ms, within 1,200 ms budget: yes
+barge-in stop latency p95: 530 ms
+stream-slot saturation: 75.00%
+ASR real-time factor comes from the GPU step; TTS time to first audio comes from the TTS tier.
+Example SLOs: turn latency p95 within budget per tier; barge-in stop latency within target; slot saturation below 85%.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-78" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute turn latency and budget status"}, {"id": "3", "label": "TODO 2: simulate barge-in stop latency"}, {"id": "4", "label": "TODO 3: track stream slots and leaked slots"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What makes up turn latency?</summary>
+
+End-of-turn detection, ASR finalization, LLM time to first token, TTS time to first audio and network transport.
+
+</details>
+
+<details>
+<summary>2. Why do leaked slots hurt capacity?</summary>
+
+They stay counted as in use after the session ends, so new sessions are rejected even when real traffic is flat.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 78 — Realtime speech and voice serving as a platform product: streaming ASR/TTS and realtime APIs (WebSocket/WebRTC), per-stream capacity and session affinity, barge-in and end-of-turn latency budgets as SLOs, audio-specific autoscaling, and securing live audio streams](/lessons/78-realtime-speech-voice-serving-platform)
+- [Learn 78](/learn/78-realtime-speech-voice-serving-platform)
+- [All lesson labs](/labs/lessons)

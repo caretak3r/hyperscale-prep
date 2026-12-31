@@ -1,0 +1,400 @@
+---
+title: "Lab 75 — Structured outputs and tool calling: constrain decoding on your RTX 3090 and simulate grammar caches and parser drift"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 75 — Structured outputs and tool calling: constrain decoding on your RTX 3090 and simulate grammar caches and parser drift
+
+Lesson: [Lesson 75 — Structured outputs and tool calling as a platform product: guided-decoding backends in vLLM and SGLang, schema compile caches and per-request grammar cost, tool-call parser drift, parse-failure and schema-validity SLOs, and securing tool schemas and function-call outputs](/lessons/75-structured-outputs-tool-calling-platform) · Learn: [Learn 75](/learn/75-structured-outputs-tool-calling-platform) · Code: [labs/lessons/75-structured-outputs-tool-calling-platform](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/75-structured-outputs-tool-calling-platform) · About 60-90 minutes
+
+## Goal
+
+You'll compare free generation with schema-constrained decoding on Qwen2.5-0.5B on your RTX 3090, with a CPU fallback, and check which outputs are valid JSON for the schema. Then you'll simulate a grammar compile cache, classify tool-call outcomes the way a gateway does, and break the platform with a flood of new schemas and a parser that fails open.
+
+Lesson 75 covers structured outputs and tool calling as a platform product: guided-decoding backends, schema compile caches and per-request grammar cost, tool-call parser drift, parse-failure and schema-validity SLOs, and securing tool schemas and function-call outputs. This lab runs real constrained decoding on one GPU and simulates the platform behavior around it.
+
+## What this lab simulates, and what it doesn't
+
+The GPU step runs real schema-constrained decoding with a small teaching grammar on one model. It does not run vLLM or SGLang guided-decoding backends (xgrammar, outlines), their compile caches or tool-call parsers. The grammar cache and parser scenarios are **simulations** with assumed compile costs.
+
+```mermaid
+flowchart LR
+  R["Request with JSON schema or tools"] --> G["Gateway: validate schema"]
+  G --> C["Grammar compile cache"]
+  C --> D["Constrained decoding: mask invalid tokens"]
+  D --> P["Tool-call parser"]
+  P --> V["Validate arguments against schema"]
+  V --> S["SLIs: parsed, leaked, invalid, truncated"]
+```
+
+## Concepts you'll use
+
+**Constrained decoding masks invalid tokens.** At each step the grammar allows only tokens that can continue a valid output, so the result matches the schema.
+
+**Grammar compile caches matter.** The first request for a schema pays the compile cost; a flood of new schemas evicts cached ones.
+
+**Structured failures return HTTP 200.** Truncated JSON, leaked tool markup and invalid arguments look successful to availability checks, so gateways must inspect responses.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 75 — Structured outputs and tool calling as a platform product: guided-decoding backends in vLLM and SGLang, schema compile caches and per-request grammar cost, tool-call parser drift, parse-failure and schema-validity SLOs, and securing tool schemas and function-call outputs](/lessons/75-structured-outputs-tool-calling-platform), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/75-structured-outputs-tool-calling-platform
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_valid (test_exercises.Todo1.test_valid) ... ERROR
+test_cache (test_exercises.Todo2.test_cache) ... ERROR
+test_classify (test_exercises.Todo3.test_classify) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_valid (test_exercises.Todo1.test_valid) ... ok
+test_cache (test_exercises.Todo2.test_cache) ... ok
+test_classify (test_exercises.Todo3.test_classify) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.001s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: structured responses checked against the schema
+=========================================================
+response                                          finish_reason  result   reason   
+------------------------------------------------  -------------  -------  ---------
+{"name": "web", "replicas": 3, "healthy": true}   stop           valid    ok       
+Here is the JSON: {"name": "web", "replicas": 3}  stop           invalid  not json 
+{"name": "web", "replicas": 3, "healthy": tr      length         invalid  truncated
+grammar cache, 20 schemas, capacity 64: hits 980, misses 20, miss rate 2.00%, total 1490 ms
+```
+
+## Step 3 — TODO 1: check a structured response against a schema
+
+schema maps field name -> Python type (str, int, bool). Return dict with valid (bool) and reason. Reasons: 'truncated' if finish_reason == 'length' (even if the JSON parses), 'not json' if text is not valid JSON, 'not object' if it is not a JSON object, 'missing fields' if a schema field is absent, 'extra fields' if there are fields not in the schema, 'wrong type' if a field has the wrong type (a bool is not an int), otherwise 'ok'. Check in that order.
+
+Edit `valid_json_for_schema` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Use json.loads and compare types carefully: isinstance(True, int) is True.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def valid_json_for_schema(text, schema, finish_reason="stop"):
+    import json
+    if finish_reason == "length":
+        return {"valid": False, "reason": "truncated"}
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return {"valid": False, "reason": "not json"}
+    if not isinstance(obj, dict):
+        return {"valid": False, "reason": "not object"}
+    if any(k not in obj for k in schema):
+        return {"valid": False, "reason": "missing fields"}
+    if any(k not in schema for k in obj):
+        return {"valid": False, "reason": "extra fields"}
+    for k, t in schema.items():
+        v = obj[k]
+        if t is int and isinstance(v, bool):
+            return {"valid": False, "reason": "wrong type"}
+        if not isinstance(v, t):
+            return {"valid": False, "reason": "wrong type"}
+    return {"valid": True, "reason": "ok"}
+```
+
+</details>
+
+## Step 4 — TODO 2: simulate a grammar compile cache
+
+schema_ids is the sequence of schemas requested. Keep an LRU cache of compiled schemas with the given capacity. On a hit, move the schema to most recently used and add hit_ms. On a miss, compile (add compile_ms), insert it, and evict the least recently used schema if the cache exceeds capacity. Return dict with hits, misses, evictions, total_ms and miss_rate.
+
+Edit `grammar_cache` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+A list ordered by recency works for a small cache.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def grammar_cache(schema_ids, capacity, compile_ms=50.0, hit_ms=0.5):
+    cache = []
+    hits = misses = evictions = 0
+    total = 0.0
+    for s in schema_ids:
+        if s in cache:
+            hits += 1
+            total += hit_ms
+            cache.remove(s)
+        else:
+            misses += 1
+            total += compile_ms
+        cache.append(s)
+        if len(cache) > capacity:
+            cache.pop(0)
+            evictions += 1
+    n = len(schema_ids)
+    return {"hits": hits, "misses": misses, "evictions": evictions, "total_ms": total, "miss_rate": misses / n if n else 0.0}
+```
+
+</details>
+
+## Step 5 — TODO 3: classify tool-call outcomes
+
+response is a dict with optional 'tool_calls' (list of dicts with 'name' and 'arguments'), 'content' (string) and 'finish_reason'. tools maps tool name -> schema (field -> type). Return one outcome: 'truncated' if finish_reason == 'length'; 'parsed' if tool_calls is non-empty and every call names a known tool and its arguments (a JSON string or dict) pass valid_json_for_schema; 'invalid_args' if tool_calls is non-empty but any call fails that check; 'leaked' if there are no tool_calls but content contains tool markup ('&lt;tool_call>', '[TOOL_CALLS]' or '&lt;|tool_call|>'); otherwise 'no_call'.
+
+Edit `classify_tool_call` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Check truncation first, then tool calls, then leaked markup.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def classify_tool_call(response, tools):
+    import json
+    if response.get("finish_reason") == "length":
+        return "truncated"
+    calls = response.get("tool_calls") or []
+    if calls:
+        for c in calls:
+            name = c.get("name")
+            if name not in tools:
+                return "invalid_args"
+            args = c.get("arguments")
+            text = json.dumps(args) if isinstance(args, dict) else str(args)
+            if not valid_json_for_schema(text, tools[name])["valid"]:
+                return "invalid_args"
+        return "parsed"
+    content = response.get("content") or ""
+    if any(m in content for m in ("<tool_call>", "[TOOL_CALLS]", "<|tool_call|>")):
+        return "leaked"
+    return "no_call"
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A floods the grammar cache with new schemas. Drill B classifies tool-call responses that all returned HTTP 200. Drill C shows parser drift after a template change.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: a tenant floods the grammar cache with new schemas
+===========================================================
+new schemas in flood  misses  evictions  miss rate  total compile ms
+--------------------  ------  ---------  ---------  ----------------
+0                     20      0          2.00%      1490            
+50                    70      6          6.67%      3990            
+200                   220     156        18.33%     11490           
+1000                  1112    1048       55.60%     56044           
+Capacity 64, compile 50 ms, hit 0.5 ms. Each evicted neighbor schema pays a compile again on its next use.
+
+Drill B: tool-call parser outcomes
+==================================
+response                    outcome       status  
+--------------------------  ------------  --------
+good call                   parsed        HTTP 200
+unknown tool                invalid_args  HTTP 200
+bad arguments               invalid_args  HTTP 200
+markup leaked into content  leaked        HTTP 200
+plain answer                no_call       HTTP 200
+cut off by max tokens       truncated     HTTP 200
+Every response above returned HTTP 200. Only the gateway outcome tells parsed calls from leaked or invalid ones.
+
+Drill C: parser drift after a template change
+=============================================
+period                 parsed  leaked  invalid_args  parse success
+---------------------  ------  ------  ------------  -------------
+before                 980     0       15            98.49%       
+after template change  610     370     15            61.31%
+```
+
+Answer these in your notes:
+
+1. How did the schema flood change misses and evictions?
+2. Which HTTP 200 responses were unusable, and how did the classifier label them?
+3. How would you detect parser drift from metrics?
+
+## Step 7 — Constrain decoding on your RTX 3090
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install torch transformers
+python3 gpu_structured.py
+```
+
+CPU fallback:
+
+```bash
+LAB_DEVICE=cpu python3 gpu_structured.py
+```
+
+**Expected (CPU fallback measured on the build machine; illustrative for the GPU):** free generation wrapped its JSON in a Markdown code fence and nested the fields, so 0 of 3 outputs were valid for the schema. Constrained decoding produced exactly the schema's fields, and 3 of 3 outputs were valid. The teaching implementation checks candidate tokens one by one in Python, so its per-token cost is higher than a production grammar engine; compare validity, not speed.
+
+## Step 8 — Security hardening
+
+The security scenario reviews schema admission limits, new-schema rate limits, chat templates, parser plugins and authorization before tool execution.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: schemas and tool calls
+================================
+control              configuration                                               verdict
+-------------------  ----------------------------------------------------------  -------
+schema admission     limit size, nesting depth and regex complexity              ok     
+schema admission     any schema compiled without limits                          REVIEW 
+new-schema rate      per-tenant rate limit at the gateway                        ok     
+chat templates       request-supplied chat templates disabled                    ok     
+tool parser plugins  loaded only from signed images                              ok     
+tool execution       arguments validated and authorized before running the tool  ok     
+tool execution       schema-valid arguments executed without authorization       REVIEW
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports tool-call parse success, structured response validity and the cold-compile TTFT tax.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+tool-call parse success: 97.00% (parsed 970, leaked 4, invalid args 26)
+structured response validity: valid 1,940, truncated 35, invalid 25 of 2,000 (97.00% valid)
+cold-compile tax: structured TTFT p95 910 ms vs unstructured 260 ms on the same pool (illustrative)
+Example SLOs: tool-call parse success >= 99%; leaked markup rate about 0; truncation share within target.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-75" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: check a structured response against a schema"}, {"id": "3", "label": "TODO 2: simulate a grammar compile cache"}, {"id": "4", "label": "TODO 3: classify tool-call outcomes"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why can structured-output failures look healthy?</summary>
+
+Truncated JSON, leaked tool markup and invalid arguments are returned with HTTP 200, so availability checks stay green.
+
+</details>
+
+<details>
+<summary>2. Why rate-limit new schemas per tenant?</summary>
+
+Each new schema pays a compile and can evict cached schemas that other tenants reuse.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 75 — Structured outputs and tool calling as a platform product: guided-decoding backends in vLLM and SGLang, schema compile caches and per-request grammar cost, tool-call parser drift, parse-failure and schema-validity SLOs, and securing tool schemas and function-call outputs](/lessons/75-structured-outputs-tool-calling-platform)
+- [Learn 75](/learn/75-structured-outputs-tool-calling-platform)
+- [All lesson labs](/labs/lessons)
