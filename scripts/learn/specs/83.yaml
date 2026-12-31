@@ -1,0 +1,163 @@
+lesson: 83
+title: "Long-context and reasoning-model serving at scale"
+derived: []
+video:
+  - slide: title
+    heading: "Long-context and reasoning-model serving"
+    sub: "A Socratic walkthrough of Lesson 83"
+    say: >
+      Welcome to Lesson 83: long-context and reasoning-model serving at scale. Context parallelism, chunked prefill, length-stratified routing, thinking-token fleets, and hardening.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Where does the roofline flip for long context?"
+    say: >
+      First question. As context grows from a few thousand tokens to hundreds of thousands, where does the hardware roofline flip?
+    pause: 8
+  - slide: answer
+    heading: "Quadratic attention takes over"
+    bullets:
+      - "Under 32K: prefill dominated by linear FFN FLOPs"
+      - "Past ~100K on dense 70B: quadratic attention FLOPs overtake FFN"
+      - "Crossover ~107K tokens"
+      - "1M tokens isn't 10× a 100K prompt: nearly 100× attention compute"
+    say: >
+      Under 32 thousand tokens, prefill is dominated by linear feed-forward FLOPs, and decode is memory-bandwidth-bound.
+      Past about 100 thousand tokens on a dense 70B model, quadratic causal attention FLOPs overtake the feed-forward FLOPs. The lesson puts the crossover near 107 thousand tokens.
+      So a million-token prompt isn't ten times a hundred-thousand-token prompt. It's nearly a hundred times the attention compute. And the linear KV cache blows past single-node memory unless you use FP8 KV, latent attention, or context parallelism.
+  - slide: diagram
+    heading: "Length-stratified routing"
+    caption: "gateway → length check → ≤32K interactive pool (chunked prefill) · 32K-1M+ long-prefill pool (PCP / DCP, ring attention) → reasoning pool with KV-aware admission · per-tenant cache_salt · signed chat template"
+    say: >
+      The gateway checks prompt length. Short prompts go to an interactive pool that uses chunked prefill. Long prompts, from 32 thousand to a million tokens, go to a disaggregated long-prefill pool using context parallelism.
+      Reasoning traffic gets its own pool with KV-aware admission. Every tenant gets a cache salt, and the chat template is signed with the weights.
+  - slide: question
+    q: "One 128K prompt makes interactive decode stall for seconds. Fix?"
+    say: >
+      Second question. Whenever one customer submits a 128 thousand token RAG prompt, decode latency for interactive users jumps from tens of milliseconds to seconds. How do you fix it?
+    pause: 8
+  - slide: answer
+    heading: "Chunk, then stratify"
+    bullets:
+      - "Unchunked long prefill monopolizes GPU compute: head-of-line blocking"
+      - "Chunked prefill fixes micro-stalls inside the ≤32K pool"
+      - "Route >32K prompts to a disaggregated long-prefill pool"
+      - "Never put a 256K RAG prompt and a 2K chat on the same worker"
+    say: >
+      An unchunked long prefill monopolizes the GPU, which is head-of-line blocking.
+      Chunked prefill fixes the micro-stalls inside the short-context pool. But very long prompts still belong elsewhere: length-stratified routing sends prompts over 32 thousand tokens to a disaggregated long-prefill pool.
+      Never put a 256 thousand token RAG prompt and a 2 thousand token chat on the same worker.
+  - slide: question
+    q: "A reasoning burst causes a throughput collapse. Why?"
+    say: >
+      Third question. During a reasoning-model traffic burst, throughput collapses and preemptions spike. The GPUs aren't failing. Why?
+    pause: 6
+  - slide: answer
+    heading: "Reasoning is a stateful session"
+    bullets:
+      - "16K-64K hidden CoT tokens hold KV blocks for 60-300+ seconds"
+      - "Naive admission exhausts KV HBM: preemption and recomputation storm"
+      - "Proxy idle timeouts kill streams before the first answer token"
+      - "Short drain windows sever paying sessions"
+    say: >
+      Reasoning models behave like long-lived stateful databases, not stateless requests. A request generating 16 to 64 thousand hidden thinking tokens holds KV blocks for one to five minutes or more.
+      Under a burst, naive admission exhausts KV memory, and the engine evicts and recomputes long thinking prefixes while other sessions keep growing. That's a recomputation storm.
+      Proxy idle timeouts can also kill active streams before the first answer token arrives, and short drain windows sever paying sessions.
+  - slide: question
+    q: "Why is the chat template a security boundary?"
+    say: >
+      Last question. Why does the lesson call the chat template a security boundary in a reasoning fleet?
+    pause: 6
+  - slide: answer
+    heading: "Sign the template with the model"
+    bullets:
+      - "Tampering can bypass max thinking tokens or leak hidden CoT"
+      - "Sign weights, tokenizer and chat template as one digest-pinned artifact"
+      - "Rate-limit by GPU-seconds and thinking-token budgets, not RPM"
+      - "Per-tenant cache_salt isolates KV state"
+    say: >
+      Because tampering with the chat template can bypass the thinking-token limit or leak hidden chain-of-thought. So sign the weights, tokenizer and chat template together as one digest-pinned artifact.
+      Also rate-limit by GPU-seconds and thinking-token budgets rather than requests per minute, to stop sponge denial of service, and isolate tenant KV state with per-tenant cache salts.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Past ~107K tokens, attention dominates"
+      - "Chunked prefill plus length-stratified routing"
+      - "Reasoning decode is a stateful session"
+      - "Pick CP by interconnect physics"
+      - "The chat template is a security boundary"
+    say: >
+      Soundbites.
+      Past about 107 thousand tokens, quadratic attention dominates.
+      Chunked prefill plus length-stratified routing protects interactive users.
+      Reasoning decode is a stateful session, so admit by KV capacity.
+      Choose context parallelism by interconnect physics: Ulysses caps at the number of KV heads, ring attention overlaps transfers across the fabric.
+      And the chat template is a security boundary.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why isn't a 1M-token prompt 10× a 100K prompt?"
+    hint: "Soundbites."
+    answer: |
+      Attention FLOPs are quadratic in length. Past ~107K tokens on dense 70B, attention overtakes FFN, so 1M is nearly 100× the attention compute of 100K.
+  - q: "Why not just use TP=16 across nodes for long context?"
+    hint: "Parallelism choices."
+    answer: |
+      Throwing TP=16 across InfiniBand/RoCE destroys latency with two all-reduces per layer.
+  - q: "What limits Ulysses sequence parallelism?"
+    hint: "Failures & fixes."
+    answer: |
+      Ulysses partitions along attention heads and requires num_kv_heads divisible by SP. Llama-3-70B has 8 KV heads, so cap SP at 8.
+  - q: "Why do reasoning requests get HTTP 504 after 60–90 seconds?"
+    hint: "Failures & fixes."
+    answer: |
+      The proxy's default stream idle timeout expired while the reasoning parser buffered hidden CoT tokens and sent zero bytes. Emit SSE heartbeats and raise idle timeouts.
+  - q: "What went wrong with prefix caching on a hybrid SSM model?"
+    hint: "Failures & fixes."
+    answer: |
+      Naive block-level prefix caching reused or mutated a folded SSM recurrent state without aligned snapshots, causing silent gibberish. Enable aligned SSM state snapshots or disable prefix caching.
+  - q: "How should you rate-limit long-context and reasoning traffic?"
+    hint: "Probing, hardening."
+    answer: |
+      By GPU-seconds and thinking-token budgets, not RPM, to stop sponge DoS.
+  - q: "Which latency metrics matter for reasoning?"
+    hint: "Probing."
+    answer: |
+      Length-bucketed TTFT, and time to first thinking token versus time to first answer token.
+quiz:
+  - kind: mc
+    q: "What protects interactive decode from long prefills?"
+    options: ["Larger max_num_batched_tokens", "Chunked prefill plus length-stratified routing", "More RPM limits", "Disabling prefix caching"]
+    answer: 1
+    explain: "Chunked prefill fixes micro-stalls in the short pool; long prompts go to a disaggregated pool."
+  - kind: mc
+    q: "Ulysses SP=16 fails on Llama-3-70B because:"
+    options: ["It needs 16 KV heads or fewer heads than SP", "The model has only 8 KV heads", "It needs FP8", "It needs ring attention"]
+    answer: 1
+    explain: "Ulysses requires num_kv_heads divisible by SP; Llama-3-70B has 8 KV heads."
+  - kind: scenario
+    q: "Decode ITL spikes from 28 ms to over 4,000 ms when one customer submits a 128K RAG prompt."
+    answer: |
+      Unchunked long prefill (or an oversized token budget) monopolizes GPU compute on a colocated worker. Enable chunked prefill and route long prompts to a separate pool.
+  - kind: scenario
+    q: "Reasoning burst causes throughput collapse and a vertical spike in preemptions."
+    answer: |
+      Concurrent 16K–64K CoT sessions exhaust KV HBM; the engine evicts and recomputes long thinking prefixes. Isolate reasoning and admit by KV capacity.
+  - kind: capacity
+    q: "At what context length do quadratic attention FLOPs overtake FFN FLOPs on dense 70B?"
+    answer: |
+      Around 107K tokens.
+  - kind: security
+    q: "Why sign the chat template with the weights?"
+    answer: |
+      Tampering with chat_template.jinja can bypass max_thinking_tokens or leak hidden CoT. Sign weights, tokenizer and chat template together as one digest-pinned artifact.
+  - kind: scenario
+    q: "HTTP 504 or premature EOF after 60–90 seconds on high-effort reasoning requests, though GPUs are healthy."
+    answer: |
+      The proxy's default stream idle timeout of 60 s expired while the reasoning parser buffered hidden CoT tokens and sent zero bytes. Emit SSE heartbeat comments and raise idle timeouts.
+  - kind: capacity
+    q: "How long can a reasoning request hold KV blocks?"
+    answer: |
+      A request generating 16K–64K hidden CoT tokens holds HBM KV blocks for 60–300+ seconds.
+explain_back:
+  prompt: "Explain how you'd redesign an inference fleet for 1M context and reasoning models."
+  answer: |
+    "Past about 107 thousand tokens, quadratic attention dominates, and KV cache outgrows one node, so I use FP8 KV, latent attention or context parallelism chosen by interconnect. I protect interactive users with chunked prefill and route long prompts to a disaggregated long-prefill pool. Reasoning requests are stateful sessions that hold KV for minutes, so I admit by KV capacity to avoid preemption storms, fix proxy idle timeouts, and drain slowly. I rate-limit by GPU-seconds and thinking tokens, isolate tenants with cache salts, sign the chat template with the model, and report length-bucketed latency."

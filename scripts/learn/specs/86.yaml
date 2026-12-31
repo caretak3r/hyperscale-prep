@@ -1,0 +1,162 @@
+lesson: 86
+title: "Wide-EP Mixture-of-Experts serving at fleet scale"
+derived: []
+video:
+  - slide: title
+    heading: "Wide-EP MoE serving"
+    sub: "A Socratic walkthrough of Lesson 86"
+    say: >
+      Welcome to Lesson 86: wide expert-parallel mixture-of-experts serving at fleet scale. Data-parallel attention, all-to-all communication, expert load balancing, batch overlap, and gang blast radius.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why wide expert parallelism instead of tensor parallelism?"
+    say: >
+      First question. Why move a large sparse mixture-of-experts model from tensor parallelism to wide expert parallelism for decode?
+    pause: 8
+  - slide: answer
+    heading: "Buy KV headroom"
+    bullets:
+      - "Pure TP=8 holds ~84 GB of FP8 expert weights per GPU"
+      - "Little HBM left for KV cache: tiny batches"
+      - "Wide EP drops expert weights to ~10-21 GB per GPU"
+      - "More tokens per expert pushes grouped GEMMs toward compute"
+    say: >
+      Not just to fit weights. Under pure tensor parallelism, each GPU holds about 84 gigabytes of FP8 expert weights, which starves memory for KV cache, so batches stay tiny and the expert matrix multiplies stay memory-bound.
+      Splitting attention across data parallelism and sharding experts across wide expert parallelism drops per-GPU expert weights to about 10 to 21 gigabytes. That frees memory for large decode batches and pushes the expert kernels toward the compute ridge point.
+  - slide: diagram
+    heading: "A wide-EP decode gang"
+    caption: "requests → DP attention ranks → All-to-All dispatch (DeepEP, IBGDA doorbells) → expert GPUs (EPLB replicated hot experts) → All-to-All combine → next layer · one gang = one failure and trust boundary"
+    say: >
+      Requests enter data-parallel attention ranks. An all-to-all dispatch sends tokens to the GPUs holding their experts, using GPU-initiated RDMA doorbells. Expert GPUs compute, and an all-to-all combine returns the results.
+      Expert load balancing replicates hot experts across GPUs. The whole gang is one failure boundary and one trust boundary.
+  - slide: question
+    q: "TPOT is 3× worse with no pod errors. What happened?"
+    say: >
+      Second question. Time per output token is two and a half to three and a half times worse than expected, tensor core utilization is low, and host CPU spikes. No pod reports an error. What happened?
+    pause: 8
+  - slide: answer
+    heading: "Silent fallback to a CPU proxy"
+    bullets:
+      - "DeepEP low-latency mode uses IBGDA: GPU warps ring NIC doorbells"
+      - "Fallback to a CPU proxy adds 600-1,500 µs per layer"
+      - "61 layers mean 122 All-to-Alls per token: ~60 ms per token"
+      - "Check PCIe ACS, peer-memory module, NIC settings"
+    say: >
+      DeepEP silently fell back from GPU-initiated RDMA to a CPU proxy thread. Decode can't afford a CPU hop on every layer's all-to-all.
+      The fallback adds 600 to 1,500 microseconds per layer. With 61 layers, that's 122 all-to-alls per token, about 60 milliseconds added to every token.
+      Check PCIe access control settings, the peer-memory kernel module, and NIC configuration.
+  - slide: question
+    q: "Afternoon traffic spikes p99 TPOT 3×. Why?"
+    say: >
+      Third question. Afternoon coding and math traffic causes 3 times spikes in p99 time per token, while average GPU utilization looks fine. Why?
+    pause: 6
+  - slide: answer
+    heading: "Hot-expert skew"
+    bullets:
+      - "Real traffic routes 8×-25× more tokens to a few hot experts"
+      - "One overloaded rank stalls all sibling ranks at the Combine barrier"
+      - "EPLB maps 256 logical experts onto 288-320 physical slots"
+      - "Use async rebalancing: synchronous swaps cause 150-300 ms spikes"
+    say: >
+      Hot-expert skew. Real traffic routes 8 to 25 times more tokens to a handful of hot experts. One overloaded rank stretches past the overlap window and stalls all its sibling ranks at the combine barrier.
+      Expert parallelism load balancing maps 256 logical experts onto 288 to 320 physical slots, replicating hot experts across GPUs.
+      And rebalance asynchronously: synchronous swaps of expert weights cause periodic spikes of 150 to 300 milliseconds.
+  - slide: question
+    q: "Why is an EP64 gang a security boundary?"
+    say: >
+      Last question. Why is a wide expert-parallel gang a security boundary as well as a blast-radius unit?
+    pause: 6
+  - slide: answer
+    heading: "Raw activations cross the gang"
+    bullets:
+      - "All-to-All transfers raw token hidden states across every GPU"
+      - "Persistent RDMA memory regions"
+      - "Never share gangs across untrusted tenants"
+      - "Sign router weights and EPLB placement maps; size N+1 gangs"
+    say: >
+      Because all-to-all transfers raw token hidden states across every GPU in the gang over persistent RDMA memory regions. So wide expert-parallel gangs must never be shared across untrusted tenants.
+      A single GPU error or link flap kills the whole gang, which has 8 times the failure blast radius of tensor parallelism over 8 GPUs. Size to N plus one gangs, and sign router weights and placement maps alongside the checkpoint.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Wide EP buys KV headroom and tokens per expert"
+      - "Watch for silent IBGDA fallback"
+      - "Uniform routing only exists in benchmarks"
+      - "Dual-batch overlap needs high concurrency"
+      - "A gang is a blast-radius and trust unit"
+    say: >
+      Soundbites.
+      Wide expert parallelism buys KV-cache headroom and multiplies tokens per expert.
+      If the fast RDMA path silently falls back to a CPU proxy, you add tens of milliseconds to every token.
+      Uniform routing only exists in benchmarks, so balance hot experts.
+      Dual-batch overlap helps at high concurrency but hurts at low concurrency.
+      And a gang is a blast-radius unit and a trust boundary.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why does DP attention plus wide EP beat TP=8 for MoE decode?"
+    hint: "Probing, first bullet."
+    answer: |
+      TP=8 holds ~84 GB of FP8 expert weights per GPU, starving KV cache. Wide EP drops that to ~10–21 GB, freeing HBM for large decode batches.
+  - q: "What is DeepEP low-latency mode?"
+    hint: "Probing, second bullet."
+    answer: |
+      It uses IBGDA so GPU warps ring NIC doorbells directly in sub-150 µs, avoiding a CPU proxy thread on every layer's all-to-all.
+  - q: "Why does a pod OOM during startup CUDA Graph capture?"
+    hint: "Failures & fixes."
+    answer: |
+      Static DeepEP receive buffers scale with max tokens per rank × EP size × hidden dimension and blow up memory.
+  - q: "Why does p99 TPOT spike every 60 s in a sawtooth?"
+    hint: "Failures & fixes."
+    answer: |
+      Synchronous EPLB rebalancing halts decode while swapping expert weights over RDMA. Switch to asynchronous rebalancing.
+  - q: "When does dual-batch overlap hurt?"
+    hint: "Probing, fourth bullet."
+    answer: |
+      At low concurrency (batch < 16), splitting microbatches starves Tensor Cores and doubles kernel-launch overhead. It helps at batch ≥ 32.
+  - q: "One GPU Xid causes a long blackhole across the gang. Why?"
+    hint: "Failures & fixes."
+    answer: |
+      The gang doesn't recreate on pod restart and NCCL waits for its default timeout, leaving healthy ranks hung on rendezvous. Recreate the group on restart and shorten timeouts.
+  - q: "What causes random latency spikes on RoCEv2 wide-EP clusters?"
+    hint: "Failures & fixes."
+    answer: |
+      All-to-all many-to-one incast onto a hot-expert GPU overflows switch buffers and triggers PFC pauses.
+quiz:
+  - kind: mc
+    q: "What does EPLB do?"
+    options: ["Compresses experts", "Maps logical experts onto more physical slots so hot experts are replicated", "Replaces all-to-all", "Quantizes KV cache"]
+    answer: 1
+    explain: "256 logical experts map onto 288–320 physical slots so hot experts run on multiple GPUs."
+  - kind: mc
+    q: "How many all-to-alls happen per token in a 61-layer MoE?"
+    options: ["61", "122", "8", "32"]
+    answer: 1
+    explain: "Dispatch and combine per layer: 122 all-to-alls per token."
+  - kind: scenario
+    q: "TPOT p95 is ~85 ms instead of 28 ms; host CPU spikes on communication threads."
+    answer: |
+      Silent IBGDA fallback to a CPU proxy (PCIe ACS enabled, missing peer-memory module, or NIC settings). Restore the GPU-initiated path.
+  - kind: scenario
+    q: "Afternoon coding traffic causes 3× p99 TPOT spikes; one rank shows DRAM_ACTIVE=92% while others idle."
+    answer: |
+      Hot-expert skew straggler cliff. Enable EPLB with redundant slots and rebalance asynchronously.
+  - kind: capacity
+    q: "How much expert weight does each GPU hold under TP=8 versus wide EP?"
+    answer: |
+      ~84 GB of FP8 weights under TP=8, versus ~10–21 GB with wide EP.
+  - kind: security
+    q: "Why must wide-EP gangs never be shared across untrusted tenants?"
+    answer: |
+      All-to-all transfers raw token hidden states across every GPU in the gang over persistent RDMA memory regions. Also sign router weights and EPLB placement maps.
+  - kind: scenario
+    q: "Every 60 s, p99 TPOT spikes by 150–300 ms in a sawtooth pattern across all users."
+    answer: |
+      Synchronous EPLB weight rebalancing halts decode while swapping expert weights over RDMA. Switch to asynchronous rebalancing.
+  - kind: capacity
+    q: "How much failure blast radius does an EP64 gang have compared with TP=8?"
+    answer: |
+      8× the failure rate of TP=8, because one GPU Xid or RDMA link flap kills the whole gang.
+explain_back:
+  prompt: "Explain how you'd operate wide expert-parallel MoE serving."
+  answer: |
+    "I use data-parallel attention with wide expert parallelism to free KV-cache memory and raise tokens per expert. Decode all-to-all must use GPU-initiated RDMA; a silent fallback to a CPU proxy adds tens of milliseconds per token with no errors. Real traffic skews toward hot experts, so I replicate them with EPLB and rebalance asynchronously. Dual-batch overlap helps only at high concurrency. A gang is a blast-radius unit, so I size N plus one gangs and recreate on failure, and a trust boundary, so I never share gangs across untrusted tenants and sign router weights and placement maps."

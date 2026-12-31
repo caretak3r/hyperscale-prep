@@ -1,0 +1,166 @@
+lesson: 79
+title: "Image and video generation (diffusion) serving as a platform product"
+derived: []
+video:
+  - slide: title
+    heading: "Diffusion serving as a platform product"
+    sub: "A Socratic walkthrough of Lesson 79"
+    say: >
+      Welcome to Lesson 79: image and video generation serving as a platform product. Step scheduling and batching, async job APIs, sequence parallelism for long video, caching and distillation as cost knobs, and output provenance and abuse controls.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why isn't diffusion serving just LLM serving?"
+    say: >
+      First question. Why isn't serving a diffusion model just like serving a large language model?
+    pause: 8
+  - slide: answer
+    heading: "Compute-bound, fixed passes"
+    bullets:
+      - "Every denoising step is a full forward pass over all latent tokens"
+      - "No prefill/decode split, no growing KV cache, no time to first token"
+      - "5 s 720p clip: 75,600 tokens, 80 forwards with CFG, ~522 PFLOP"
+      - "Batching helps only small images of the same shape"
+    say: >
+      There's no prefill and decode, the KV cache doesn't grow, and there's no time to first token. Every denoising step is a full forward pass over every latent token, doubled when classifier-free guidance is on. So diffusion is compute-bound, not memory-bandwidth-bound.
+      A 5-second 720p clip is 75,600 tokens. With 40 steps and guidance, that's 80 forward passes, about 522 petaflops.
+      Batching is how LLMs make money. For video, one job already fills the GPU, so the money is in fewer steps, cheaper steps, and parallelism.
+  - slide: diagram
+    heading: "The job path"
+    caption: "client → job service (POST → 202 + job id, durable state, owner checks) → per-class queues → image / video GPU workers → safety tier (classifiers, hash matching) → provenance signer (C2PA + watermark) → signed URL download"
+    say: >
+      The client posts a job and gets 202 with a job id. A durable job service owns state, owner checks and signed URLs, and feeds separate queues per class.
+      Image and video workers generate the media, the safety tier runs classifiers and hash matching, and the signer adds a C2PA manifest and a watermark. The engine itself is only a worker, never the public API.
+  - slide: question
+    q: "GPUs are at 80%, yet queue wait explodes. Why?"
+    say: >
+      Second question. Your video GPUs are only at 80 percent utilization, yet queue wait explodes after a launch. Why, and what do you scale on?
+    pause: 8
+  - slide: answer
+    heading: "Capacity is a queue"
+    bullets:
+      - "Same 80% utilization: p95 wait 88 s on 8 nodes, 11 s on 32"
+      - "A 2× burst for 15 minutes left 151 jobs queued, 41 minutes to drain"
+      - "Scale on backlog in node-seconds, not GPU utilization"
+      - "Separate queues and pools per class"
+    say: >
+      Because utilization hides queueing. In the lesson's simulation, the same 80 percent utilization gave a p95 wait of 88 seconds on 8 nodes but 11 seconds on 32 nodes. A burst of twice the traffic for 15 minutes left 151 jobs queued and took 41 minutes to drain.
+      So scale on backlog in node-seconds, not GPU utilization. And never let images and videos share one queue: a 5-second image shouldn't wait behind a clip that takes minutes.
+  - slide: question
+    q: "Are caching and distillation free speed?"
+    say: >
+      Third question. Step caching and a distilled 4-step model make the diffusion transformer much faster. Is that free speed you can turn on for everyone?
+    pause: 6
+  - slide: answer
+    heading: "Priced quality tiers"
+    bullets:
+      - "TeaCache ~1.5×, Cache-DiT ~2× on the DiT"
+      - "4-step distilled model: 20× DiT speedup, ~9× end to end"
+      - "Amdahl: VAE decode, text encoder and muxing don't shrink"
+      - "Every knob changes the output: quality gate and its own SKU"
+    say: >
+      No. TeaCache and Cache-DiT give roughly 1.5 to 2 times on the diffusion transformer. A 4-step distilled model removes most forward passes, a 20 times speedup of the transformer, but only about 9 times end to end, because the VAE decode, text encoder and muxing don't shrink.
+      Every knob changes the output. So each one ships behind a golden-prompt quality gate and becomes its own priced tier.
+  - slide: question
+    q: "A user re-uploads a generated video. Can you still prove its origin?"
+    say: >
+      Last question. A generated video is downloaded and re-encoded, then uploaded again. Can you still prove where it came from?
+    pause: 6
+  - slide: answer
+    heading: "Manifest plus watermark plus index"
+    bullets:
+      - "C2PA manifest validated, flagged a one-byte tamper, vanished after re-encode"
+      - "Watermark survived re-encode, not a crop or a 5° rotation"
+      - "C2PA proves origin when present; absence proves nothing"
+      - "Safety classifiers and hash matching fail closed"
+    say: >
+      Not from the manifest alone. In the lesson's lab, a C2PA manifest validated, flagged a one-byte tamper, and disappeared completely after one re-encode. The invisible watermark survived that re-encode but not a crop or a rotation.
+      So you need all three: the manifest, a robust watermark as a soft binding, and a takedown index with perceptual hashes. And the output classifiers and hash matching for abuse must fail closed. The signing key lives in an HSM behind a single signer tier.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Diffusion is compute-bound, not memory-bound"
+      - "It's an async product; the engine is a worker"
+      - "Capacity is a queue, not a utilization curve"
+      - "Caching and distillation are quality tiers"
+      - "The output is the harm surface"
+    say: >
+      Soundbites.
+      Diffusion is compute-bound, not memory-bound.
+      It's an async product: the job service owns state, and the engine is a worker.
+      Capacity is a queue, not a utilization curve.
+      Caching and distillation are quality tiers, not free speed.
+      And the output is the harm surface: safety checks that fail closed, plus provenance.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why is diffusion compute-bound?"
+    hint: "Diffusion is not autoregressive serving."
+    answer: |
+      Every denoising step is a full forward pass over all latent tokens, doubled with CFG. There's no memory-bound decode phase.
+  - q: "Why does the product become an async job API?"
+    hint: "Async job APIs."
+    answer: |
+      A video clip takes minutes, even on a whole 8-GPU node. So POST returns 202 with a job id, and clients poll or get a webhook. Queue wait is the first SLO to break.
+  - q: "What's wrong with vLLM-Omni's video job store as a public API?"
+    hint: "The job API, as the engine sees it."
+    answer: |
+      It's an in-process dict with no owner field, it's lost on restart, and it lists every job. Never expose the engine port to tenants; a durable job service owns state and owner checks.
+  - q: "Why does 720p cost so much more than 480p?"
+    hint: "Per-resolution capacity math."
+    answer: |
+      720p is 2.31× the tokens of 480p, attention FLOPs grow 5.3×, and Wan's measured time grows 3.0–3.2×.
+  - q: "Why does using 8 GPUs per job cost more fleet?"
+    hint: "GPU-seconds per clip."
+    answer: |
+      GPU-seconds per 720p clip are 1,042 on one GPU but 1,241 on eight (84% scaling efficiency). You buy 2.6-minute latency instead of 17 minutes. That's a product decision.
+  - q: "Where should sequence parallelism run?"
+    hint: "GPU memory and sequence parallelism."
+    answer: |
+      Inside the NVLink domain. The lesson estimates 1.08 TB per rank per clip, 2.4 s over NVLink and about 22 s over a 400 Gb NIC. The degree must divide the heads: Wan's 40 heads don't divide by 16.
+  - q: "Why separate image and video queues?"
+    hint: "Failures & fixes."
+    answer: |
+      With one shared FIFO, 5 s images wait behind 155 s clips. Use separate queues and pools per class.
+  - q: "What provenance survives re-encoding?"
+    hint: "Provenance section."
+    answer: |
+      The C2PA manifest disappeared after one re-encode. The watermark survived re-encoding but not a crop or rotation. Use the manifest, a robust watermark as a soft binding, and a repository.
+quiz:
+  - kind: mc
+    q: "What bounds diffusion serving?"
+    options: ["HBM bandwidth", "Compute", "Network", "Disk"]
+    answer: 1
+    explain: "Every step is a full forward pass over all latent tokens, so diffusion is compute-bound."
+  - kind: mc
+    q: "What should video workers autoscale on?"
+    options: ["GPU utilization", "Backlog in node-seconds", "Request rate per second", "CPU usage"]
+    answer: 1
+    explain: "One video job pins a node, so backlog in node-seconds is the signal."
+  - kind: mc
+    q: "Which statement about C2PA is right?"
+    options: ["Absence proves the media is human-made", "It proves origin when present; absence proves nothing", "It survives any re-encode", "It replaces classifiers"]
+    answer: 1
+    explain: "In the lab the manifest disappeared after one re-encode."
+  - kind: scenario
+    q: "Tenant A downloads tenant B's video."
+    answer: |
+      The engine's /v1/videos endpoint was exposed and has no owner field. Never expose engine ports; serve owner-checked signed URLs from the job service.
+  - kind: scenario
+    q: "Jobs vanish after a pod restart and users poll 404s."
+    answer: |
+      The engine's video store is in-process, and the TTL sweeper also deletes records. A durable job service owns state, the engine is a worker, and outputs are copied to the bucket.
+  - kind: capacity
+    q: "How many tokens is a 5 s, 81-frame 720p Wan2.2 clip, and how many forward passes with 40 steps and CFG?"
+    answer: |
+      75,600 tokens and 80 forward passes, about 522 PFLOP.
+  - kind: capacity
+    q: "How many GPU-seconds does a 720p clip take on 1 GPU versus 8?"
+    answer: |
+      1,042 on one GPU versus 1,241 on eight, about 84% scaling efficiency.
+  - kind: security
+    q: "How do you protect the provenance signing key?"
+    answer: |
+      Keep it in an HSM behind a single signer tier. Workers never hold the key, and admission policy rejects worker pods that mount it.
+explain_back:
+  prompt: "Explain how you'd run an image and video generation platform."
+  answer: |
+    "Diffusion is compute-bound: every step is a full forward pass, and a 720p clip is 75,600 tokens and 80 passes with guidance. It's an async product, so a durable job service owns state, owners and signed URLs, and the engine is a worker. Capacity is a queue: I scale on backlog in node-seconds and separate classes. Sequence parallelism stays inside NVLink, and more GPUs per job cost GPU-seconds for latency. Caching and distillation are priced quality tiers behind golden-prompt gates. Outputs pass fail-closed safety classifiers and hash matching, and get a C2PA manifest plus a robust watermark, because the manifest doesn't survive re-encoding."

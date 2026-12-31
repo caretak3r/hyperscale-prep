@@ -1,0 +1,162 @@
+lesson: 84
+title: "Inference engine compilation, CUDA Graphs and kernel caches"
+derived: []
+video:
+  - slide: title
+    heading: "Compilation, CUDA Graphs and kernel caches"
+    sub: "A Socratic walkthrough of Lesson 84"
+    say: >
+      Welcome to Lesson 84: inference engine compilation, CUDA Graphs and kernel cache engineering at fleet scale. Cold starts versus decode latency, graph buckets, five cache layers, and compile-cache security.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why does eager mode hurt decode latency?"
+    say: >
+      First question. Why does running the engine in eager mode hurt decode latency so much?
+    pause: 8
+  - slide: answer
+    heading: "Launch overhead"
+    bullets:
+      - "One decode step runs hundreds of tiny kernels, 10-40 µs each"
+      - "Eager dispatch adds 5-15 ms of CPU overhead per token"
+      - "A 12 ms step becomes 25+ ms"
+      - "CUDA Graphs replay the sequence with one driver call, ~20-50 µs"
+    say: >
+      A single decode step executes hundreds of tiny GPU kernels, 10 to 40 microseconds each. Launching them one by one from eager mode adds 5 to 15 milliseconds of CPU dispatch overhead per token, turning a 12 millisecond memory-bound step into 25 milliseconds or more.
+      CUDA Graphs record the launch sequence once and replay it with a single driver call of about 20 to 50 microseconds. And torch compile fuses elementwise operations to cut memory traffic.
+  - slide: diagram
+    heading: "Five cache layers"
+    caption: "pod start → TorchInductor cache · Triton cache · FlashInfer JIT/AOT · DeepGEMM / CUTLASS · CUDA PTX JIT (ComputeCache) → CUDA Graph capture over bucket sizes → Ready · pre-bake signed AOT bundles in CI, mount read-only"
+    say: >
+      A modern inference pod compiles across five separate caches: TorchInductor, Triton, FlashInfer, DeepGEMM or CUTLASS, and the CUDA driver's PTX cache.
+      Missing one environment variable or shipping the wrong GPU architecture turns a fast scale-out into a compile stampede. Then CUDA Graphs are captured for each bucket size before the pod is Ready. Pre-bake signed bundles in CI and mount them read-only.
+  - slide: question
+    q: "Startup is slow, so someone passes enforce-eager. Good fix?"
+    say: >
+      Second question. Pods take 9 minutes to become Ready, and someone passes enforce eager to fix startup. Is that a good fix?
+    pause: 8
+  - slide: answer
+    heading: "A permanent latency regression"
+    bullets:
+      - "p99 TPOT doubles (+18 ms/tok); GPU utilization drops to 35%"
+      - "Trading a cold-start bug for a permanent decode regression"
+      - "Real fix: pre-baked signed AOT kernel bundles in CI"
+      - "Prune cudagraph_capture_sizes"
+    say: >
+      No. Passing enforce eager to fix slow startup trades a 5-minute cold-start bug for a permanent 2 times decode latency regression. In the failures table, p99 time per token doubles and GPU utilization drops to 35 percent.
+      The real fix is pre-baking signed ahead-of-time kernel bundles in CI and pruning the CUDA Graph capture sizes.
+  - slide: question
+    q: "How many graph buckets should you capture?"
+    say: >
+      Third question. How many CUDA Graph bucket sizes should you capture?
+    pause: 6
+  - slide: answer
+    heading: "A three-way trade-off"
+    bullets:
+      - "Power-of-2 buckets pad batch 35 to 64: 45% of GEMM FLOPs wasted"
+      - "60+ fine-grained buckets eat HBM and add a minute to boot"
+      - "Fourteen traffic-shaped buckets: padding waste ≤ 33%, half the capture time"
+      - "FULL_AND_PIECEWISE splits graphs at dynamic attention ops"
+    say: >
+      It's a trade-off between startup time, memory overhead and padding waste.
+      Dense power-of-two buckets waste a lot: batch size 35 is padded to 64, burning 45 percent of GEMM FLOPs on dummy tokens. But 60 or more fine-grained buckets eat gigabytes of memory and add a minute to boot.
+      Fourteen traffic-shaped buckets cap padding waste at 33 percent and cut capture time in half. And vLLM's full-and-piecewise mode splits graphs at attention so mixed batches still use graphs.
+  - slide: question
+    q: "Why is a writable shared compile cache dangerous?"
+    say: >
+      Last question. Why is a writable compile cache shared across pods or tenants dangerous?
+    pause: 6
+  - slide: answer
+    heading: "An RCE backdoor"
+    bullets:
+      - "TorchInductor, Triton, FlashInfer dlopen compiled .so and load .cubin"
+      - "One compromised pod can poison a cache entry"
+      - "Native code runs in every future replica"
+      - "Bypasses signed images and signed weights; mount caches read-only"
+    say: >
+      Because the engines load compiled native code from that cache. TorchInductor, Triton and FlashInfer open shared libraries, load binaries, and deserialize cached artifacts.
+      A shared writable volume lets one compromised pod poison a cache entry and execute native code inside every future replica, completely bypassing signed container images and signed model weights.
+      Pin all five cache locations, disable runtime JIT where possible, and mount the caches read-only.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "CUDA Graphs remove CPU launch overhead"
+      - "Don't fix startup with enforce-eager"
+      - "Shape graph buckets to traffic"
+      - "Pin all five cache layers"
+      - "A writable shared compile cache is an RCE backdoor"
+    say: >
+      Soundbites.
+      CUDA Graphs remove CPU launch overhead from decode.
+      Don't fix slow startup with enforce eager.
+      Shape graph buckets to your traffic.
+      Pin all five cache layers, because one engine cache setting doesn't catch everything.
+      And a writable shared compile cache is a remote code execution backdoor.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "What do CUDA Graphs solve?"
+    hint: "Probing, first bullet."
+    answer: |
+      CPU launch overhead. Hundreds of tiny kernels per decode step cost 5–15 ms of dispatch in eager mode; a graph replays them with one driver call of ~20–50 µs.
+  - q: "What is FULL_AND_PIECEWISE?"
+    hint: "Probing, second bullet."
+    answer: |
+      vLLM V1 splits the graph at dynamic attention ops: piecewise graphs for mixed prefill+decode batches, full graphs for decode-only batches.
+  - q: "Why did pods OOM at ~85% through boot?"
+    hint: "Failures & fixes."
+    answer: |
+      gpu-memory-utilization 0.95 left no headroom for CUDA Graph memory pool buffers across 50+ capture buckets. Lower it or prune capture sizes.
+  - q: "Why does FlashInfer fail with a read-only file system error?"
+    hint: "Failures & fixes."
+    answer: |
+      FlashInfer ignores VLLM_CACHE_ROOT and writes JIT artifacts to its own default cache directory. Pin its cache path and pre-bake it.
+  - q: "Why do Blackwell pods stall on boot despite a warm Inductor cache?"
+    hint: "Failures & fixes."
+    answer: |
+      The image shipped sm_90a code only, so the driver JIT-compiled PTX to SASS on every fresh pod. Ship the right architecture and persist the CUDA cache.
+  - q: "Why does throughput drop at batch 35–40?"
+    hint: "Failures & fixes."
+    answer: |
+      Coarse power-of-2 capture sizes pad batch 35 to 64, wasting 45% of GEMM FLOPs on dummy tokens.
+  - q: "Which SLIs catch compilation regressions?"
+    hint: "Probing, last bullet."
+    answer: |
+      Cold-start pod-to-Ready latency, AOT cache hit rate, CUDA Graph replay vs eager-fallback ratio, and decode ITL delta.
+quiz:
+  - kind: mc
+    q: "Someone adds --enforce-eager to speed up boot. Result?"
+    options: ["Faster boot and same latency", "p99 TPOT doubles permanently", "Lower memory only", "No effect"]
+    answer: 1
+    explain: "It trades a cold-start bug for a permanent 2× decode latency regression."
+  - kind: mc
+    q: "How many cache layers can an inference pod compile across?"
+    options: ["One", "Two", "Five", "Ten"]
+    answer: 2
+    explain: "TorchInductor, Triton, FlashInfer, DeepGEMM/CUTLASS, and CUDA PTX JIT."
+  - kind: scenario
+    q: "Pod-to-Ready jumps from 50 s to 9+ minutes after a minor vLLM patch bump."
+    answer: |
+      The AOT cache key includes engine, PyTorch and Triton hashes, so pods missed the cache and compiled simultaneously. Pre-bake caches for the new versions in CI.
+  - kind: scenario
+    q: "TP=8 pod hangs during CUDA Graph capture, then hits an NCCL timeout."
+    answer: |
+      Rank-level cache asymmetry (one rank recompiled) or /dev/shm too small (64 MiB default). Make caches consistent across ranks and enlarge shared memory.
+  - kind: capacity
+    q: "How much GEMM work is wasted when batch 35 is padded to 64?"
+    answer: |
+      45% of MLP/QKV GEMM FLOPs on dummy tokens.
+  - kind: security
+    q: "Why must compile caches be read-only in production?"
+    answer: |
+      Engines dlopen compiled native artifacts from the cache. A writable shared cache lets one compromised pod poison it and run code in every future replica, bypassing signed images and weights.
+  - kind: scenario
+    q: "Pod passes weight loading, then OOMs at ~85% through boot."
+    answer: |
+      gpu-memory-utilization 0.95 left no headroom for CUDA Graph memory-pool buffers and graph descriptors across 50+ capture buckets. Lower memory utilization or prune capture sizes.
+  - kind: capacity
+    q: "How much padding waste do fourteen traffic-shaped buckets allow, compared with power-of-2 buckets?"
+    answer: |
+      Fourteen traffic-shaped buckets cap padding waste at 33%, while dense power-of-2 buckets waste up to 50% of GEMM FLOPs, and they cut capture time in half.
+explain_back:
+  prompt: "Explain how you'd engineer compilation and CUDA Graphs across a large inference fleet."
+  answer: |
+    "Decode launches hundreds of tiny kernels, and eager dispatch adds milliseconds per token, so CUDA Graphs matter. I use full-and-piecewise graphs and shape capture buckets to traffic: fourteen traffic-shaped buckets cap padding waste and halve capture time. I pre-bake signed AOT bundles in CI for all five cache layers, pin every cache path, and never fix startup with enforce eager, which doubles decode latency. Compile caches are mounted read-only because a writable shared cache is an RCE backdoor. I alert on cold-start latency, cache hit rate and eager fallback."

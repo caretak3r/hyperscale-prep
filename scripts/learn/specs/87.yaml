@@ -1,0 +1,161 @@
+lesson: 87
+title: "Inference correctness, batch invariance and silent data corruption"
+derived: []
+video:
+  - slide: title
+    heading: "Inference correctness at fleet scale"
+    sub: "A Socratic walkthrough of Lesson 87"
+    say: >
+      Welcome to Lesson 87: inference correctness, batch invariance and silent data corruption. Three different sources of wrong or changing answers, and a control plane for each.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Temperature 0, same prompt, different answers. Why?"
+    say: >
+      First question. Customers report that the same prompt at temperature zero sometimes returns different answers depending on the time of day. Why doesn't temperature zero fix it?
+    pause: 8
+  - slide: answer
+    heading: "Batch-size nondeterminism"
+    bullets:
+      - "Floating-point addition is not associative"
+      - "Reduction order depends on batch shape"
+      - "1,000 greedy runs of one prompt: 80 unique outputs"
+      - "All 1,000 identical with batch-invariant kernels"
+    say: >
+      Because temperature controls sampling, not arithmetic. Floating-point addition is not associative, and kernels change how they split reductions depending on batch shape. So the same request gets slightly different logits when it shares a batch with different neighbors, and greedy decoding amplifies that into a different token.
+      Thinking Machines Lab saw 1,000 temperature-zero completions of the same prompt produce 80 unique outputs, and all 1,000 identical once batch-invariant kernels were enabled.
+  - slide: diagram
+    heading: "Three sources, three controls"
+    caption: "batch-size nondeterminism → deterministic SKU with batch-invariant kernels · release drift (engine, backend, precision) → signed golden-reference gate + shadow canary · hardware SDC → per-node golden-logprob probes + bounded quarantine"
+    say: >
+      There are three sources. Batch-size nondeterminism is handled by a deterministic serving tier with batch-invariant kernels. Release drift from engines, backends or precision is caught by a signed golden-reference gate and shadow canaries.
+      Hardware silent data corruption is caught by per-node golden probes and a bounded quarantine controller.
+  - slide: question
+    q: "RL collapses after an engine bump, checkpoint hashes match. Why?"
+    say: >
+      Second question. An RL run collapsed after an inference engine upgrade, even though the checkpoint hashes matched. Why?
+    pause: 8
+  - slide: answer
+    heading: "Same weights, different logprobs"
+    bullets:
+      - "Kernel, backend or precision differences shift logprobs"
+      - "MoE expert flips, stale prefix cache"
+      - "On-policy RL quietly becomes off-policy"
+      - "Track sampler-vs-trainer logprob differences"
+    say: >
+      Bit-identical weights don't guarantee bit-identical log probabilities. An engine bump, a different attention backend, a library upgrade, a topology change or a quantization change can shift logprobs systematically.
+      That train-versus-inference mismatch quietly turns on-policy RL into off-policy RL. Track the log-probability differences between the sampler and the trainer, and gate every image digest against a golden reference.
+  - slide: question
+    q: "One node returns gibberish on 1 in 64 requests, no Xid. What is it?"
+    say: >
+      Third question. One node occasionally returns gibberish on roughly 1 in 64 requests, with zero hardware errors reported. What is it, and how do you catch it?
+    pause: 6
+  - slide: answer
+    heading: "Silent data corruption"
+    bullets:
+      - "Defective compute path returns wrong results without ECC or Xid"
+      - "ECC protects memory, not the arithmetic"
+      - "Per-node golden-logprob probes with recurrence"
+      - "Invalidate prefix caches produced by the bad node"
+    say: >
+      Hardware silent data corruption. A defective compute path returns a wrong result without an ECC event, a hardware error, or a crash. ECC and row remapping protect memory; they don't prove the arithmetic units computed correctly.
+      Detect it with per-node golden-logprob probes that require recurrence, then cordon the node. And invalidate prefix-cache entries produced earlier by the quarantined node, or errors persist on other replicas.
+  - slide: question
+    q: "Dozens of healthy nodes get cordoned after a probe rollout. Why?"
+    say: >
+      Last question. Dozens of healthy nodes are cordoned within minutes after a probe rollout. What went wrong, and how do you prevent it?
+    pause: 6
+  - slide: answer
+    heading: "Probes have a blast radius"
+    bullets:
+      - "Probe false-positive drain storm: fixture mismatch or bad probe image"
+      - "Canary the probe itself; require recurrences"
+      - "Cap quarantines so a bad probe can't drain the fleet"
+      - "Sign the golden reference and make it read-only"
+    say: >
+      A probe false-positive drain storm, perhaps from a fixture or tokenizer mismatch, a probe image bug, or a threshold that's too tight.
+      A correctness probe is production automation with a blast radius. Canary the probe itself, require recurrences, confirm offline, and cap quarantines.
+      And the golden reference is a trust anchor. If an attacker can rewrite the oracle, every check becomes a rubber stamp, so sign it, lock it, and make it read-only to probes.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Temperature 0 fixes sampling, not arithmetic"
+      - "Determinism is a SKU, not a fleet-wide flag"
+      - "Bit-identical weights don't guarantee identical logprobs"
+      - "ECC doesn't prove the Tensor Core computed correctly"
+      - "Never let a bad probe drain the fleet"
+    say: >
+      Soundbites.
+      Temperature zero fixes sampling, not arithmetic.
+      I sell determinism as a tier, not a fleet-wide flag.
+      Bit-identical weights don't guarantee bit-identical logprobs.
+      ECC tells you memory was stored correctly, not that the Tensor Core multiplied correctly.
+      And never let a bad probe drain the fleet.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why does greedy decoding diverge across batch sizes?"
+    hint: "Probing, first bullet."
+    answer: |
+      Floating-point addition isn't associative, and reduction order depends on batch shape. Tiny logit differences become different tokens, and the completion diverges.
+  - q: "What did batch-invariant kernels change in the Thinking Machines experiment?"
+    hint: "Probing."
+    answer: |
+      1,000 temperature-0 completions produced 80 unique outputs; with batch-invariant kernels, all 1,000 were identical.
+  - q: "Why sell determinism as a SKU?"
+    hint: "Soundbites."
+    answer: |
+      Batch-invariant kernels buy reproducibility at a throughput cost, so evals, audits and RL rollouts pay for it while the standard pool stays tolerance-checked.
+  - q: "Quality drops slightly after an engine bump with no errors. What do you check?"
+    hint: "Failures & fixes."
+    answer: |
+      Silent FP8 scale, backend or kernel drift. Run a golden-reference gate on every image digest.
+  - q: "A deterministic tier suddenly fails invariance after a dependency bump. Why?"
+    hint: "Failures & fixes."
+    answer: |
+      The batch-invariant kernel path fell back due to an unsupported shape, backend, or an environment switch. Add a startup assertion that invariant kernels are active.
+  - q: "Why can errors persist after removing a bad node?"
+    hint: "Failures & fixes."
+    answer: |
+      KV/prefix cache served stale or corrupted blocks produced earlier by the quarantined node. Invalidate those entries.
+  - q: "How do you bound a probe's blast radius?"
+    hint: "Soundbites."
+    answer: |
+      Require recurrence, confirm offline, cap quarantines, and never let a bad fixture drain the fleet.
+quiz:
+  - kind: mc
+    q: "Temperature 0 guarantees:"
+    options: ["Identical outputs regardless of batch", "No sampling randomness, but not identical arithmetic", "No SDC", "Bit-identical logprobs across engines"]
+    answer: 1
+    explain: "Temperature controls sampling, not reduction order."
+  - kind: mc
+    q: "ECC protects against:"
+    options: ["Memory bit errors", "Wrong Tensor Core arithmetic", "Batch nondeterminism", "Kernel drift"]
+    answer: 0
+    explain: "ECC protects memory; SDC in compute logic needs computation-level golden probes."
+  - kind: scenario
+    q: "Eval scores move when the eval batch size changes."
+    answer: |
+      Batch-size nondeterminism. Run evals on the deterministic tier with batch-invariant kernels, or fix batch shape.
+  - kind: scenario
+    q: "Periodic gibberish in ~1 of 64 requests pinned to one node; no Xid, no ECC error."
+    answer: |
+      Hardware SDC. Run golden-logprob probes with a recurrence requirement, cordon the node, and invalidate prefix caches it produced.
+  - kind: capacity
+    q: "How many unique outputs came from 1,000 greedy runs before batch-invariant kernels?"
+    answer: |
+      80 unique outputs, identical for the first 102 tokens.
+  - kind: security
+    q: "Why sign the golden reference?"
+    answer: |
+      It's a trust anchor. If an attacker can rewrite the oracle, every correctness check becomes a rubber stamp. Sign it, lock it, and make it read-only to probes.
+  - kind: scenario
+    q: "Dozens of healthy nodes cordoned within minutes after a probe rollout."
+    answer: |
+      A probe false-positive drain storm from a fixture or tokenizer mismatch, a probe image bug, or a threshold that's too tight. Canary the probe, require recurrences, and cap quarantines.
+  - kind: scenario
+    q: "Errors persist after the bad node is removed."
+    answer: |
+      The KV/prefix cache served stale or corrupted blocks produced earlier by the quarantined node. Invalidate those prefix-cache entries.
+explain_back:
+  prompt: "Explain how you'd guarantee numerical correctness across a large inference fleet."
+  answer: |
+    "I separate three sources. Batch-size nondeterminism comes from reduction order, so I offer a deterministic tier with batch-invariant kernels for evals, audits and RL. Release drift from engines, backends or precision is caught by a signed golden-reference gate and shadow canaries, and I track sampler-versus-trainer logprobs for RL. Hardware silent data corruption isn't caught by ECC, so I run per-node golden-logprob probes with recurrence and quarantine bad nodes, invalidating caches they produced. Probes are canaried and capped so a bad fixture can't drain the fleet, and the golden reference is signed and read-only."

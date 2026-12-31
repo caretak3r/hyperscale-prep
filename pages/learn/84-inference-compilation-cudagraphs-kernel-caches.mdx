@@ -1,0 +1,227 @@
+---
+title: "84 — Inference engine compilation, CUDA Graphs and kernel caches (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 84 — Inference engine compilation, CUDA Graphs and kernel caches
+
+*Socratic companion to [Lesson 84 — Inference engine compilation, CUDA Graphs and kernel caches](/lessons/84-inference-compilation-cudagraphs-kernel-caches). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:13)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/84-inference-compilation-cudagraphs-kernel-caches-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-84-inference-compilation-cudagraphs-kernel-caches.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/84-inference-compilation-cudagraphs-kernel-caches.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-84-inference-compilation-cudagraphs-kernel-caches.mp4) (3.3 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. What do CUDA Graphs solve?
+
+<details>
+<summary>Hint</summary>
+
+Probing, first bullet.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+CPU launch overhead. Hundreds of tiny kernels per decode step cost 5–15 ms of dispatch in eager mode; a graph replays them with one driver call of ~20–50 µs.
+
+</details>
+
+### Q2. What is FULL_AND_PIECEWISE?
+
+<details>
+<summary>Hint</summary>
+
+Probing, second bullet.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+vLLM V1 splits the graph at dynamic attention ops: piecewise graphs for mixed prefill+decode batches, full graphs for decode-only batches.
+
+</details>
+
+### Q3. Why did pods OOM at ~85% through boot?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+gpu-memory-utilization 0.95 left no headroom for CUDA Graph memory pool buffers across 50+ capture buckets. Lower it or prune capture sizes.
+
+</details>
+
+### Q4. Why does FlashInfer fail with a read-only file system error?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+FlashInfer ignores VLLM_CACHE_ROOT and writes JIT artifacts to its own default cache directory. Pin its cache path and pre-bake it.
+
+</details>
+
+### Q5. Why do Blackwell pods stall on boot despite a warm Inductor cache?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The image shipped sm_90a code only, so the driver JIT-compiled PTX to SASS on every fresh pod. Ship the right architecture and persist the CUDA cache.
+
+</details>
+
+### Q6. Why does throughput drop at batch 35–40?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Coarse power-of-2 capture sizes pad batch 35 to 64, wasting 45% of GEMM FLOPs on dummy tokens.
+
+</details>
+
+### Q7. Which SLIs catch compilation regressions?
+
+<details>
+<summary>Hint</summary>
+
+Probing, last bullet.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Cold-start pod-to-Ready latency, AOT cache hit rate, CUDA Graph replay vs eager-fallback ratio, and decode ITL delta.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"Someone adds --enforce-eager to speed up boot. Result?"} options={["Faster boot and same latency", "p99 TPOT doubles permanently", "Lower memory only", "No effect"]} answer={1}>
+
+It trades a cold-start bug for a permanent 2× decode latency regression.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"How many cache layers can an inference pod compile across?"} options={["One", "Two", "Five", "Ten"]} answer={2}>
+
+TorchInductor, Triton, FlashInfer, DeepGEMM/CUTLASS, and CUDA PTX JIT.
+
+</MCQ>
+
+**3. Scenario: what breaks / what would you do.** Pod-to-Ready jumps from 50 s to 9+ minutes after a minor vLLM patch bump.
+
+<details>
+<summary>Show answer</summary>
+
+The AOT cache key includes engine, PyTorch and Triton hashes, so pods missed the cache and compiled simultaneously. Pre-bake caches for the new versions in CI.
+
+</details>
+
+**4. Scenario: what breaks / what would you do.** TP=8 pod hangs during CUDA Graph capture, then hits an NCCL timeout.
+
+<details>
+<summary>Show answer</summary>
+
+Rank-level cache asymmetry (one rank recompiled) or /dev/shm too small (64 MiB default). Make caches consistent across ranks and enlarge shared memory.
+
+</details>
+
+**5. Capacity math.** How much GEMM work is wasted when batch 35 is padded to 64?
+
+<details>
+<summary>Show answer</summary>
+
+45% of MLP/QKV GEMM FLOPs on dummy tokens.
+
+</details>
+
+**6. Security.** Why must compile caches be read-only in production?
+
+<details>
+<summary>Show answer</summary>
+
+Engines dlopen compiled native artifacts from the cache. A writable shared cache lets one compromised pod poison it and run code in every future replica, bypassing signed images and weights.
+
+</details>
+
+**7. Scenario: what breaks / what would you do.** Pod passes weight loading, then OOMs at ~85% through boot.
+
+<details>
+<summary>Show answer</summary>
+
+gpu-memory-utilization 0.95 left no headroom for CUDA Graph memory-pool buffers and graph descriptors across 50+ capture buckets. Lower memory utilization or prune capture sizes.
+
+</details>
+
+**8. Capacity math.** How much padding waste do fourteen traffic-shaped buckets allow, compared with power-of-2 buckets?
+
+<details>
+<summary>Show answer</summary>
+
+Fourteen traffic-shaped buckets cap padding waste at 33%, while dense power-of-2 buckets waste up to 50% of GEMM FLOPs, and they cut capture time in half.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you'd engineer compilation and CUDA Graphs across a large inference fleet.
+
+<details>
+<summary>Model answer</summary>
+
+"Decode launches hundreds of tiny kernels, and eager dispatch adds milliseconds per token, so CUDA Graphs matter. I use full-and-piecewise graphs and shape capture buckets to traffic: fourteen traffic-shaped buckets cap padding waste and halve capture time. I pre-bake signed AOT bundles in CI for all five cache layers, pin every cache path, and never fix startup with enforce eager, which doubles decode latency. Compile caches are mounted read-only because a writable shared cache is an RCE backdoor. I alert on cold-start latency, cache hit rate and eager fallback."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 84 — Inference engine compilation, CUDA Graphs and kernel caches](/lessons/84-inference-compilation-cudagraphs-kernel-caches)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/84-inference-compilation-cudagraphs-kernel-caches.vtt) is the exact narration.
+
+- Next: [Learn 85](/learn/85-gpu-profiling-telemetry-perf-regression-fleet)

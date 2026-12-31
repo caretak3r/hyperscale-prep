@@ -1,0 +1,168 @@
+lesson: 80
+title: "Post-training and RL infrastructure at scale"
+derived: []
+video:
+  - slide: title
+    heading: "Post-training and RL infrastructure"
+    sub: "A Socratic walkthrough of Lesson 80"
+    say: >
+      Welcome to Lesson 80: post-training and reinforcement learning infrastructure at scale. Colocated versus disaggregated topologies, online weight sync, rollout stragglers, train and inference numerical mismatch, and zero-trust verifier fleets.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Where do the GPU-hours go in a reasoning RL run?"
+    say: >
+      First question. In a reasoning or coding RL run, where do the GPU hours actually go? Into the trainer's backward pass?
+    pause: 8
+  - slide: answer
+    heading: "Rollouts and verifiers dominate"
+    bullets:
+      - "70-85% of wall-clock is rollout generation and verification"
+      - "Synchronous GRPO: 310.1 s step vs 69.1 s ideal compute"
+      - "Effective GPU goodput: 22.3%"
+      - "One 16K-token straggler pins the barrier"
+    say: >
+      No. In reasoning and agentic RL, 70 to 85 percent of wall-clock time is autoregressive rollout generation and verifier execution, not trainer backprop.
+      On the lesson's 128-GPU synchronous GRPO step, the single longest rollout pins the barrier at 310.1 seconds, against 69.1 seconds of ideal compute. That's 22.3 percent effective GPU goodput.
+      So speeding up the trainer by 10 percent barely moves step time. The operator move is to attack the straggler.
+  - slide: diagram
+    heading: "The RL loop"
+    caption: "prompts → rollout engines (vLLM / SGLang) → verifier sandboxes (gVisor / Kata, deny-all egress) → trainer (FSDP2 / Megatron) → weight sync over NCCL / NIXL back to rollouts · reset prefix cache on every sync"
+    say: >
+      Prompts go to the rollout engines, vLLM or SGLang. Their outputs go to verifier sandboxes, which return rewards. The trainer updates the policy, and the new weights are broadcast back to the rollout engines over NCCL or NIXL.
+      Every sync must reset the prefix cache, or the next step attends to stale KV blocks.
+  - slide: question
+    q: "Colocated sleep/wake or disaggregated async?"
+    say: >
+      Second question. Should the rollout engines and the trainer share the same GPUs, or run on separate pools?
+    pause: 8
+  - slide: answer
+    heading: "Simple and balanced, or overlapped"
+    bullets:
+      - "Colocated: all GPUs flip between engine and trainer; hard sync barrier"
+      - "Colocated wipes KV caches every step"
+      - "Disaggregated async overlaps rollout and training"
+      - "But adds staleness: keep it at 1-2 steps"
+    say: >
+      Colocated hybrid mode flips all of the GPUs between the inference engine and the trainer using sleep and wake. It's simple and balanced, but it pays a hard synchronization barrier and wipes KV caches every step.
+      Disaggregated async mode overlaps rollout and training and removes the straggler wall. The price is policy staleness, partial-rollout state, and sizing the two pools. Keep staleness bounded to one or two steps, and use partial-rollout preemption at p95.
+  - slide: question
+    q: "Reward plateaus right after an engine upgrade. Why?"
+    say: >
+      Third question. Right after an inference engine upgrade, the reward plateaus or the KL divergence explodes. The weights are identical. What happened?
+    pause: 6
+  - slide: answer
+    heading: "Same weights, different numbers"
+    bullets:
+      - "FP8 rollout vs BF16 trainer kernels flip MoE top-k routing"
+      - "Stale KV prefix cache if reset_prefix_cache() was skipped"
+      - "Fix: token-level importance-sampling clipping"
+      - "Fix: MoE routing replay; gate engine bumps on a KL canary"
+    say: >
+      Identical weights can still produce different log probabilities, because FP8 rollout kernels and BF16 trainer kernels can flip the MoE router's top-k experts. Importance-sampling ratios blow up and KL explodes.
+      A skipped prefix-cache reset after weight sync does the same kind of damage by mixing stale KV blocks with new weights.
+      The mitigations are token-level importance-sampling clipping and MoE routing replay. Treat them as infrastructure requirements, and gate engine bumps on a KL canary.
+  - slide: question
+    q: "Training reward hits 1.0 suspiciously fast. What do you check?"
+    say: >
+      Last question. Training reward spikes to 1.0 suspiciously fast, and offline evaluation collapses. What do you check?
+    pause: 6
+  - slide: answer
+    heading: "Verifiers are hostile code execution"
+    bullets:
+      - "Reward hacking: generated code mutated tests or read answer keys"
+      - "Mount tests read-only via ImageVolume; strip env vars"
+      - "Grade in a separate trusted grader outside the sandbox"
+      - "gVisor / Kata / Firecracker, deny-all egress, zero bucket IAM"
+    say: >
+      Suspect reward hacking. Model-generated code may have mutated the tests, read answer keys from environment variables, or mocked the test runner's exit code. Inspect the top-rewarded rollouts and audit sandbox mounts.
+      Mount tests read-only, strip environment variables, and grade outputs in a separate trusted grader outside the execution sandbox.
+      Run verifiers under gVisor, Kata or Firecracker on dedicated CPU pools, with deny-all egress and zero bucket IAM, so generated code can't escape or pivot to the Ray control plane.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "70-85% of RL time is rollout and verification"
+      - "Never sync weights through object storage"
+      - "Reset the prefix cache on every sync"
+      - "Verifiers are hostile multi-tenant code execution"
+      - "SLAs never cover reward curves"
+    say: >
+      Soundbites.
+      In reasoning and coding RL, most wall-clock time is rollout and verification, not backprop.
+      Never sync policy weights through object storage: a 671B FP8 model takes about 2.2 seconds over RDMA versus nearly 3 minutes from S3.
+      Reset the prefix cache on every sync.
+      Treat RL verifiers as hostile multi-tenant code execution.
+      And an RL platform SLA covers infrastructure availability, verifier reliability and checkpoint durability, never reward curves.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why does a synchronous GRPO step fall to about 22% goodput?"
+    hint: "Look at the TL;DR and the straggler numbers."
+    answer: |
+      The step waits at a barrier for the single longest rollout. One 16K-token trajectory held the step at 310.1 s against 69.1 s of ideal compute, so effective goodput was 22.3%.
+  - q: "Which two knobs fix the straggler bubble without breaking convergence?"
+    hint: "Disaggregated async rollouts."
+    answer: |
+      Disaggregated async rollouts with partial-rollout preemption at p95, plus a hard policy-staleness bound of 1–2 steps.
+  - q: "How long does a 671B FP8 weight sync take over RDMA versus S3?"
+    hint: "Weight-sync wire-time math."
+    answer: |
+      About 2.24 s over 8×400G RDMA with per-tensor NCCL/NIXL broadcast, versus 167.8 s from object storage at 4 GB/s. Stream per tensor rather than gathering on rank 0.
+  - q: "In colocated verl mode, what breaks if you forget reset_prefix_cache()?"
+    hint: "Silent correctness killers."
+    answer: |
+      Stale KV blocks from the previous policy are reused with the new weights, so rollouts are generated from a mixed policy. Also disable expandable segments and wake weights before the KV cache.
+  - q: "Why can identical weights trigger a KL blow-up in MoE RL?"
+    hint: "FP8 vs BF16."
+    answer: |
+      FP8 rollout kernels and BF16 trainer kernels differ numerically, which can flip MoE top-k router decisions. Use token-level IS clipping and MoE routing replay.
+  - q: "The verifier queue explodes and stalls the trainer. What happened?"
+    hint: "Failures & fixes."
+    answer: |
+      The policy found an infinite-loop or fork-bomb pattern that hits the 20 s sandbox timeout. Cap PIDs, enforce a wall-clock timeout, penalize timeouts, and autoscale verifiers on queue depth with a ceiling.
+  - q: "Name four controls that stop a coding-agent policy from hacking its reward."
+    hint: "Security & hardening."
+    answer: |
+      gVisor/Kata/Firecracker runtime, deny-all egress, read-only test harness via ImageVolume, zero bucket IAM, and mTLS-signed reward responses from a separate trusted grader.
+  - q: "What does an RL platform SLA cover?"
+    hint: "SRE focus."
+    answer: |
+      Infrastructure availability, verifier sandbox reliability, and checkpoint durability. Never reward curves or benchmark convergence.
+quiz:
+  - kind: mc
+    q: "In reasoning RL, most wall-clock time goes to:"
+    options: ["Trainer backprop", "Rollout generation and verifier execution", "Checkpoint writes", "Data loading"]
+    answer: 1
+    explain: "70–85% of wall-clock time is rollout generation and verifier execution."
+  - kind: mc
+    q: "What must happen on every weight sync?"
+    options: ["Reload from S3", "Reset the prefix cache", "Restart the trainer", "Disable CUDA Graphs"]
+    answer: 1
+    explain: "Otherwise step t+1 attends to stale KV blocks from the old policy."
+  - kind: mc
+    q: "Which staleness bound does the lesson recommend for async rollouts?"
+    options: ["Unbounded", "1–2 steps", "10 steps", "One epoch"]
+    answer: 1
+    explain: "Bounded policy staleness of 1–2 steps keeps async training close to on-policy."
+  - kind: scenario
+    q: "GPU utilization drops to 15–25% during rollout while 1–2 replicas keep running."
+    answer: |
+      A synchronous GRPO straggler bubble. Check whether the p99/p50 trajectory duration ratio exceeds 3×. Switch to disaggregated fully async rollouts with partial-rollout preemption at p95 and a staleness cap, and enforce a hard per-turn tool timeout.
+  - kind: scenario
+    q: "Weight sync hangs indefinitely across nodes."
+    answer: |
+      The NCCL weight-update communicator has a rank mismatch after a rollout pod restarted, or a NetworkPolicy dropped the port. Rebuild the group on membership change with a bounded NCCL timeout, and evict dead rollout replicas instead of stalling the trainer.
+  - kind: capacity
+    q: "How much effective GPU goodput did the synchronous 4,096-trajectory step achieve?"
+    answer: |
+      69.1 s of ideal compute over a 310.1 s step is **22.3%**.
+  - kind: capacity
+    q: "Compare weight-sync time for 671B FP8 over RDMA and from S3."
+    answer: |
+      2.24 s over 8×400G RDMA versus 167.8 s from S3.
+  - kind: security
+    q: "Why must verifiers have zero cloud-bucket IAM?"
+    answer: |
+      They execute model-generated code. If compromised, they must not be able to read or overwrite checkpoints. Rollout pods get read-only base weights, and trainers get append-only access to a versioned, KMS-encrypted bucket.
+explain_back:
+  prompt: "Explain how you'd build an RL post-training platform."
+  answer: |
+    "Most RL time is rollout and verification, so I design around stragglers. Synchronous GRPO can drop to about 22% goodput, so I use disaggregated async rollouts with partial-rollout preemption and staleness bounded to 1–2 steps. Weights move over RDMA, never object storage, and every sync resets the prefix cache. I watch train/inference KL and use token-level IS clipping and MoE routing replay. Verifiers are hostile code execution: sandboxed runtimes, deny-all egress, read-only tests, a separate trusted grader. The SLA covers availability and durability, not reward curves."

@@ -1,0 +1,162 @@
+lesson: 85
+title: "Production GPU profiling, kernel telemetry and performance regression engineering"
+derived: []
+video:
+  - slide: title
+    heading: "GPU profiling and regression engineering"
+    sub: "A Socratic walkthrough of Lesson 85"
+    say: >
+      Welcome to Lesson 85: production GPU profiling, kernel telemetry and performance regression engineering. Why GPU utilization lies, the profiling blast-radius ladder, reading bottlenecks, profiling security, and CI performance gates.
+      Four questions, each with a pause.
+  - slide: question
+    q: "nvidia-smi shows 100% utilization, but MFU dropped. Why?"
+    say: >
+      First question. After an upgrade, training utilization of the hardware drops and decode latency rises, yet nvidia-smi shows 100 percent GPU utilization everywhere. Why?
+    pause: 8
+  - slide: answer
+    heading: "GPU_UTIL is a lie"
+    bullets:
+      - "It reports time with at least one kernel resident"
+      - "A stalled kernel or an NCCL spin-wait still counts as 100%"
+      - "Tensor Cores can sit at 4%"
+      - "Use DCGM profiling counters instead"
+    say: >
+      Because GPU utilization only reports the share of the sampling window during which at least one kernel was resident on the GPU.
+      A single small kernel stalled on memory, or a collective kernel spinning on a slow peer, reports 100 percent utilization while Tensor Cores sit at 4 percent.
+      Fleet triage starts with DCGM profiling counters: graphics engine activity for host bubbles, tensor pipe activity for compute, memory activity for bandwidth, and NVLink traffic for collective skew.
+  - slide: diagram
+    heading: "The profiling ladder"
+    caption: "tier 1: DCGM profiling counters, always on, <0.5% overhead → tier 2: eBPF CUDA uprobes, ~1% → tier 3: mTLS-gated Kineto on one canary, 5-20 steps, auto-abort on TPOT → tier 4: nsys / ncu only on tainted single-tenant profiling-lab nodes"
+    say: >
+      Profiling is a four-tier blast-radius ladder. DCGM profiling counters run always-on fleet-wide at under half a percent overhead. eBPF uprobes catch host synchronization stalls at about 1 percent.
+      Kineto runs only on a single canary, gated by mutual TLS, for a few steps, with an automatic abort if latency suffers. And Nsight Systems or Nsight Compute run only on tainted, single-tenant lab nodes.
+  - slide: question
+    q: "How do you tell the four bottlenecks apart?"
+    say: >
+      Second question. How do you separate the four classic bottlenecks in about a minute?
+    pause: 8
+  - slide: answer
+    heading: "Read the counters"
+    bullets:
+      - "Host/Python launch bubbles: GR_ENGINE_ACTIVE < 60%"
+      - "HBM-bound: DRAM_ACTIVE > 75%, low Tensor Core"
+      - "Compute-bound: PIPE_TENSOR_ACTIVE > 60%"
+      - "Collective straggler: SM active high, tensor pipe < 15%"
+    say: >
+      Host or Python launch bubbles show low graphics engine activity, under 60 percent.
+      Memory-bandwidth saturation shows high memory activity, over 75 percent, with low Tensor Core activity. Compute saturation shows tensor pipe activity over 60 percent.
+      A collective or network straggler shows high SM activity but tensor pipe activity under 15 percent, with collective kernels dominating the timeline.
+  - slide: question
+    q: "Your profile shows CPU gaps that vanish in production. Why?"
+    say: >
+      Third question. Your profile shows huge CPU gaps that disappear in production. What happened?
+    pause: 6
+  - slide: answer
+    heading: "The observer effect"
+    bullets:
+      - "with_stack=True adds 20-40% Python overhead"
+      - "Creates fake host bubbles and can break CUDA Graph replay"
+      - "Pass 1 with with_stack=False for ground-truth GPU timelines"
+      - "nsys --cuda-graph-trace=node so graphs aren't opaque boxes"
+    say: >
+      The profiler changed what it measured. The PyTorch profiler with stack traces adds 20 to 40 percent Python overhead and creates fake host bubbles.
+      Use a two-pass protocol: the first pass without stack traces for ground-truth GPU timelines. And trace CUDA Graphs at node level in Nsight Systems so they aren't opaque boxes.
+  - slide: question
+    q: "Why keep profiling restricted to admin users?"
+    say: >
+      Last question. Why must hardware performance-counter profiling stay restricted to admin users on multi-tenant nodes?
+    pause: 6
+  - slide: answer
+    heading: "Side channels and DoS"
+    bullets:
+      - "Unrestricted counters reopen CVE-2018-6260"
+      - "Co-located tenants' workloads can be inferred"
+      - "Public /start_profile is a one-request latency and disk DoS"
+      - "Block privileged capabilities; scrub traces; short-TTL encrypted bucket"
+    say: >
+      Because unrestricted performance counters reopen CVE-2018-6260: unprivileged containers can read hardware counters to infer co-located tenant workloads. Keep the restriction enabled in production.
+      Also block privileged capabilities through admission policy, strip the profiling endpoint at the proxy because it's a one-request denial of service, and scrub trace metadata before traces reach an encrypted, short-lived bucket.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Never trust GPU_UTIL = 100%"
+      - "Profiling is a four-tier blast-radius ladder"
+      - "Watch the observer effect"
+      - "Keep profiling restricted to admins"
+      - "CI gates need locked clocks and open-loop load"
+    say: >
+      Soundbites.
+      Never trust nvidia-smi or 100 percent GPU utilization.
+      Profiling is a four-tier blast-radius ladder.
+      Watch the observer effect.
+      Keep profiling restricted to admin users on multi-tenant nodes.
+      And CI performance gates lock GPU clocks, warm thermals, and run open-loop load sweeps, so a silent regression can't ship.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why can GPU_UTIL be 100% while Tensor Cores sit at 4%?"
+    hint: "Probing, first bullet."
+    answer: |
+      GPU_UTIL reports the share of the window with at least one kernel resident. A stalled kernel or an NCCL spin-wait counts as active.
+  - q: "What are the four tiers of profiling?"
+    hint: "Soundbites."
+    answer: |
+      Always-on DCGM profiling counters (<0.5%), eBPF CUDA uprobes (~1%), mTLS-gated Kineto on a single canary for 5–20 steps, and nsys/ncu only on tainted single-tenant profiling-lab nodes.
+  - q: "Which counters separate the four bottlenecks?"
+    hint: "Probing, third bullet."
+    answer: |
+      GR_ENGINE_ACTIVE < 60% for host bubbles; DRAM_ACTIVE > 75% with low Tensor Core for HBM; PIPE_TENSOR_ACTIVE > 60% for compute; SM_ACTIVE high with PIPE_TENSOR_ACTIVE < 15% for collective stragglers.
+  - q: "Why do DCP graphs go blank in Prometheus?"
+    hint: "Failures & fixes."
+    answer: |
+      Someone ran nsys or ncu on a node where dcgm-exporter already held the GPU performance-counter lock, or requested mutually exclusive fields.
+  - q: "A canary OOMs after /start_profile. Why?"
+    hint: "Failures & fixes."
+    answer: |
+      An unbounded Kineto trace was left running because /stop_profile was never called, buffering gigabytes of events.
+  - q: "Why does the CI performance gate flake on identical commits?"
+    hint: "Failures & fixes."
+    answer: |
+      GPU boost clocks varied with rack inlet temperature, or warm prefix-cache hits leaked across runs. Lock clocks, warm up for 60 s, and reset caches.
+  - q: "How do you make the regression gate trustworthy?"
+    hint: "Soundbites."
+    answer: |
+      Lock clocks, warm thermals for 60 seconds, run open-loop arrival distributions, and use statistical significance tests so a small TPOT or MFU regression blocks rollout.
+quiz:
+  - kind: mc
+    q: "Which counter best reveals host launch bubbles?"
+    options: ["GPU_UTIL", "GR_ENGINE_ACTIVE", "Memory capacity", "Power draw"]
+    answer: 1
+    explain: "GR_ENGINE_ACTIVE < 60% points to host/Python launch bubbles."
+  - kind: mc
+    q: "Where may ncu run?"
+    options: ["Any production pod", "Only tainted, single-tenant profiling-lab nodes", "On every canary", "On the gateway"]
+    answer: 1
+    explain: "ncu replays kernels with 10×–1000× slowdown."
+  - kind: scenario
+    q: "GPU_UTIL = 100% while training MFU drops 10% and TPOT rises 25%."
+    answer: |
+      One degraded GPU (thermal throttle or a flapping link) makes all peers busy-spin inside the NCCL all-reduce kernel, which DCGM counts as active. Check profiling counters and link health.
+  - kind: scenario
+    q: "CI performance regression gate flakes ±8% on identical commits."
+    answer: |
+      Boost clocks varied with inlet temperature, or prefix-cache hits leaked across runs. Lock clocks, run a 60 s warmup, and reset caches between runs.
+  - kind: capacity
+    q: "What overhead does with_stack=True add?"
+    answer: |
+      20–40% Python overhead, which creates fake host bubbles.
+  - kind: security
+    q: "What does NVreg_RestrictProfilingToAdminUsers=0 risk?"
+    answer: |
+      It reopens CVE-2018-6260: unprivileged containers can read hardware performance counters to infer co-located tenant workloads. Keep it at 1 in production.
+  - kind: scenario
+    q: "DCGM_ST_PROFILING_NOT_SUPPORTED or blank DCP graphs in Prometheus."
+    answer: |
+      An engineer ran nsys or ncu on a node where dcgm-exporter already held the GPU performance-counter lock, or requested mutually exclusive fields. Keep deep profilers off nodes running DCGM profiling.
+  - kind: capacity
+    q: "What slowdown can ncu impose on kernels?"
+    answer: |
+      10×–1000× kernel replay slowdown, which is why it never attaches to a live serving or training pod.
+explain_back:
+  prompt: "Explain how you'd find and prevent GPU performance regressions in production."
+  answer: |
+    "I never trust 100 percent GPU utilization, because a spin-wait looks busy. I start with always-on DCGM profiling counters to separate host bubbles, memory-bound, compute-bound and collective stragglers. Profiling follows a blast-radius ladder: DCGM, eBPF, gated Kineto on one canary, and Nsight only in a lab. I watch the observer effect and take a first pass without stack traces. Profiling stays admin-only to avoid side channels, and the profiling endpoint is stripped at the proxy. CI gates lock clocks, warm up, use open-loop load and significance tests before any upgrade rolls out."

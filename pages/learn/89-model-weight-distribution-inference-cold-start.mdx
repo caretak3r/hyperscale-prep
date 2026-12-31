@@ -1,0 +1,227 @@
+---
+title: "89 — Model weight distribution and inference cold-start engineering (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 89 — Model weight distribution and inference cold-start engineering
+
+*Socratic companion to [Lesson 89 — Model weight distribution and inference cold-start engineering](/lessons/89-model-weight-distribution-inference-cold-start). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:18)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/89-model-weight-distribution-inference-cold-start-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-89-model-weight-distribution-inference-cold-start.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/89-model-weight-distribution-inference-cold-start.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-89-model-weight-distribution-inference-cold-start.mp4) (3.2 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. What are the stages of a cold start?
+
+<details>
+<summary>Hint</summary>
+
+Probing, first bullet.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+GPU scheduling/node provisioning, container image pull, weight distribution and HBM load, engine init with JIT and CUDA Graph capture, and readiness warmup plus registration.
+
+</details>
+
+### Q2. Why can mmap cause an OOMKill with free host RAM?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Linux counts mmap file page cache against the container's memory.current. Switch to fastsafetensors with direct I/O or GDS, or a streaming loader.
+
+</details>
+
+### Q3. fastsafetensors runs slowly and page cache spikes. Why?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Silent GDS compatibility fallback: nvidia_fs missing, a non-GDS filesystem, or allow_compat_mode true. Disable compatibility mode.
+
+</details>
+
+### Q4. Why does TP=8 multiply S3 egress?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The streamer was launched without distributed mode, so every rank pulls the full checkpoint. Enable distributed streaming so each rank streams 1/TP of the shards.
+
+</details>
+
+### Q5. Weights load in 4 s but health stays red for 90 s. Why?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Uncached Triton/FlashInfer JIT and cold CUDA Graph capture. Mount a pre-warmed AOT kernel cache alongside weights.
+
+</details>
+
+### Q6. Why does the first request after Ready take seconds?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The readiness probe returned 200 before allocator and CUDA Graph warmup. Run a synthetic warmup request inside the startup gate.
+
+</details>
+
+### Q7. What limits warm standby with sleep mode?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Sleeping replicas keep weights in host DRAM, so too many exceed node RAM. Enforce a per-node sleeping-weight byte budget and evict LRU.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"How fast can a sleep-mode standby wake to Ready?"} options={["4\u20137 minutes", "~1\u20133 s", "90 s", "Instantly with no memory cost"]} answer={1}>
+
+vLLM Sleep Mode lets standby replicas wake in ~1–3 s.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"What does Dragonfly P2P achieve for a scaling storm?"} options={["Every pod pulls from origin", "O(1) pulls per cell from origin", "No verification needed", "Smaller models"]} answer={1}>
+
+Cell-local peers serve replicas, so origin sees O(1) pulls per cell.
+
+</MCQ>
+
+**3. Scenario: what breaks / what would you do.** Pod killed with exit 137 mid-load despite 100 GiB free host RAM.
+
+<details>
+<summary>Show answer</summary>
+
+mmap page cache counted against the container memory limit. Use fastsafetensors or a streaming loader.
+
+</details>
+
+**4. Scenario: what breaks / what would you do.** Random pods return subtly different logprobs or crash on shape mismatch.
+
+<details>
+<summary>Show answer</summary>
+
+Mutable tag drift: the weight reference uses :latest instead of @sha256. Block mutable references via admission policy.
+
+</details>
+
+**5. Capacity math.** How much egress do 30 pods pulling a 140 GB checkpoint demand?
+
+<details>
+<summary>Show answer</summary>
+
+4.2 TB.
+
+</details>
+
+**6. Security.** How do you secure P2P weight distribution?
+
+<details>
+<summary>Show answer</summary>
+
+SPIFFE mTLS on every peer transfer and per-chunk SHA-256 verification against a Cosign-signed manifest.
+
+</details>
+
+**7. Scenario: what breaks / what would you do.** fastsafetensors runs at 6 GB/s instead of 24+ GB/s; host page-cache spikes.
+
+<details>
+<summary>Show answer</summary>
+
+Silent GDS compatibility fallback: nvidia_fs missing, a non-GDS filesystem, or allow_compat_mode true. Enforce allow_compat_mode false.
+
+</details>
+
+**8. Scenario: what breaks / what would you do.** Weight load finishes in 4 s, but /health stays red for 90 s.
+
+<details>
+<summary>Show answer</summary>
+
+Uncached Triton/FlashInfer JIT and cold CUDA Graph capture. Mount a pre-warmed AOT kernel cache image volume alongside the weights.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you'd get sub-15-second inference cold starts across a fleet.
+
+<details>
+<summary>Model answer</summary>
+
+"I decompose the cold-start waterfall: scheduling, image pull, weights, engine init and graph capture, and warmup. Fast loaders like fastsafetensors with GPUDirect Storage avoid mmap page faults and cgroup OOM kills. I ship digest-pinned weights as image volumes and use peer-to-peer caches so origin sees one pull per cell, and distributed streaming avoids duplicate pulls under tensor parallelism. Scale from zero can't meet interactive latency for large models, so I keep pinned host-memory warm pools with sleep mode that wake in seconds. Peer transfers use mTLS and signed chunk hashes."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 89 — Model weight distribution and inference cold-start engineering](/lessons/89-model-weight-distribution-inference-cold-start)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/89-model-weight-distribution-inference-cold-start.vtt) is the exact narration.
+
+- Next: [Learn 90](/learn/90-confidential-ai-gpu-tee-attested-weight-release)

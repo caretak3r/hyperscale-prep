@@ -1,0 +1,162 @@
+lesson: 81
+title: "Batch and offline inference platforms at scale"
+derived: []
+video:
+  - slide: title
+    heading: "Batch and offline inference platforms"
+    sub: "A Socratic walkthrough of Lesson 81"
+    say: >
+      Welcome to Lesson 81: batch and offline inference platforms at scale. Throughput-first engine tuning, length-sorted micro-batches, Kueue cohort borrowing, poison-pill quarantine, multi-tenant hardening, and deadline-based SLOs.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why is batch inference several times cheaper per token?"
+    say: >
+      First question. Why can batch inference be three to twenty-four times cheaper per token than online serving?
+    pause: 8
+  - slide: answer
+    heading: "Trade latency for saturation"
+    bullets:
+      - "Online: ~288 output tok/s/GPU to hold TTFT and TPOT"
+      - "Batch: max_num_seqs=256, large token budgets, ~850 tok/s/GPU"
+      - "Pre-sort and cluster by tenant salt, prefix hash, length"
+      - "$0.98 vs $2.89 per 1M output tokens: 2.95× cheaper"
+    say: >
+      Not because GPUs get faster. You trade latency for saturation of memory bandwidth and tensor cores.
+      Online serving runs at about 288 output tokens per second per GPU to hold time to first token and time per token. Batch workers raise the sequence limit, use large token budgets, turn off speculative decoding at high batch sizes, and pre-sort prompts by tenant salt, prefix hash and length. That reaches about 850 tokens per second per GPU.
+      The result is $0.98 versus $2.89 per million output tokens, 2.95 times cheaper.
+  - slide: diagram
+    heading: "The batch platform"
+    caption: "batch API / synthetic-data jobs → manifest + shards in object storage → Kueue cohort (borrow online trough, reclaim on demand) → throughput-tuned workers → micro-batch checkpoints → idempotent merge keyed on (batch_id, custom_id) · poison pills → dead-letter queue"
+    say: >
+      Jobs arrive through the batch API or synthetic-data pipelines and become manifests and shards in object storage. Kueue admits them, borrowing idle online GPUs in the trough and reclaiming them when online traffic returns.
+      Throughput-tuned workers checkpoint every micro-batch, and an idempotent merge deduplicates on batch id and custom id. Poison-pill prompts go to a dead-letter queue.
+  - slide: question
+    q: "Online TTFT spikes at 9 AM. What's the batch fleet doing?"
+    say: >
+      Second question. Online time to first token spikes four times at 9 in the morning. The batch fleet is harvesting idle online GPUs. What went wrong?
+    pause: 8
+  - slide: answer
+    heading: "Reclaim must be fast"
+    bullets:
+      - "Batch pods with a 600 s grace period stall online pods in Pending"
+      - "Kueue cohort reclaimWithinCohort: Any"
+      - "Hard terminationGracePeriodSeconds: 60 via admission policy"
+      - "30-45 s micro-batch checkpoints keep preemption waste under 6%"
+    say: >
+      Batch pods were holding GPUs too long. If they have a 600-second termination grace period, online pods sit Pending while Kueue tries to reclaim.
+      Safe trough harvesting needs three coupled controls: cohort reclaim, a hard 60-second grace period enforced by admission policy, and micro-batch checkpoints every 30 to 45 seconds so preemption waste stays under 6 percent.
+      Harvesting the trough of a 256-GPU online cell yields about 1,924 GPU-hours a day at about 12 cents per million marginal output tokens.
+  - slide: question
+    q: "One shard is stuck at 99% for four hours. Why?"
+    say: >
+      Third question. One shard has been stuck at 99 percent for four hours, and the 24-hour deadline is coming. Why?
+    pause: 6
+  - slide: answer
+    heading: "Poison pills"
+    bullets:
+      - "A degenerate prompt loops to max_tokens or triggers CUDA OOM"
+      - "Infinite crash-retry loop on the same shard"
+      - "Check shard age and retries climbing on one custom_id"
+      - "Quarantine to a dead-letter queue; cap retries and output length"
+    say: >
+      Usually a poison pill: one degenerate prompt that loops to the maximum token count, or triggers an out-of-memory error, and the worker crash-retries the same shard forever.
+      Check shard age and retries climbing on one custom id. Quarantine the offending request to a dead-letter queue, cap retries and output length, and let the rest of the shard finish.
+  - slide: question
+    q: "How can a batch job leak one tenant's prompts to another?"
+    say: >
+      Last question. How can a batch job leak one tenant's prompts to another tenant?
+    pause: 6
+  - slide: answer
+    heading: "Prefix caches and shared stores"
+    bullets:
+      - "Shared prefix cache without per-tenant cache_salt"
+      - "Shared Ray object store or over-privileged bucket access"
+      - "Prefix-scoped, short-lived bucket IAM per tenant"
+      - "Never mix tenants in a shared batch prefix cache"
+    say: >
+      Through a shared prefix cache. If tenants share cached prefixes without a per-tenant cache salt, timing differences can reveal another tenant's prompts.
+      A shared Ray object store or an over-privileged worker reading another tenant's bucket does the same. Use per-tenant cryptographic cache salts and prefix-scoped, short-lived bucket credentials.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Batch isn't online serving with a bigger queue"
+      - "Harvest the diurnal trough, but reclaim fast"
+      - "Checkpoint micro-batches every 30-45 s"
+      - "Per-tenant cache_salt and prefix-scoped IAM"
+      - "Page on predicted deadline miss, not TTFT"
+    say: >
+      Soundbites.
+      Batch inference isn't online serving with a bigger queue.
+      Harvest the diurnal trough, but make reclaim fast.
+      Checkpoint micro-batches every 30 to 45 seconds.
+      Isolate tenants with cache salts and prefix-scoped credentials.
+      And for batch APIs, page on the predicted deadline miss and on online-reclaim latency, not on time to first token.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why is batch cheaper per token?"
+    hint: "TL;DR."
+    answer: |
+      It trades TTFT/TPOT latency for bandwidth and tensor-core saturation, and clusters prompts offline. Throughput rises from ~288 to ~850 output tok/s/GPU, $2.89 vs $0.98 per 1M output tokens.
+  - q: "How much capacity does the diurnal trough give?"
+    hint: "TL;DR trough numbers."
+    answer: |
+      The 31.3% trough of a 256-H100 online cell yields 1,924 GPU-hours/day and 5.53B output tokens/day at $0.12 per 1M marginal output tokens.
+  - q: "What three controls make trough harvesting safe?"
+    hint: "Soundbites."
+    answer: |
+      Kueue cohort reclaimWithinCohort: Any, a hard terminationGracePeriodSeconds: 60 enforced by admission policy, and 30–45 s micro-batch checkpoints so preemption waste stays under 6%.
+  - q: "Why does goodput collapse mid-job with many preemptions?"
+    hint: "Failures & fixes."
+    answer: |
+      Unsorted prompts mix 64K-context requests into large batches, exhausting KV cache and causing recompute thrash. Pre-bucket shards by prompt length.
+  - q: "Why do duplicate lines appear in output.jsonl?"
+    hint: "Failures & fixes."
+    answer: |
+      At-least-once shard retries write overlapping part files without an idempotent merge. Require a deterministic custom_id and dedupe on (batch_id, custom_id).
+  - q: "Ray Data or Kubernetes IndexedJob?"
+    hint: "What interviewers are probing."
+    answer: |
+      Ray Data suits streaming multi-stage pipelines with backpressure but adds Ray GCS and plasma /dev/shm blast radius. IndexedJob with Kueue and object-store manifests is simpler and cleaner for hard multi-tenant isolation.
+  - q: "What should page for a Batch API?"
+    hint: "SRE focus."
+    answer: |
+      The predictive deadline-cliff ratio (remaining tokens / fleet throughput versus remaining window), preemption waste, and online-reclaim latency. Keep the contractual 24h SLA looser than the internal SLO.
+quiz:
+  - kind: mc
+    q: "Which setting fits throughput-first batch workers?"
+    options: ["Small max_num_seqs for low latency", "max_num_seqs=256 with large token budgets", "Speculative decoding at high batch", "Random prompt order"]
+    answer: 1
+    explain: "Batch workers raise batch size, disable speculative decoding at high batch sizes, and pre-sort prompts."
+  - kind: mc
+    q: "What keeps preemption waste under 6%?"
+    options: ["Checkpointing only at shard completion", "30–45 s micro-batch checkpoints", "Longer grace periods", "Disabling reclaim"]
+    answer: 1
+    explain: "Short micro-batch checkpoints limit replayed work after eviction."
+  - kind: scenario
+    q: "Preemption waste exceeds 25% of batch GPU-hours."
+    answer: |
+      Workers checkpoint only at full shard completion, so evictions replay completed prompts. Shrink the micro-batch flush interval to 30–45 s.
+  - kind: scenario
+    q: "A Ray Data batch job OOMs nodes or spills hundreds of GB to disk."
+    answer: |
+      The /dev/shm plasma object store fills because the CPU reader outruns GPU workers. Add backpressure and cap reader block sizes.
+  - kind: capacity
+    q: "How much cheaper per million output tokens is dedicated batch than online in the lesson?"
+    answer: |
+      $0.98 versus $2.89, **2.95×** cheaper.
+  - kind: capacity
+    q: "How many GPU-hours per day does the trough of a 256-H100 cell provide?"
+    answer: |
+      1,924 GPU-hours/day from the 31.3% diurnal trough.
+  - kind: scenario
+    q: "Online TTFT p99 spikes 4× at 09:00 during the morning ramp."
+    answer: |
+      Batch pods have a long termination grace period (600 s) or hold GPU cache dirty, so online pods stall Pending waiting for Kueue reclaim. Enforce reclaimWithinCohort and a hard 60 s grace period.
+  - kind: security
+    q: "How do you stop cross-tenant leakage in batch inference?"
+    answer: |
+      Per-tenant cryptographic cache_salt for prefix caches, prefix-scoped short-lived bucket IAM, and isolation of shared Ray object stores.
+explain_back:
+  prompt: "Explain how you'd run a batch and offline inference platform."
+  answer: |
+    "Batch isn't online serving with a bigger queue. I tune for throughput, with large batches and prompts clustered by tenant, prefix and length, which is nearly 3× cheaper per token. I harvest the diurnal trough with Kueue cohort borrowing, but reclaim must be fast: a 60-second grace period and 30–45 second micro-batch checkpoints keep waste low. I quarantine poison pills, dedupe outputs on batch id and custom id, and isolate tenants with cache salts and prefix-scoped credentials. I page on predicted deadline misses and online-reclaim latency."

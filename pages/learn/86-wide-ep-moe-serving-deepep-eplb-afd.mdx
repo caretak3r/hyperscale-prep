@@ -1,0 +1,227 @@
+---
+title: "86 — Wide-EP Mixture-of-Experts serving at fleet scale (Learn)"
+---
+
+import { MCQ } from '../../components/learn/Quiz'
+
+# Learn 86 — Wide-EP Mixture-of-Experts serving at fleet scale
+
+*Socratic companion to [Lesson 86 — Wide-EP Mixture-of-Experts serving at fleet scale](/lessons/86-wide-ep-moe-serving-deepep-eplb-afd). Every fact here comes from that lesson.*
+
+**How to use this page:** watch the video and answer each question out loud during the pause. Then work the walkthrough (try before opening the hint, and open the answer last), take the quiz, and finish by saying the 60-second answer from memory.
+
+## 1. Watch: narrated Socratic walkthrough (4:41)
+
+<video controls preload="metadata" playsInline poster="/hyperscale-prep/learn/86-wide-ep-moe-serving-deepep-eplb-afd-poster.png" style={{width: "100%", borderRadius: 8, background: "#0d1117"}}>
+  <source src="https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-86-wide-ep-moe-serving-deepep-eplb-afd.mp4" type="video/mp4" />
+  <track kind="captions" src="/hyperscale-prep/learn/86-wide-ep-moe-serving-deepep-eplb-afd.vtt" srcLang="en" label="English" default />
+</video>
+
+Captions are on by default (CC button to toggle). If the video won't play inline, [download the MP4](https://github.com/caretak3r/hyperscale-prep/releases/download/learn-videos-v1/learn-86-wide-ep-moe-serving-deepep-eplb-afd.mp4) (3.7 MB).
+
+## 2. Socratic walkthrough
+
+Work these in order. They build from first principles to operator depth.
+
+### Q1. Why does DP attention plus wide EP beat TP=8 for MoE decode?
+
+<details>
+<summary>Hint</summary>
+
+Probing, first bullet.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+TP=8 holds ~84 GB of FP8 expert weights per GPU, starving KV cache. Wide EP drops that to ~10–21 GB, freeing HBM for large decode batches.
+
+</details>
+
+### Q2. What is DeepEP low-latency mode?
+
+<details>
+<summary>Hint</summary>
+
+Probing, second bullet.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+It uses IBGDA so GPU warps ring NIC doorbells directly in sub-150 µs, avoiding a CPU proxy thread on every layer's all-to-all.
+
+</details>
+
+### Q3. Why does a pod OOM during startup CUDA Graph capture?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Static DeepEP receive buffers scale with max tokens per rank × EP size × hidden dimension and blow up memory.
+
+</details>
+
+### Q4. Why does p99 TPOT spike every 60 s in a sawtooth?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+Synchronous EPLB rebalancing halts decode while swapping expert weights over RDMA. Switch to asynchronous rebalancing.
+
+</details>
+
+### Q5. When does dual-batch overlap hurt?
+
+<details>
+<summary>Hint</summary>
+
+Probing, fourth bullet.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+At low concurrency (batch &lt; 16), splitting microbatches starves Tensor Cores and doubles kernel-launch overhead. It helps at batch ≥ 32.
+
+</details>
+
+### Q6. One GPU Xid causes a long blackhole across the gang. Why?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+The gang doesn't recreate on pod restart and NCCL waits for its default timeout, leaving healthy ranks hung on rendezvous. Recreate the group on restart and shorten timeouts.
+
+</details>
+
+### Q7. What causes random latency spikes on RoCEv2 wide-EP clusters?
+
+<details>
+<summary>Hint</summary>
+
+Failures & fixes.
+
+</details>
+
+<details>
+<summary>Answer and reasoning</summary>
+
+All-to-all many-to-one incast onto a hot-expert GPU overflows switch buffers and triggers PFC pauses.
+
+</details>
+
+## 3. Quiz
+
+Pick an answer to see whether you're right and why. Open-ended questions reveal a model answer when you click.
+
+<MCQ n={1} kind={"Multiple choice"} q={"What does EPLB do?"} options={["Compresses experts", "Maps logical experts onto more physical slots so hot experts are replicated", "Replaces all-to-all", "Quantizes KV cache"]} answer={1}>
+
+256 logical experts map onto 288–320 physical slots so hot experts run on multiple GPUs.
+
+</MCQ>
+
+<MCQ n={2} kind={"Multiple choice"} q={"How many all-to-alls happen per token in a 61-layer MoE?"} options={["61", "122", "8", "32"]} answer={1}>
+
+Dispatch and combine per layer: 122 all-to-alls per token.
+
+</MCQ>
+
+**3. Scenario: what breaks / what would you do.** TPOT p95 is ~85 ms instead of 28 ms; host CPU spikes on communication threads.
+
+<details>
+<summary>Show answer</summary>
+
+Silent IBGDA fallback to a CPU proxy (PCIe ACS enabled, missing peer-memory module, or NIC settings). Restore the GPU-initiated path.
+
+</details>
+
+**4. Scenario: what breaks / what would you do.** Afternoon coding traffic causes 3× p99 TPOT spikes; one rank shows DRAM_ACTIVE=92% while others idle.
+
+<details>
+<summary>Show answer</summary>
+
+Hot-expert skew straggler cliff. Enable EPLB with redundant slots and rebalance asynchronously.
+
+</details>
+
+**5. Capacity math.** How much expert weight does each GPU hold under TP=8 versus wide EP?
+
+<details>
+<summary>Show answer</summary>
+
+~84 GB of FP8 weights under TP=8, versus ~10–21 GB with wide EP.
+
+</details>
+
+**6. Security.** Why must wide-EP gangs never be shared across untrusted tenants?
+
+<details>
+<summary>Show answer</summary>
+
+All-to-all transfers raw token hidden states across every GPU in the gang over persistent RDMA memory regions. Also sign router weights and EPLB placement maps.
+
+</details>
+
+**7. Scenario: what breaks / what would you do.** Every 60 s, p99 TPOT spikes by 150–300 ms in a sawtooth pattern across all users.
+
+<details>
+<summary>Show answer</summary>
+
+Synchronous EPLB weight rebalancing halts decode while swapping expert weights over RDMA. Switch to asynchronous rebalancing.
+
+</details>
+
+**8. Capacity math.** How much failure blast radius does an EP64 gang have compared with TP=8?
+
+<details>
+<summary>Show answer</summary>
+
+8× the failure rate of TP=8, because one GPU Xid or RDMA link flap kills the whole gang.
+
+</details>
+
+## 4. Explain it back (60 seconds)
+
+Set a timer for 60 seconds and answer out loud, as you would in the interview:
+
+> Explain how you'd operate wide expert-parallel MoE serving.
+
+<details>
+<summary>Model answer</summary>
+
+"I use data-parallel attention with wide expert parallelism to free KV-cache memory and raise tokens per expert. Decode all-to-all must use GPU-initiated RDMA; a silent fallback to a CPU proxy adds tens of milliseconds per token with no errors. Real traffic skews toward hot experts, so I replicate them with EPLB and rebalance asynchronously. Dual-batch overlap helps only at high concurrency. A gang is a blast-radius unit, so I size N plus one gangs and recreate on failure, and a trust boundary, so I never share gangs across untrusted tenants and sign router weights and placement maps."
+
+</details>
+
+## 5. Go deeper
+
+- Full lesson: [Lesson 86 — Wide-EP Mixture-of-Experts serving at fleet scale](/lessons/86-wide-ep-moe-serving-deepep-eplb-afd)
+
+- Video transcript: the [caption file](/hyperscale-prep/learn/86-wide-ep-moe-serving-deepep-eplb-afd.vtt) is the exact narration.
+
+- Next: [Learn 87](/learn/87-inference-correctness-batch-invariance-sdc)

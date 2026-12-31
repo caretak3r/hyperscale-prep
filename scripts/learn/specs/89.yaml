@@ -1,0 +1,161 @@
+lesson: 89
+title: "Model weight distribution and inference cold-start engineering"
+derived: []
+video:
+  - slide: title
+    heading: "Weight distribution and cold starts"
+    sub: "A Socratic walkthrough of Lesson 89"
+    say: >
+      Welcome to Lesson 89: model weight distribution and inference cold-start engineering at fleet scale. The cold-start waterfall, weight loaders, origin storms, and warm standby.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Is cold start mostly weight download?"
+    say: >
+      First question. When a replica takes minutes to start, is the problem mostly the weight download?
+    pause: 8
+  - slide: answer
+    heading: "A five-stage waterfall"
+    bullets:
+      - "Scheduling, image pull, weight distribution and HBM load"
+      - "Engine init, JIT compilation and CUDA Graph capture"
+      - "Readiness warmup and registration"
+      - "Fast weight load can still leave a 90 s cold start"
+    say: >
+      Not necessarily. A cold replica goes through scheduling, the container image pull, weight distribution and loading into GPU memory, engine initialization with JIT compilation and CUDA Graph capture, and readiness warmup and registration.
+      Shaving weight load from 45 seconds to 4 seconds buys nothing if uncached kernel compilation still burns 90 seconds. Optimizing download alone just moves the bottleneck one stage down.
+  - slide: diagram
+    heading: "Tiered weight distribution"
+    caption: "signed origin (object store / OCI registry, digest-pinned) → cell-local P2P cache (Dragonfly) or peer RDMA broadcast → node NVMe / pinned host DRAM → GPU HBM (fastsafetensors / GDS) · warm standby with sleep mode wakes in ~1-3 s"
+    say: >
+      Signed, digest-pinned weights live at the origin. Each cell pulls once into a peer-to-peer cache or broadcasts over RDMA, so the origin sees a constant number of pulls per cell.
+      Nodes keep weights on local NVMe or pinned host memory, and fast loaders move them into GPU memory. Warm standby replicas asleep in host memory wake in about 1 to 3 seconds.
+  - slide: question
+    q: "What's wrong with default mmap loading?"
+    say: >
+      Second question. What's wrong with loading safetensors weights with the default memory-mapped path in Kubernetes?
+    pause: 8
+  - slide: answer
+    heading: "Page faults and cgroup OOM"
+    bullets:
+      - "mmap triggers synchronous page faults"
+      - "Page cache counts against the container memory limit: OOMKill"
+      - "Bytes copied twice: NVMe to page cache to RAM to GPU"
+      - "fastsafetensors with GDS: 25+ GB/s on local NVMe"
+    say: >
+      Default memory mapping triggers synchronous page faults and pollutes the Linux page cache, which counts against the container's memory limit and causes mysterious out-of-memory kills, even with plenty of free host memory.
+      It also copies bytes twice and runs tensor-parallel slicing on the CPU. Fast loaders with GPUDirect Storage bypass the page cache and reach 25 or more gigabytes per second on local NVMe, provided compatibility fallback is disabled so silent fallbacks never slip in.
+  - slide: question
+    q: "30 replicas scale out and everything stalls. Why?"
+    say: >
+      Third question. Thirty replicas of a 70B model scale out at once, and they stall for minutes while the object store and registry throttle. Why?
+    pause: 6
+  - slide: answer
+    heading: "Origin storms"
+    bullets:
+      - "30 pods pulling a 140 GB checkpoint: 4.2 TB of egress"
+      - "Trips S3 prefix limits, NAT gateways, registry rate limits"
+      - "ImageVolume + Dragonfly P2P: O(1) pulls per cell"
+      - "TP=8 without distributed streaming: 8× duplicate pulls"
+    say: >
+      An origin storm. Thirty pods pulling a 140 gigabyte checkpoint simultaneously demand 4.2 terabytes of egress in seconds, tripping storage limits, NAT gateways and registry rate limits.
+      Decouple immutable weights from engine images with image volumes, and use peer-to-peer distribution so the origin sees a constant number of pulls per cell.
+      And with tensor parallelism, enable distributed streaming so each rank streams its own shards and broadcasts over NVLink; otherwise one load becomes 8 times the egress.
+  - slide: question
+    q: "How do you secure peer-to-peer weight distribution?"
+    say: >
+      Last question. Peer-to-peer weight distribution is fast. What security risk does it add?
+    pause: 6
+  - slide: answer
+    heading: "Authenticate every peer transfer"
+    bullets:
+      - "P2P is a lateral-movement risk if unauthenticated"
+      - "SPIFFE mTLS on every peer transfer"
+      - "Per-chunk SHA-256 verification against a Cosign-signed manifest"
+      - "Block mutable tags: pin @sha256 digests"
+    say: >
+      It's a lateral-movement risk if left unauthenticated. Every peer transfer needs mutual TLS with workload identity, and per-chunk SHA-256 verification against a Cosign-signed manifest.
+      Also block mutable tags. If an image volume or storage path uses latest instead of an immutable digest, random pods can return subtly different outputs or crash on shape mismatch.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "Cold start is a waterfall, not just download"
+      - "mmap is a double trap in Kubernetes"
+      - "Tiered fan-out stops origin storms"
+      - "Warm standby with sleep mode wakes in seconds"
+      - "Authenticate P2P transfers"
+    say: >
+      Soundbites.
+      Cold start is a waterfall, so pre-warm kernel caches too.
+      Memory-mapped loading is a double trap in Kubernetes.
+      Tiered fan-out turns a scaling storm into one pull per cell.
+      Scale from zero can't meet interactive latency for large models, so keep warm standby with sleep mode.
+      And authenticate peer-to-peer transfers.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "What are the stages of a cold start?"
+    hint: "Probing, first bullet."
+    answer: |
+      GPU scheduling/node provisioning, container image pull, weight distribution and HBM load, engine init with JIT and CUDA Graph capture, and readiness warmup plus registration.
+  - q: "Why can mmap cause an OOMKill with free host RAM?"
+    hint: "Failures & fixes."
+    answer: |
+      Linux counts mmap file page cache against the container's memory.current. Switch to fastsafetensors with direct I/O or GDS, or a streaming loader.
+  - q: "fastsafetensors runs slowly and page cache spikes. Why?"
+    hint: "Failures & fixes."
+    answer: |
+      Silent GDS compatibility fallback: nvidia_fs missing, a non-GDS filesystem, or allow_compat_mode true. Disable compatibility mode.
+  - q: "Why does TP=8 multiply S3 egress?"
+    hint: "Failures & fixes."
+    answer: |
+      The streamer was launched without distributed mode, so every rank pulls the full checkpoint. Enable distributed streaming so each rank streams 1/TP of the shards.
+  - q: "Weights load in 4 s but health stays red for 90 s. Why?"
+    hint: "Failures & fixes."
+    answer: |
+      Uncached Triton/FlashInfer JIT and cold CUDA Graph capture. Mount a pre-warmed AOT kernel cache alongside weights.
+  - q: "Why does the first request after Ready take seconds?"
+    hint: "Failures & fixes."
+    answer: |
+      The readiness probe returned 200 before allocator and CUDA Graph warmup. Run a synthetic warmup request inside the startup gate.
+  - q: "What limits warm standby with sleep mode?"
+    hint: "Failures & fixes."
+    answer: |
+      Sleeping replicas keep weights in host DRAM, so too many exceed node RAM. Enforce a per-node sleeping-weight byte budget and evict LRU.
+quiz:
+  - kind: mc
+    q: "How fast can a sleep-mode standby wake to Ready?"
+    options: ["4–7 minutes", "~1–3 s", "90 s", "Instantly with no memory cost"]
+    answer: 1
+    explain: "vLLM Sleep Mode lets standby replicas wake in ~1–3 s."
+  - kind: mc
+    q: "What does Dragonfly P2P achieve for a scaling storm?"
+    options: ["Every pod pulls from origin", "O(1) pulls per cell from origin", "No verification needed", "Smaller models"]
+    answer: 1
+    explain: "Cell-local peers serve replicas, so origin sees O(1) pulls per cell."
+  - kind: scenario
+    q: "Pod killed with exit 137 mid-load despite 100 GiB free host RAM."
+    answer: |
+      mmap page cache counted against the container memory limit. Use fastsafetensors or a streaming loader.
+  - kind: scenario
+    q: "Random pods return subtly different logprobs or crash on shape mismatch."
+    answer: |
+      Mutable tag drift: the weight reference uses :latest instead of @sha256. Block mutable references via admission policy.
+  - kind: capacity
+    q: "How much egress do 30 pods pulling a 140 GB checkpoint demand?"
+    answer: |
+      4.2 TB.
+  - kind: security
+    q: "How do you secure P2P weight distribution?"
+    answer: |
+      SPIFFE mTLS on every peer transfer and per-chunk SHA-256 verification against a Cosign-signed manifest.
+  - kind: scenario
+    q: "fastsafetensors runs at 6 GB/s instead of 24+ GB/s; host page-cache spikes."
+    answer: |
+      Silent GDS compatibility fallback: nvidia_fs missing, a non-GDS filesystem, or allow_compat_mode true. Enforce allow_compat_mode false.
+  - kind: scenario
+    q: "Weight load finishes in 4 s, but /health stays red for 90 s."
+    answer: |
+      Uncached Triton/FlashInfer JIT and cold CUDA Graph capture. Mount a pre-warmed AOT kernel cache image volume alongside the weights.
+explain_back:
+  prompt: "Explain how you'd get sub-15-second inference cold starts across a fleet."
+  answer: |
+    "I decompose the cold-start waterfall: scheduling, image pull, weights, engine init and graph capture, and warmup. Fast loaders like fastsafetensors with GPUDirect Storage avoid mmap page faults and cgroup OOM kills. I ship digest-pinned weights as image volumes and use peer-to-peer caches so origin sees one pull per cell, and distributed streaming avoids duplicate pulls under tensor parallelism. Scale from zero can't meet interactive latency for large models, so I keep pinned host-memory warm pools with sleep mode that wake in seconds. Peer transfers use mTLS and signed chunk hashes."

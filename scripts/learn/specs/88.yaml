@@ -1,0 +1,160 @@
+lesson: 88
+title: "Multi-tenant inference fairness, priority scheduling, flow control and load shedding"
+derived: []
+video:
+  - slide: title
+    heading: "Multi-tenant inference fairness"
+    sub: "A Socratic walkthrough of Lesson 88"
+    say: >
+      Welcome to Lesson 88: multi-tenant inference fairness, priority scheduling, flow control and SLO-aware load shedding at fleet scale.
+      Four questions, each with a pause.
+  - slide: question
+    q: "Why do request and token rate limits fail for LLMs?"
+    say: >
+      First question. Why do static request-per-minute and token-per-minute rate limits fail for large language model serving?
+    pause: 8
+  - slide: answer
+    heading: "Cost isn't known up front"
+    bullets:
+      - "Output length is unknown at admission"
+      - "Prefill is compute-bound; decode is bandwidth-bound"
+      - "KV occupancy is memory × time"
+      - "Two 10 RPM tenants can differ by 40× in weighted token cost"
+    say: >
+      In traditional services, request cost is roughly uniform and known up front. In autoregressive serving, output length is unknown at admission, prefill is compute-bound while decode is bandwidth-bound, and KV-cache occupancy is memory times time.
+      Two tenants sending the same 10 requests per minute can differ by 40 times in weighted token cost, and by 100 times or more in KV-block-seconds.
+  - slide: diagram
+    heading: "Two-level scheduling"
+    caption: "clients → gateway (strip client priority headers) → Endpoint Picker: priority queues Critical / Standard / Sheddable, fair-share dispatch, early shedding → engine replicas: shallow continuous batching, chunked prefill, KV blocks"
+    say: >
+      The gateway strips client-supplied priority headers. The endpoint picker owns pool-wide priority queues for critical, standard and sheddable traffic, fair-share dispatch, and early load shedding based on replica saturation.
+      Each engine owns shallow continuous batching, chunked prefill and KV-block management. Fleet fairness lives at the picker; iteration-level batching lives in the engine.
+  - slide: question
+    q: "Hard quotas or work-conserving fairness?"
+    say: >
+      Second question. Idle GPU capacity goes unused off-peak because hard quotas block bursting. What's the alternative?
+    pause: 8
+  - slide: answer
+    heading: "Virtual Token Counter"
+    bullets:
+      - "Hard quotas waste GPUs in troughs and fail on aligned bursts"
+      - "VTC: work-conserving weighted fair sharing"
+      - "Idle capacity absorbed by whoever needs it"
+      - "Backlogged tenants within a proven 2× service bound; lift-to-min"
+    say: >
+      Work-conserving fairness. The Virtual Token Counter scheduler lets idle capacity be absorbed by whoever needs it, while backlogged tenants stay within a proven 2 times service difference bound, using weighted token accounting.
+      Add lift-to-min, so a tenant returning from idle doesn't starve active tenants. Without it, a returning tenant can freeze active tenants for 60 seconds.
+  - slide: question
+    q: "GPU utilization is 100%, zero errors, yet goodput collapses. Why?"
+    say: >
+      Third question. GPU utilization is 100 percent and there are zero server errors, yet user-visible SLO goodput drops below 20 percent. Why?
+    pause: 6
+  - slide: answer
+    heading: "Zombie requests"
+    bullets:
+      - "FCFS queue wait exceeds the TTFT SLO"
+      - "Callers already timed out, but GPUs keep working"
+      - "Shed Sheddable traffic early, before prefill"
+      - "Return 429 with Retry-After and jitter; propagate cancellations"
+    say: >
+      A goodput cliff with zombie requests. Under first-come-first-served overload, queueing every request past its time-to-first-token SLO drives SLO-attainment goodput toward zero, while GPUs burn on requests whose callers already timed out.
+      Shed sheddable traffic early at the gateway before prefill, return 429 with Retry-After and jitter, and propagate client cancellations. Sheddable traffic is the fleet's shock absorber so critical chat stays flat.
+  - slide: question
+    q: "A free-tier tenant gets critical latency. How?"
+    say: >
+      Last question. A free-tier tenant gets critical-priority latency and bypasses shedding. How?
+    pause: 6
+  - slide: answer
+    heading: "Fairness is a security boundary"
+    bullets:
+      - "Priority header spoofing: client sends the objective header"
+      - "Strip client priority headers at the edge"
+      - "Lock down InferenceObjective with RBAC and admission policy"
+      - "Per-tenant cache_salt; signed weights and pinned images"
+    say: >
+      Priority header spoofing. The client sent the inference objective header directly through the gateway.
+      Strip client priority headers at the edge, and lock down inference objectives with role-based access control and admission policy. Inject per-tenant cache salts, and serve only signed weights and digest-pinned images. Fairness is a security boundary.
+  - slide: recap
+    heading: "Soundbites to steal"
+    bullets:
+      - "RPM and raw TPM lie for LLMs"
+      - "VTC gives work-conserving fairness"
+      - "Never double-queue"
+      - "100% GPU utilization can mean 0% goodput"
+      - "Sheddable traffic is the shock absorber"
+    say: >
+      Soundbites.
+      Request and token rate limits lie for LLMs.
+      Virtual Token Counter gives work-conserving fairness with a 2 times bound.
+      Never double-queue: keep the engine's waiting queue shallow.
+      100 percent GPU utilization can mean zero goodput.
+      And sheddable traffic is the shock absorber so critical chat stays flat through storms.
+      Now try the walkthrough and quiz below.
+walkthrough:
+  - q: "Why is KV-block-seconds a better cost measure than requests?"
+    hint: "Probing, first bullet."
+    answer: |
+      KV occupancy is memory × time, and output length is unknown at admission. Two 10 RPM tenants can differ by 100×+ in KV-block-seconds.
+  - q: "What does VTC guarantee?"
+    hint: "Probing, second bullet."
+    answer: |
+      Work-conserving weighted fair sharing under continuous batching, with backlogged tenants within a proven 2× service difference bound.
+  - q: "What is double-queueing?"
+    hint: "Failures & fixes."
+    answer: |
+      EPP keeps forwarding into deep engine FIFO waiting queues, losing priority control. Keep the engine queue shallow and hold backlog in EPP's priority queues.
+  - q: "Why does a returning tenant freeze active tenants?"
+    hint: "Failures & fixes."
+    answer: |
+      A naive token counter lets idle tenants accumulate credit. Lift-to-min raises a returning tenant's counter to the current minimum.
+  - q: "Why does one replica hit 98% KV usage while others sit at 40%?"
+    hint: "Failures & fixes."
+    answer: |
+      Prefix-affinity hot-spotting: the prefix scorer weight dominates queue and KV scorers. Rebalance scorer weights.
+  - q: "Why can shedding cause a gateway crash?"
+    hint: "Failures & fixes."
+    answer: |
+      A retry storm: clients immediately retry 429s without backoff. Return Retry-After with jitter.
+  - q: "How do long requests trigger premature shedding?"
+    hint: "Failures & fixes."
+    answer: |
+      Unbounded max_tokens requests make the scheduler reserve worst-case KV blocks or hog slots (a sponge attack). Enforce per-tier limits.
+quiz:
+  - kind: mc
+    q: "Which component owns pool-wide priority queues?"
+    options: ["The engine scheduler", "The Endpoint Picker (EPP)", "The GPU driver", "The client"]
+    answer: 1
+    explain: "EPP owns priority queues, fair-share dispatch and early shedding; the engine owns batching and KV blocks."
+  - kind: mc
+    q: "What service bound does VTC provide for backlogged tenants?"
+    options: ["Exact equality", "2×", "10×", "None"]
+    answer: 1
+    explain: "A proven 2× service difference bound."
+  - kind: scenario
+    q: "Critical chat p99 TTFT spikes to 6–10 s during batch bursts even with priority bands configured."
+    answer: |
+      Double-queueing: EPP forwards into deep engine waiting queues. Keep engine queues shallow and hold backlog in EPP priority queues.
+  - kind: scenario
+    q: "429 load shedding triggers a 5× traffic spike and crashes the gateway."
+    answer: |
+      Retry storm. Return Retry-After with jitter and have clients back off.
+  - kind: capacity
+    q: "How much can two tenants at the same 10 RPM differ in weighted token cost?"
+    answer: |
+      By 40× in weighted token cost and 100×+ in KV-block-seconds.
+  - kind: security
+    q: "How do you stop priority header spoofing?"
+    answer: |
+      Strip client priority headers at the edge and lock down InferenceObjective with RBAC and ValidatingAdmissionPolicy.
+  - kind: scenario
+    q: "A returning tenant freezes active tenants for 60 s after being idle."
+    answer: |
+      A naive token counter without lift-to-min lets idle tenants accumulate credit. Apply lift-to-min when a tenant returns.
+  - kind: scenario
+    q: "A single replica hits 98% KV usage and preempts while other replicas sit at 40%."
+    answer: |
+      Prefix-affinity hot-spotting: the prefix scorer weight dominates queue and KV scorers. Rebalance the EPP scorer weights.
+explain_back:
+  prompt: "Explain how you'd design multi-tenant fairness and load shedding for an inference fleet."
+  answer: |
+    "Request and token limits fail because output length is unknown and KV cost is memory times time. I use Virtual Token Counter for work-conserving weighted fair sharing with a 2 times bound, with lift-to-min for returning tenants. Scheduling is two-level: the endpoint picker owns priority queues and early shedding, and engines keep shallow queues, so I never double-queue. Under overload I shed sheddable traffic before prefill, return Retry-After with jitter, and propagate cancellations, because full GPUs can deliver zero goodput. Fairness is a security boundary, so I strip client priority headers and protect objectives with RBAC."
