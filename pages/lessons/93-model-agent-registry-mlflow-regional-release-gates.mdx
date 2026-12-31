@@ -1,0 +1,1221 @@
+# Lesson 93 — Model & agent registry, MLflow lineage & region-scoped shadow/canary release gates
+
+*Track: AI/ML platform (advanced — immutable model and agent bundles, MLflow lineage, regional and segment regression gates, automated rollback, data-residency-aware rollout)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 3: Profiling and benchmarking, correctness and verification; Section 4: Inference engines, quantization; Section 5: Distributed inference). Those sections supply the serving baseline; this lesson adds the registry and release control plane around it.*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI platform interviewer asks *"You serve a SOC-triage agent on three clouds in 40 regions. A new set of weights, a changed system prompt, and a new tool schema are ready to ship together. How do you release them safely, and how do you get back to a known-good state?"*, they are testing four architectural instincts:
+
+- **Making the release unit the whole behavior:** Weights alone don't define an agent. The tokenizer, chat template, prompt, tool schemas, retrieval configuration, runtime, and decoding settings all change behavior. The interviewer wants one immutable bundle that can be evaluated, signed, distributed, and rolled back together ([L33](/lessons/33-prompt-tool-catalog-versioning-serving-config), [L89](/lessons/89-model-weight-distribution-inference-cold-start)).
+- **Separating discovery from approval:** An MLflow alias tells you where to look. It doesn't prove that an independent evaluator approved the artifact. Approval must be a signed statement about an exact digest ([L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L31](/lessons/31-evaluation-release-gating-canary-weights)).
+- **Blocking on the worst segment, not the average:** Global accuracy can improve while one language, cloud, GPU type, or customer tier regresses. Each cloud-region and each required segment gets its own gate, and missing evidence blocks promotion ([L32](/lessons/32-offline-online-eval-consistency-llm-judge), [L51](/lessons/51-gitops-progressive-delivery-fleet-scale)).
+- **Keeping rollback and residency inside the system design:** A rollback must restore the complete previous bundle, remain in an allowed jurisdiction, and survive GitOps reconciliation. Shadow traffic is still a copy of customer data ([L36](/lessons/36-multi-region-dr-failover-inference), [L91](/lessons/91-closed-loop-retraining-data-flywheels-security-agents)).
+
+---
+
+## Core diagram
+
+![Signed model and agent bundles moving through regional shadow and canary gates](/model-agent-registry-regional-release-gates.png)
+
+*How to read the diagram (top to bottom):* **Build and Lineage** (Stage 1) packages weights, prompts, and tool schemas into an immutable bundle and records its lineage in MLflow. **Independent Evaluation and Signing** (Stage 2) evaluates that digest in a separate trust zone and attaches signatures and attestations. **Regional Canary** (Stage 3) runs a side-effect-free shadow test and then a small live canary inside the approved jurisdiction. **Promotion or Rollback** (Stage 4) either advances the same digest to the next wave or restores the previous signed bundle and freezes later waves.
+
+```mermaid
+flowchart TB
+    subgraph Build["1. Build and Lineage"]
+        direction LR
+        IN["Weights, prompts, tool schemas<br/>Dataset and runtime references"]
+        BUNDLE["Immutable OCI bundle<br/>Pinned manifest digest"]
+        ML["MLflow lineage<br/>LoggedModel and registry version"]
+        IN --> BUNDLE --> ML
+    end
+    subgraph Sign["2. Independent Evaluation and Signing"]
+        direction LR
+        EVAL["Independent regional evaluation<br/>Signed eval attestation"]
+        REL["Release signer<br/>Cosign signature and provenance"]
+        EVAL --> REL
+    end
+    subgraph Region["3. Regional Canary"]
+        direction LR
+        SH["In-region shadow<br/>Mock tools, discard responses"]
+        CAN["Live canary<br/>5 then 25 percent"]
+        GATE{"Every required region<br/>and segment healthy?"}
+        SH --> CAN --> GATE
+    end
+    subgraph End["4. Promotion or Rollback"]
+        direction LR
+        NEXT["Promote same digest<br/>to next approved wave"]
+        BACK["Restore previous signed bundle<br/>Freeze and quarantine candidate"]
+    end
+    BUNDLE --> EVAL
+    REL --> SH
+    GATE -->|"yes"| NEXT
+    GATE -->|"no"| BACK
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Release one immutable bundle, and record where every piece came from
+
+The candidate comes from the data flywheel in [L91](/lessons/91-closed-loop-retraining-data-flywheels-security-agents) or an RLVR run in [L92](/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting). Build a manifest that lists the SHA-256 of every file: safetensors weights, adapters and their base-model digest, tokenizer, chat template, prompt, tool schemas, decoding parameters, and any development-set scores. Include the digest of the serving container, the lakeFS dataset snapshot, the parent checkpoint, and license constraints. Reference retrieval indexes by an approved snapshot identifier rather than copying customer documents into a globally distributed bundle.
+
+Independent evaluation happens **after** the bundle exists, so its scores can't be written back into that bundle without changing its digest. Attach those scores as a separate signed attestation whose subject is the bundle digest. Record both the bundle and its attestation references in the GitOps release record. Together they are the release unit. If any executable component changes, even one prompt sentence, publish a new bundle and evaluate it again.
+
+### 2. MLflow aliases, deprecated stages, and tags
+
+- **Stages are legacy.** Model Registry stages (None, Staging, Production, Archived) were deprecated in **MLflow 2.9.0**. Several versions can occupy the same stage, and a stage says nothing about regional approval. Migrate readers of `models:/soc-triage-agent/Production` to aliases before removing stage transitions.
+- **An alias is a movable pointer.** `client.set_registered_model_alias(name, "champion-eu", version)` points one alias at exactly one version. Read it with `models:/soc-triage-agent@champion-eu`. Use separate aliases such as `challenger`, `champion-eu`, and `previous-eu`. Names like `v1` are reserved and can't be aliases.
+- **Resolve aliases once, at release time.** If 500 pods resolve a champion alias independently during restarts, a mid-release alias change creates a mixed fleet. Resolve the alias into a numeric version and an OCI digest, then commit that digest to GitOps.
+- **Tags are metadata, not evidence.** Set tags on model versions for the bundle digest, dataset snapshot, owner, and residency class. Anyone allowed to write tags can overwrite them. Keep authoritative lineage and approvals in signed artifacts, and never put prompts containing customer data or secrets into tags.
+- **Deleting a registry entry isn't a garbage-collection plan.** A registered version, its tracking run, and the underlying artifact storage have different lifecycles. Back the self-hosted registry with a database-backed backend store, and prevent storage lifecycle rules from deleting anything referenced by an active or rollback release.
+
+### 3. Unity Catalog and MLflow 3 LoggedModel
+
+MLflow 3 introduced **LoggedModel**, a first-class tracking entity. A training checkpoint or agent configuration gets a `model_id`, and evaluation runs and traces can attach metrics to that same model across separate runs. In MLflow 3, flavor `log_model()` calls use `name`; the older `artifact_path` argument is deprecated. A LoggedModel is not yet a registered production version.
+
+Databricks **Unity Catalog** uses the registry URI `databricks-uc` and three-level names, `catalog.schema.model`. Privileges are evaluated through the catalog and schema, for example `USE CATALOG`, `USE SCHEMA`, `CREATE MODEL`, and `CREATE MODEL VERSION`. New UC model versions need an **MLflow model signature**, meaning the input and output schema. Don't confuse that schema with a cryptographic cosign signature. Open-source Unity Catalog uses a different URI form, `uc:http://...`. Use `copy_model_version()` to move between catalogs, and re-check the content digest after copying; a copied UC model doesn't automatically create cross-cloud deployment approval.
+
+Keep only approved, non-sensitive lineage in any global catalog. A regional fine-tune trained on EU data stays in the EU registry and storage, even when a central catalog records that an approved EU release exists.
+
+### 4. OCI artifacts, ModelKit, and digest pinning
+
+**ORAS** pushes arbitrary files as OCI artifacts. **KitOps** packages models, code, datasets, and configuration as **ModelKit** OCI artifacts; its CLI can also produce the **ModelPack** format with `--use-model-pack`. Choose one packaging format per pipeline. Split large weight sets into several layers so a retry doesn't restart a huge upload, and distribute through the regional P2P path from [L89](/lessons/89-model-weight-distribution-inference-cold-start).
+
+The digest of an OCI manifest identifies that manifest and, through its descriptors, its layers. A tag such as `20261231` is still mutable unless the registry enforces tag immutability. Deploy `registry/repo@sha256:...`. When copying between registries, verify that the destination digest matches. Signatures and attestations are separate artifacts: copy them explicitly and verify them again in the destination. OCI referrers support differs across registries, and older cosign releases stored signatures under a `sha256-<hex>.sig` tag convention, so test the exact cosign and registry versions you run.
+
+The loader must verify the signature **before** loading weights, hash the extracted files against the manifest, and reject unexpected files, path traversal, and symbolic links. A verified cache on the node can reduce repeated downloads, but protect that cache from writes by serving containers.
+
+### 5. Shadow traffic is a real data flow
+
+Istio `mirror` / `mirrorPercentage` and Envoy request mirroring send a copy of a request to another service. Istio mirroring is fire-and-forget: the mirrored response is discarded, and mirrored requests carry a `-shadow` suffix on the Host/Authority header. That protects the user's response, **not** the user's data or downstream systems. A mirrored agent can still isolate a host, send an email, or write memory unless its tool gateway denies live actions.
+
+Give shadow deployments a separate identity, mock or record-only tools, isolated caches and memory, and network access only to approved regional services. Mirror only requests whose tenants permit this use. Shadow mode also costs GPU capacity: mirroring 10% adds roughly 10% inference work, more if the candidate generates longer outputs. Drop excess shadow requests under load rather than slowing primary traffic. Native mirroring copies request bodies as received; if you must redact content before the candidate sees it, use an application-level mirror or replay scrubbed recordings.
+
+### 6. Canary controllers solve different parts of the problem
+
+| Controller | What it does | Operator caveat |
+|---|---|---|
+| **Argo Rollouts** | Shifts traffic and runs AnalysisTemplates against Prometheus or other providers | A failed analysis aborts the rollout. An inconclusive analysis pauses it for an operator. Configure both failure and missing-data behavior. |
+| **Flagger** | Automates canary progression using metric checks and webhooks; supports mirrored traffic | Mirror-only testing and live canaries need separate thresholds. Use MetricTemplates for custom queries. |
+| **KServe Knative mode** | `spec.predictor.canaryTrafficPercent` splits traffic between the new revision and the last fully rolled-out revision | The first revision receives 100%. Set the percentage to 0 to return traffic to the previous released revision; remove the field to promote. |
+| **KServe Standard mode** | From KServe 0.20, `spec.canary[]` defines separate canary predictors with `trafficPercent` | This is a different API from `canaryTrafficPercent`. Gateway API traffic weighting for these canaries arrived in KServe 0.21. |
+
+KServe and Argo Rollouts should not both own the same traffic split. Pick one controller per serving path. Give a multi-turn agent session or tenant a stable assignment so it doesn't switch models halfway through a task, and keep long-running workflows pinned to the bundle version recorded when they started ([L57](/lessons/57-agent-ui-protocols-durable-execution)).
+
+### 7. Regional and segment gates
+
+Run waves: internal tenants, one small approved region, a limited set of regions across each cloud, then the remaining approved regions. Prewarm candidate replicas before sending traffic. Include different clouds and GPU types early enough to catch engine, quantization, or driver differences ([L87](/lessons/87-inference-correctness-batch-invariance-sdc)).
+
+Compare canary and baseline **at the same time, in the same cloud-region and segment**. Normalize by request count and compare similar prompt-length classes. For quality, prefer paired replay: send the same regional evaluation examples to both versions and compute the difference per example. Predeclare the required segments, minimum sample counts, and non-inferiority margins before looking at results. Use a confidence bound or a sequential test to avoid stopping on noise, while keeping a hard stop for any security violation.
+
+A small segment may never reach its sample minimum during a live canary. Cover it with regional synthetic or replayed evaluation traffic, and require that result explicitly. Don't silently drop the segment. If one region fails, stop that region and freeze all subsequent waves; already promoted regions need an explicit decision based on whether the failure is shared.
+
+### 8. Rollback and data residency
+
+Keep the previous signed bundle warm, or at least cached and verified in every region, because loading a large model dominates recovery time ([L89](/lessons/89-model-weight-distribution-inference-cold-start)). On failure:
+
+1. Stop forwarding new traffic to the candidate and disable mirroring.
+2. Return traffic to the previous complete bundle, including its prompt and tool schemas.
+3. Write the restored digest to GitOps desired state with a compare-and-swap, and quarantine the bad digest so another reconciler can't redeploy it.
+4. Update the regional alias only as a reflection of the restored state.
+5. Inspect agent side effects and memory writes made during the canary. Rolling back weights doesn't undo actions; use compensating workflows and keep memory schemas backward compatible ([L35](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks)).
+
+Bind each bundle to an allowed residency class. Enforce that class in the replication controller, admission, and the storage layer. Region boundaries include mirrors, evaluation judges, traces, logs, backups, and disaster-recovery failover. If EU capacity fails, fail over only to another approved EU location; otherwise degrade service. Never send EU shadow requests to a US candidate to get a faster test. Confidential serving releases decryption keys only to attested workloads in approved environments ([L90](/lessons/90-confidential-ai-gpu-tee-attested-weight-release)).
+
+---
+## Concrete commands & config
+
+The examples use private registries and illustrative thresholds. Adapt identities, prefixes, and thresholds to your environment.
+
+### 1. Build and publish an immutable bundle
+
+```python
+# build_manifest.py -- run in an isolated release builder.
+# bundle/ already contains the approved files listed below.
+import hashlib, json, os, re
+from pathlib import Path
+
+root = Path("bundle")
+required = {
+    "config.json", "tokenizer.json", "chat_template.json",
+    "prompt.json", "tools.json", "serving.json", "dev-eval.json",
+}
+files = {}
+for p in sorted(root.iterdir()):
+    if p.is_symlink() or not p.is_file():
+        raise SystemExit(f"not a regular file: {p.name}")
+    if p.name not in required and not re.fullmatch(
+        r"model(?:-[0-9]{5}-of-[0-9]{5})?\.safetensors", p.name
+    ):
+        raise SystemExit(f"unexpected file: {p.name}")
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    files[p.name] = h.hexdigest()
+
+if not required.issubset(files) or not any(n.endswith(".safetensors") for n in files):
+    raise SystemExit("bundle is missing required files")
+
+runtime = os.environ["RUNTIME_IMAGE"]
+if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", runtime):
+    raise SystemExit("RUNTIME_IMAGE must be pinned by digest")
+manifest = {
+    "schema": "agent-release/v1",
+    "files": files,
+    "dataset_snapshot": os.environ["DATASET_SNAPSHOT"],
+    "training_run_id": os.environ["TRAINING_RUN_ID"],
+    "runtime_image": runtime,
+    "residency_class": "eu",
+}
+(root / "manifest.json").write_text(
+    json.dumps(manifest, sort_keys=True, indent=2) + "\n"
+)
+```
+
+```bash
+set -euo pipefail
+python3 build_manifest.py
+REF=$(
+  cd bundle
+  args=()
+  for f in *; do args+=("$f:application/octet-stream"); done
+  oras push registry.eu.internal/candidates/soc-triage:20261231 \
+    --artifact-type application/vnd.example.agent-bundle.v1 \
+    --format json "${args[@]}" | jq -er '.reference'
+)
+export REF
+echo "$REF"
+
+# Alternative packaging path, from a prepared ModelKit project directory:
+# kit pack . -t registry.eu.internal/candidates/soc-triage:20261231
+# kit push registry.eu.internal/candidates/soc-triage:20261231
+```
+
+### 2. Record lineage and resolve an MLflow alias
+
+```python
+import os
+import re
+import mlflow
+from mlflow import MlflowClient
+
+mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
+client = MlflowClient()
+name = "soc-triage-agent"
+ref = os.environ["REF"]  # printed by the publisher
+if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", ref):
+    raise ValueError("REF must be pinned by digest")
+
+# An administrator created the experiment and the registered model.
+exp = client.get_experiment_by_name("soc-triage-eu")
+with mlflow.start_run(experiment_id=exp.experiment_id) as run:
+    mlflow.set_tags({
+        "training_run_id": os.environ["TRAINING_RUN_ID"],
+        "dataset_snapshot": os.environ["DATASET_SNAPSHOT"],
+    })
+    mlflow.log_artifact("bundle/manifest.json", artifact_path="release")
+    logged = client.create_logged_model(
+        experiment_id=exp.experiment_id,
+        name="soc-triage-bundle",
+        source_run_id=run.info.run_id,
+        model_type="agent",
+        tags={"bundle_ref": ref},
+    )
+    client.finalize_logged_model(logged.model_id, "READY")
+    mv = client.create_model_version(
+        name=name,
+        source=f"runs:/{run.info.run_id}/release",
+        run_id=run.info.run_id,
+        model_id=logged.model_id,
+        tags={
+            "bundle_ref": ref,
+            "residency_class": "eu",
+            "dataset_snapshot": os.environ["DATASET_SNAPSHOT"],
+        },
+    )
+print("Registered version:", mv.version)
+```
+
+```python
+# Separate release-controller process: only this identity writes aliases.
+import os, re
+from mlflow import MlflowClient
+
+client = MlflowClient()
+name = "soc-triage-agent"
+client.set_registered_model_alias(
+    name, "challenger", os.environ["CANDIDATE_VERSION"]
+)
+
+# Resolve once, then commit the resulting digest to GitOps.
+candidate = client.get_model_version_by_alias(name, "challenger")
+pinned = candidate.tags["bundle_ref"]
+if not re.fullmatch(r"[^@\s]+@sha256:[a-f0-9]{64}", pinned):
+    raise ValueError("registry version has no pinned bundle")
+print(candidate.version, pinned)
+
+# Unity Catalog uses a different registry URI and three-level model names:
+# uc = MlflowClient(registry_uri="databricks-uc")
+# uc.get_model_version_by_alias("eu_prod.ai_release.soc_triage_agent", "champion")
+```
+
+### 3. Attest evaluation, sign, and replicate
+
+The independent evaluator verifies the candidate contents and writes `eval.json`, containing only aggregate results:
+
+```json
+{
+  "decision": "pass",
+  "suite": "soc-release-2026-12",
+  "policy_version": "release-policy-v4",
+  "residency_class": "eu",
+  "approved_region": "eu-west-1",
+  "segments": {
+    "general": {"samples": 5000, "delta": 0.004},
+    "non-english": {"samples": 3000, "delta": -0.002},
+    "enterprise": {"samples": 3000, "delta": 0.001}
+  }
+}
+```
+
+```bash
+set -euo pipefail
+BUILD_KEY="awskms:///arn:aws:kms:eu-west-1:111122223333:alias/agent-builder"
+EVAL_KEY="awskms:///arn:aws:kms:eu-west-1:444455556666:alias/agent-evaluator"
+RELEASE_KEY="awskms:///arn:aws:kms:eu-west-1:777788889999:alias/agent-release"
+
+# Each command runs in a separate job with access to only its own key.
+# The release job signs only after running the verification gate below.
+cosign attest --yes --no-signing-config --key "$BUILD_KEY" \
+  --type slsaprovenance1 --predicate provenance.json "$REF"
+cosign attest --yes --no-signing-config --key "$EVAL_KEY" \
+  --type https://example.com/attestations/model-eval/v1 \
+  --predicate eval.json "$REF"
+cosign sign --yes --no-signing-config --key "$RELEASE_KEY" "$REF"
+```
+
+```bash
+# gate.sh -- run by the release job before signing, and by regional deployment.
+set -euo pipefail
+test -n "$REF"
+check_attestation() {
+  local key="$1" type="$2" out="$3"
+  cosign verify-attestation --key "$key" --insecure-ignore-tlog=true \
+    --type "$type" "$REF" \
+    | jq -c '.payload | @base64d | fromjson' > "$out"
+  jq -es --arg d "${REF##*@sha256:}" --arg t "$type" \
+    'length > 0 and all(.[];
+       .predicateType == $t and any(.subject[]; .digest.sha256 == $d))' \
+    "$out" > /dev/null
+}
+check_attestation builder.pub slsaprovenance1 provenance-statements.jsonl
+check_attestation evaluator.pub \
+  https://example.com/attestations/model-eval/v1 eval-statements.jsonl
+
+jq -es 'all(.[];
+  .predicate.runDetails.builder.id == "https://ci.internal/builders/agent-release")' \
+  provenance-statements.jsonl > /dev/null
+jq -es 'all(.[];
+  .predicate.decision == "pass"
+  and .predicate.policy_version == "release-policy-v4"
+  and .predicate.residency_class == "eu"
+  and .predicate.approved_region == "eu-west-1"
+  and all(.predicate.segments.general, .predicate.segments."non-english",
+          .predicate.segments.enterprise;
+          . != null and .samples >= 1000 and .delta >= -0.01))' \
+  eval-statements.jsonl > /dev/null
+```
+
+```bash
+set -euo pipefail
+bash gate.sh
+# Replicating to eu-central-1 requires a separate approval for that region.
+# This example instead copies into another approved mirror in eu-west-1.
+DIGEST="${REF##*@}"
+DEST="mirror.eu-west-1.internal/approved/soc-triage"
+cosign verify --key release.pub --insecure-ignore-tlog=true "$REF"
+oras cp --recursive "$REF" "$DEST:20261231"
+test "$(oras resolve "$DEST:20261231")" = "$DIGEST"
+DEST_REF="$DEST@$DIGEST"
+cosign verify --key release.pub --insecure-ignore-tlog=true "$DEST_REF"
+oras pull "$DEST_REF" --output /models/soc-triage
+(cd /models/soc-triage && jq -r '.files | to_entries[] | .value + "  " + .key' manifest.json | sha256sum --check --strict -)
+```
+
+The release controller likewise copies the signed artifact and verifies its signatures and attestations in `registry.eu.internal/approved/soc-triage`, the repository from which the EU deployment below pulls it. Public keys are distributed through a protected configuration channel. Newer ORAS versions deprecate `--recursive` for `oras cp` in favor of `--include-referrers`. Run the attestation gate again with `REF="$DEST_REF"` at the destination, and stop the wave if any attestation is missing. The production release job also compares the signed provenance inputs with the bundle manifest and checks the destination against its own regional allowlist.
+
+### 4. Mirror traffic safely, then start a KServe canary
+
+```yaml
+# EU cluster only. The trusted gateway overwrites x-shadow-eligible
+# according to tenant policy and strips any client-supplied value.
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: soc-triage-shadowing
+  namespace: agent-serve-eu
+spec:
+  hosts: [soc-triage]
+  gateways: [mesh]
+  http:
+    - match:
+        - headers:
+            x-shadow-eligible:
+              exact: "true"
+      route:
+        - destination:
+            host: soc-triage
+      mirror:
+        host: soc-triage-shadow.agent-shadow-eu.svc.cluster.local
+      mirrorPercentage:
+        value: 5.0
+    - route:
+        - destination:
+            host: soc-triage
+```
+
+```yaml
+# KServe Knative mode, applied to an existing InferenceService.
+# Each S3 prefix is immutable and contains a verified model bundle.
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: soc-triage
+  namespace: agent-serve-eu
+  annotations:
+    serving.kserve.io/deploymentMode: Serverless
+spec:
+  predictor:
+    serviceAccountName: soc-triage-serving
+    minReplicas: 1
+    maxReplicas: 4
+    canaryTrafficPercent: 10
+    model:
+      modelFormat:
+        name: huggingface
+      storageUri: s3://example-eu-agent-releases/approved/sha256-new/model/
+      resources:
+        requests:
+          cpu: "2"
+          memory: 16Gi
+        limits:
+          cpu: "8"
+          memory: 32Gi
+          nvidia.com/gpu: "1"
+---
+# Alternative: KServe 0.21+ Standard mode with Gateway API.
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: soc-triage-standard
+  namespace: agent-serve-eu
+  annotations:
+    serving.kserve.io/deploymentMode: Standard
+    serving.kserve.io/autoscalerClass: "none"
+spec:
+  predictor:
+    serviceAccountName: soc-triage-serving
+    minReplicas: 4
+    model:
+      modelFormat:
+        name: huggingface
+      storageUri: s3://example-eu-agent-releases/approved/sha256-old/model/
+  canary:
+    - trafficPercent: 10
+      predictor:
+        name: v2
+        serviceAccountName: soc-triage-serving
+        model:
+          name: kserve-container
+          modelFormat:
+            name: huggingface
+          storageUri: s3://example-eu-agent-releases/approved/sha256-new/model/
+```
+
+```bash
+# Knative rollback: return all traffic to the previous released revision.
+kubectl -n agent-serve-eu patch isvc soc-triage --type=merge \
+  -p '{"spec":{"predictor":{"canaryTrafficPercent":0}}}'
+
+# Standard-mode rollback before promotion.
+kubectl -n agent-serve-eu patch isvc soc-triage-standard --type=merge \
+  -p '{"spec":{"canary":[]}}'
+```
+
+Commit the same rollback to Git immediately, or let the rollback controller do it, so GitOps doesn't restore the failing release.
+
+
+### 5. Argo Rollouts analysis with regional and segment gates
+
+Use this path for deployments managed directly by Argo Rollouts, not as a second controller on the KServe services above. The regional gateway emits `model_gateway_requests_total` with bounded `cloud`, `region`, `segment`, `variant`, and `outcome` labels. A separate regional evaluator emits `model_release_quality_drop` (baseline quality minus candidate quality) and `model_release_quality_timestamp_seconds`. The release controller publishes `model_release_segment_required=1` for every required segment. Metrics below are scoped to one model; add a bounded model label if the gateway serves several.
+
+```yaml
+groups:
+  - name: model-release-recording
+    rules:
+      - record: model_release:requests:increase15m
+        expr: |
+          sum by (cloud, region, segment, variant) (
+            increase(model_gateway_requests_total{outcome=~"ok|server_error"}[15m])
+          )
+      - record: model_release:error_ratio:rate15m
+        expr: |
+          (
+            sum by (cloud, region, segment, variant) (
+              increase(model_gateway_requests_total{outcome="server_error"}[15m])
+            )
+            or
+            0 * model_release:requests:increase15m
+          )
+          / (model_release:requests:increase15m > 0)
+      - record: model_release:error_delta:15m
+        expr: |
+          sum by (cloud, region, segment) (
+            model_release:error_ratio:rate15m{variant="canary"}
+          )
+          -
+          sum by (cloud, region, segment) (
+            model_release:error_ratio:rate15m{variant="baseline"}
+          )
+      - record: model_release:segment_pass
+        expr: |
+          (
+            max by (cloud, region, segment) (model_release_segment_required == 1)
+            and on (cloud, region, segment)
+            (model_release:error_delta:15m <= 0.005)
+            and on (cloud, region, segment)
+            (
+              sum by (cloud, region, segment) (
+                model_release:requests:increase15m{variant="canary"}
+              ) >= 1000
+            )
+            and on (cloud, region, segment)
+            (max by (cloud, region, segment) (model_release_quality_drop) <= 0.01)
+            and on (cloud, region, segment)
+            (
+              (time() - max by (cloud, region, segment)
+                (model_release_quality_timestamp_seconds)) < 900
+            )
+          )
+```
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: soc-triage-regional-gate
+  namespace: agent-serve-eu
+spec:
+  args:
+    - name: cloud
+    - name: region
+  metrics:
+    - name: all-required-segments-pass
+      initialDelay: 15m
+      interval: 5m
+      count: 3
+      failureLimit: 0
+      inconclusiveLimit: 0
+      successCondition: result[0] == 1
+      failureCondition: result[0] != 1
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc:9090
+          query: |
+            (
+              count(
+                model_release:segment_pass{
+                  cloud="{{args.cloud}}", region="{{args.region}}"
+                }
+              )
+              or vector(0)
+            )
+            /
+            count(
+              max by (cloud, region, segment) (
+                model_release_segment_required{
+                  cloud="{{args.cloud}}", region="{{args.region}}"
+                } == 1
+              )
+            )
+    - name: no-security-or-residency-violation
+      interval: 1m
+      count: 30
+      failureLimit: 0
+      successCondition: result[0] == 0
+      failureCondition: result[0] > 0
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc:9090
+          query: |
+            sum(
+              increase(model_release_violations_total{
+                cloud="{{args.cloud}}", region="{{args.region}}"
+              }[5m])
+            )
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: soc-triage-argo
+  namespace: agent-serve-eu
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: soc-triage-argo
+  template:
+    metadata:
+      labels:
+        app: soc-triage-argo
+      annotations:
+        model-bundle: registry.eu.internal/approved/soc-triage@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    spec:
+      serviceAccountName: soc-triage-serving
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        pool: agent-inference-eu
+      initContainers:
+        - name: fetch-bundle
+          image: registry.eu.internal/runtime/bundle-loader@sha256:2222222222222222222222222222222222222222222222222222222222222222
+          env:
+            - name: BUNDLE_REF
+              value: registry.eu.internal/approved/soc-triage@sha256:1111111111111111111111111111111111111111111111111111111111111111
+            - name: EXPECTED_REGION
+              value: eu-west-1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: bundle
+              mountPath: /models/bundle
+      containers:
+        - name: server
+          image: registry.eu.internal/runtime/agent-server@sha256:3333333333333333333333333333333333333333333333333333333333333333
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 10
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: bundle
+              mountPath: /models/bundle
+              readOnly: true
+      volumes:
+        - name: bundle
+          emptyDir:
+            sizeLimit: 100Gi
+  strategy:
+    canary:
+      canaryService: soc-triage-argo-canary
+      stableService: soc-triage-argo-stable
+      trafficRouting:
+        istio:
+          virtualService:
+            name: soc-triage-argo
+            routes: [primary]
+      steps:
+        - setWeight: 5
+        - pause: {duration: 2m}
+        - analysis:
+            templates:
+              - templateName: soc-triage-regional-gate
+            args:
+              - {name: cloud, value: aws}
+              - {name: region, value: eu-west-1}
+        - setWeight: 25
+        - analysis:
+            templates:
+              - templateName: soc-triage-regional-gate
+            args:
+              - {name: cloud, value: aws}
+              - {name: region, value: eu-west-1}
+```
+
+The digest values above are placeholders. Initialize the violation counter to zero for every active region so the security query returns a real zero; missing data must not pass. The platform's loader image verifies the bundle, residency attestation, and file hashes before the server starts. Remove the separate shadow VirtualService after shadow testing, or integrate its rules into the single VirtualService owned by Argo, because this example uses a different service.
+
+After a successful security analysis finishes, regional monitoring must continue watching for violations. A regional release controller advances to the next wave only when every region in the current wave reports the approved digest as healthy. If the analysis fails:
+
+```bash
+kubectl -n agent-serve-eu get analysisruns
+kubectl argo rollouts get rollout soc-triage-argo -n agent-serve-eu
+# Manual emergency abort; Argo also aborts automatically on failed analysis.
+kubectl argo rollouts abort soc-triage-argo -n agent-serve-eu
+```
+
+### 6. Admission policy requiring a signed digest and evaluation attestation
+
+The following Kyverno ClusterPolicy uses the syntax available in Kyverno 1.16. It verifies the runtime container and the model bundle referenced by the `model-bundle` annotation. It trusts the same release and evaluator keys used above.
+
+```yaml
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: agent-require-evaluated-release
+spec:
+  webhookConfiguration:
+    failurePolicy: Fail
+    timeoutSeconds: 20
+  rules:
+    - name: verify-runtime-signatures
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [agent-serve-eu, agent-shadow-eu]
+      verifyImages:
+        - imageReferences: ["registry.eu.internal/runtime/*"]
+          verifyDigest: true
+          required: true
+          mutateDigest: false
+          failureAction: Enforce
+          attestors:
+            - entries:
+                - keys:
+                    kms: awskms:///arn:aws:kms:eu-west-1:777788889999:alias/agent-release
+                    rekor:
+                      ignoreTlog: true
+    - name: verify-model-bundle
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces: [agent-serve-eu, agent-shadow-eu]
+      imageExtractors:
+        Pod:
+          - path: metadata/annotations
+            value: model-bundle
+            name: bundle
+      verifyImages:
+        - imageReferences: ["registry.eu.internal/approved/*"]
+          verifyDigest: true
+          required: true
+          mutateDigest: false
+          failureAction: Enforce
+          attestors:
+            - entries:
+                - keys:
+                    kms: awskms:///arn:aws:kms:eu-west-1:777788889999:alias/agent-release
+                    rekor:
+                      ignoreTlog: true
+          attestations:
+            - type: https://example.com/attestations/model-eval/v1
+              attestors:
+                - entries:
+                    - keys:
+                        kms: awskms:///arn:aws:kms:eu-west-1:444455556666:alias/agent-evaluator
+                        rekor:
+                          ignoreTlog: true
+              conditions:
+                - all:
+                    - key: "{{ decision }}"
+                      operator: Equals
+                      value: pass
+                    - key: "{{ policy_version }}"
+                      operator: Equals
+                      value: release-policy-v4
+                    - key: "{{ residency_class }}"
+                      operator: Equals
+                      value: eu
+                    - key: "{{ approved_region }}"
+                      operator: Equals
+                      value: eu-west-1
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-bind-model-bundle
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        has(object.metadata.annotations) &&
+        'model-bundle' in object.metadata.annotations &&
+        object.metadata.annotations['model-bundle'].matches(
+          '^registry[.]eu[.]internal/approved/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$')
+      message: "An approved, digest-pinned model bundle annotation is required."
+    - expression: >-
+        has(object.spec.initContainers) &&
+        object.spec.initContainers.size() == 1 &&
+        object.spec.initContainers[0].name == 'fetch-bundle' &&
+        has(object.spec.initContainers[0].env) &&
+        object.spec.initContainers[0].env.exists(e,
+          e.name == 'BUNDLE_REF' && has(e.value) &&
+          e.value == object.metadata.annotations['model-bundle'])
+      message: "The loader must fetch exactly the bundle verified at admission."
+    - expression: >-
+        !has(object.spec.ephemeralContainers) ||
+        object.spec.ephemeralContainers.size() == 0
+      message: "Ephemeral containers are not allowed in agent serving pods."
+    - expression: >-
+        object.spec.containers.all(c,
+          c.image.matches('^registry[.]eu[.]internal/runtime/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$'))
+        && object.spec.initContainers.all(c,
+          c.image.matches('^registry[.]eu[.]internal/runtime/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$'))
+      message: "All containers must use digest-pinned images from the approved runtime registry."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-bind-model-bundle
+spec:
+  policyName: agent-bind-model-bundle
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: [agent-serve-eu, agent-shadow-eu]
+```
+
+Validate these policies in a staging cluster first, including custom-annotation extraction, private-registry access, and any injected mesh sidecars. The mirror example publishes to a different registry hostname; each region's policy must allow only its own approved registry, and the copied artifact must retain its digest. If you prefer public key values to cross-account KMS lookups, configure Kyverno with the corresponding public keys. Admission runs when a pod is admitted; the loader repeats verification, and a regional controller evicts running pods if their digest is later revoked.
+
+
+---
+
+## Failures & fixes
+
+| Failure Mode | Symptom / Telemetry | Root Cause | Concrete Fix |
+|---|---|---|---|
+| **Mixed agent behavior** | Pods report different prompts or tool schemas for the same weights | Pods resolve mutable aliases or fetch prompts independently | Pin the complete bundle digest in GitOps and report the loaded digest from every pod |
+| **Valid bundle, unusable tool calls** | Tool-schema validation errors rise while HTTP 5xx stays flat | Prompt or tool schema changed without compatible model evaluation | Evaluate and release weights, prompts, and tools together; enforce tool schema compatibility |
+| **Global average hides a regression** | Overall quality improves; one language or cloud loses quality | Gate evaluates only fleet-wide aggregates | Require every predefined cloud-region and segment to pass |
+| **Canary passes with no data** | Promotion occurs while monitoring shows empty graphs | Missing series treated as healthy, or a dry-run analysis left enabled | Require fresh metrics and minimum samples; block on missing data |
+| **Signature missing in a mirror** | Regional verification fails although weights downloaded | Copy transferred the artifact without all signatures or attestations | Copy the required attestations, verify at destination, and hold the wave |
+| **Shadow agent changes customer state** | Duplicate tickets, emails, or memory writes during mirroring | Shadow service reused production tool credentials or memory | Use a separate shadow identity, mock tools, isolated state, and deny egress |
+| **Cross-region data exposure** | Shadow traces or judge requests appear outside the allowed region | Global mirroring, tracing, evaluation, or failover configuration | Enforce residency at routing, replication, storage, and admission; stop the flow and investigate |
+| **Rollback is overwritten** | Candidate returns minutes after an automated abort | GitOps reconciles the candidate from unchanged desired state | Persist restored digest to Git and quarantine the failed digest |
+| **Rollback stalls on GPU capacity** | Previous model takes many minutes to become ready | Previous weights were deleted or never cached | Retain and warm the previous signed bundle; protect it from garbage collection |
+| **MTLS or registry outage stops deployments** | Admission denies new pods or pulls fail | Verification cannot reach registry, KMS, or trust service | Keep running verified pods, restore regional services, and use only signed regional mirrors; don't disable verification |
+| **Low-volume canary flaps** | A single error aborts a low-traffic regional canary | Gate ignores sample size | Add minimum sample counts and regional replay traffic |
+
+---
+
+## Security & hardening
+
+**A model registry is a production control plane: anyone who can approve a bundle can change what thousands of agents say and do.** Protect model weights and checkpoints as confidential intellectual property, and protect the path from training to serving against substitution. Keep training, candidate publication, evaluation, release signing, and regional deployment under separate identities ([L11](/lessons/11-cluster-security-pss-admission-rbac), [L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening)).
+
+### Threat table
+
+| Surface | Attack / Failure Vector | Concrete Control |
+|---|---|---|
+| **Weights and training checkpoints** | Theft, poisoned checkpoint, unsafe pickle deserialization, malicious custom model code | Private encrypted storage; safetensors for serving; authenticated internal checkpoints; disable `trust_remote_code`; verify hashes before loading |
+| **Registry and MLflow metadata** | Attacker moves a champion alias, changes a tag, or overwrites a mutable tag | Separate write roles; immutable registry tags; digest pinning; signed artifacts as the source of approval |
+| **Evaluation attestations** | Model author signs their own favorable result or reuses approval for another bundle | Independent evaluator key; verify the in-toto subject digest, signer, policy version, and regional scope |
+| **Prompts, tools, and runtime images** | Prompt injection persistence, expanded tool permissions, vulnerable container | Include prompts and tool schemas in the signed bundle; authorize tools outside the model; scan runtime images and retain SBOMs |
+| **Regional storage and distribution** | Public bucket, cross-tenant access, unauthorized replication | Regional KMS keys, private endpoints, read-only serving roles, residency checks on every copy |
+| **Shadow and canary workloads** | Candidate exfiltrates requests or executes live tools | Separate identities and namespaces, deny-by-default networking, mocked shadow tools |
+| **Admission and rollback** | Policy bypass, deployment of a revoked model, unauthorized emergency override | Fail-closed admission, restricted policy administration, signed rollback artifacts, audited time-limited break-glass access |
+
+### Separate registry writes and signing authority
+
+| Identity | Allowed writes | Explicitly denied |
+|---|---|---|
+| Training job | Its own encrypted checkpoint prefix | Approved registry, evaluation results, release aliases |
+| Release builder | Candidate OCI repository and candidate MLflow versions | Evaluation attestations and release signing |
+| Independent evaluator | Evaluation results and evaluation attestations | Changing candidate weights or release aliases |
+| Release controller | Approved repository promotion, release signature after gate checks, regional aliases | Reading sealed evaluation examples |
+| Regional serving pod | None; read approved artifacts and decrypt only within its region | Any registry write, alias change, or signing |
+| Regional replicator | Copy approved digests to destinations allowed by residency policy | Copying restricted artifacts across jurisdictions |
+
+Enforce these boundaries in registry repository permissions, cloud IAM, KMS key policies, and MLflow authentication. For Unity Catalog, grant only the required catalog, schema, and model privileges. Send alias changes, tag changes, artifact publication, key use, and admission-policy changes to an append-only audit store in a separate security account. Require two-person approval for expanding tool permissions or adding a new residency destination.
+
+### Signatures, provenance, and evaluation attestations
+
+- **Cosign/Sigstore:** use KMS-backed keys or keyless signing with short-lived workload identities. Verification must pin the expected public key or **both** the keyless certificate identity and OIDC issuer. Accepting any valid Sigstore signature is not an authorization policy.
+- **SLSA and in-toto:** have an isolated builder generate provenance naming the source commit, dataset snapshot, base model, and runtime inputs by digest. An in-toto statement binds a predicate to subject digests. Check that the subject is the artifact being deployed and that the builder is trusted. A signature establishes origin and integrity; it doesn't establish that a model is safe or accurate.
+- **Evaluation:** keep sealed evaluation data in a separate account. The evaluator publishes aggregate results and signs the exact bundle. If a new evaluation invalidates an earlier pass, quarantine the digest through the revocation list; don't delete the historical evidence.
+- **Transparency and compromise:** if you disable public transparency logging for private releases, keep private signing logs that defenders can monitor. On key compromise, revoke trust in affected signatures, identify every deployed descendant through lineage, and redistribute a trusted release. Rotate trust roots through a controlled rollout.
+- **Rollback artifacts:** retain the previous signed bundle, container image, attestations, and verification keys. A rollback must still pass verification and must not restore a known-compromised artifact.
+
+### Bucket IAM, encryption, and retention
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "RegionalServingReadsApprovedModels",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::777788889999:role/soc-triage-serving-eu"},
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::example-eu-agent-releases/approved/*"
+    },
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::example-eu-agent-releases",
+        "arn:aws:s3:::example-eu-agent-releases/*"
+      ],
+      "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+    },
+    {
+      "Sid": "DenyWritesOutsideReleaseController",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"],
+      "Resource": "arn:aws:s3:::example-eu-agent-releases/*",
+      "Condition": {
+        "ArnNotEquals": {
+          "aws:PrincipalArn": "arn:aws:iam::777788889999:role/agent-release-controller"
+        }
+      }
+    }
+  ]
+}
+```
+
+Give the release controller a separate explicit write grant, and restrict it to creating new prefixes; deletion belongs to a separate retention role that checks active and rollback references. Enable S3 Block Public Access, versioning, default SSE-KMS with a regional key, and CloudTrail data events. Grant `kms:Decrypt` only to approved regional serving identities. Use VPC endpoint policies to limit access to approved buckets. Apply equivalent controls to GCS and Azure Blob Storage. Keep training checkpoints in a different bucket from released weights, and align retention and deletion with customer and legal requirements. For highly sensitive weights, release the decryption key only after workload attestation ([L90](/lessons/90-confidential-ai-gpu-tee-attested-weight-release)).
+
+### Network isolation, secrets, and serving RBAC
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shadow-default-deny
+  namespace: agent-shadow-eu
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shadow-restricted
+  namespace: agent-shadow-eu
+spec:
+  podSelector:
+    matchLabels:
+      app: soc-triage-shadow
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-serve-eu
+          podSelector:
+            matchLabels:
+              app: agent-gateway
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-shadow-eu
+          podSelector:
+            matchLabels:
+              app: mock-tool-gateway
+      ports:
+        - {protocol: TCP, port: 8443}
+    - to:
+        - ipBlock:
+            cidr: 10.50.0.0/24   # example: private regional registry and STS endpoints
+      ports:
+        - {protocol: TCP, port: 443}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: release-observer
+  namespace: agent-serve-eu
+rules:
+  - apiGroups: ["argoproj.io"]
+    resources: ["rollouts", "analysisruns"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["serving.kserve.io"]
+    resources: ["inferenceservices"]
+    verbs: ["get", "list", "watch"]
+```
+
+- **Enforce network isolation.** Use a CNI that enforces NetworkPolicy, and add default-deny policies to live serving too. Live serving may reach only its regional gateway, approved tool broker, and regional artifact endpoints. Block cloud metadata and public internet egress except explicitly approved paths. Use mTLS between services ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale)).
+- **Use short-lived secrets.** Give each workload its own IRSA, EKS Pod Identity, or other federated identity. Never embed tokens, tool credentials, or customer data in weights bundles, prompts, MLflow tags, or container layers. Keep live tool credentials in a separate tool broker. If workload identity needs a projected token, mount only that token rather than a general Kubernetes API token.
+- **Limit deployment permissions.** Only the regional GitOps controller can create or update Rollouts, InferenceServices, routing rules, and model-loading configuration. Operators get read access by default. Deny ordinary access to `pods/exec`, `secrets`, and ephemeral containers. Restrict changes to Kyverno policies, namespace labels, and admission webhooks to platform security administrators.
+- **Harden serving nodes and containers.** Use Pod Security `restricted`, dedicated GPU pools, non-root users, dropped capabilities, and read-only model mounts. Give runtimes a bounded writable scratch volume for temporary files and caches. Pull only signed runtime images, scan them for vulnerabilities, and retain SBOMs. Clear node and GPU memory or caches before reassigning capacity to another tenant.
+- **Enforce residency beyond the registry.** Apply the same regional rules to traces, shadow recordings, judge calls, backups, and failover. The central fleet controller receives aggregate gate results, not raw customer content. Test that a forbidden cross-region copy and a forbidden failover are both denied.
+
+---
+
+
+## SRE focus: SLIs, SLOs & SLAs
+
+A release pipeline can report **every deployment as successful while serving a worse model**, so watch both serving health and behavioral quality. Monitor each cloud-region and required segment: **TTFT**, **TPOT/ITL**, **request errors**, **canary-versus-baseline regression**, **shadow loss**, **promotion lead time**, **rollback MTTR**, **registry availability**, and **digest consistency**. Cross-reference [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub](/sre-slis-slos-slas).
+
+*(Metrics prefixed `model_` are **custom** telemetry emitted by the gateway, release controller, or registry probes. The recording rules use the definitions in section 5 above. `vllm:*` metrics come from vLLM. Scrapes add `cloud` and `region`; add a `variant` label at scrape time to distinguish baseline, canary, and shadow pods, because vLLM itself doesn't provide one. Keep customer content, request IDs, and raw tenant IDs out of metric labels.)*
+
+```promql
+# 1. TTFT: share of requests with first token <= 1 s, by region and variant
+sum by (cloud, region, variant) (
+  rate(vllm:time_to_first_token_seconds_bucket{namespace="agent-serve-eu",le="1.0"}[15m])
+)
+/
+sum by (cloud, region, variant) (
+  rate(vllm:time_to_first_token_seconds_count{namespace="agent-serve-eu"}[15m])
+)
+
+# 2. ITL: share of token gaps <= 100 ms; separate p95 TPOT per request
+sum by (cloud, region, variant) (
+  rate(vllm:inter_token_latency_seconds_bucket{namespace="agent-serve-eu",le="0.1"}[15m])
+)
+/
+sum by (cloud, region, variant) (
+  rate(vllm:inter_token_latency_seconds_count{namespace="agent-serve-eu"}[15m])
+)
+histogram_quantile(
+  0.95,
+  sum by (le, cloud, region, variant) (
+    rate(vllm:request_time_per_output_token_seconds_bucket{namespace="agent-serve-eu"}[15m])
+  )
+)
+
+# 3. User-visible server error ratio at the gateway; exclude shadow traffic
+(
+  sum by (cloud, region) (
+    rate(model_gateway_requests_total{variant=~"baseline|canary",outcome="server_error"}[15m])
+  )
+  or
+  0 * sum by (cloud, region) (
+    rate(model_gateway_requests_total{variant=~"baseline|canary",outcome=~"ok|server_error"}[15m])
+  )
+)
+/
+sum by (cloud, region) (
+  rate(model_gateway_requests_total{variant=~"baseline|canary",outcome=~"ok|server_error"}[15m])
+)
+
+# 4. Canary-vs-baseline regression deltas, per segment
+model_release:error_delta:15m
+max by (cloud, region, segment) (model_release_quality_drop)
+
+# 5. Shadow completion: completed mirrored requests / requests selected for mirroring
+sum by (cloud, region) (rate(model_shadow_requests_total{result="completed"}[15m]))
+/
+clamp_min(
+  sum by (cloud, region) (rate(model_shadow_requests_total{result="selected"}[15m])),
+  0.000001
+)
+
+# 6. Promotion lead time p95, from candidate registration to full regional promotion
+histogram_quantile(
+  0.95,
+  sum by (le, cloud) (rate(model_release_promotion_seconds_bucket[7d]))
+)
+
+# 7. Rollback MTTR p95: rollback decision to restored traffic and healthy probes
+histogram_quantile(
+  0.95,
+  sum by (le, cloud) (rate(model_release_rollback_seconds_bucket[28d]))
+)
+
+# 8. Registry availability, measured by authenticated synthetic read probes
+sum by (cloud, region) (rate(model_registry_probes_total{result="ok"}[15m]))
+/
+sum by (cloud, region) (rate(model_registry_probes_total[15m]))
+
+# 9. Serving drift: share of ready pods whose loaded digest differs from desired state
+sum by (cloud, region) (model_serving_digest_mismatch)
+/
+clamp_min(sum by (cloud, region) (model_serving_ready), 1)
+```
+
+Promotion lead time includes only completed promotions, so also alert on the age of the **oldest unfinished release**. Rollback MTTR here measures recovery after detection; separately measure detection time from the first regression to the rollback decision. Registry probes should check both metadata resolution and retrieval of a small artifact or manifest. If the registry is down, already running services should continue serving their verified local bundles, while new promotions stop.
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** — calibrate to model size, traffic, regional architecture, and customer contracts.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **Production API availability** | **99.95%** successful valid requests over 28d | **99.9%** monthly availability at the production gateway | Internal target leaves time to react before contractual credits |
+| **TTFT** | **99%** of requests receive first token within **1 s** | Only a separately contracted latency tier, if measurable and supported | Queueing, prompt length, and client networks affect latency |
+| **ITL / TPOT** | **99%** of token gaps ≤ **100 ms** | Usually excluded, or covered by a specific enterprise tier | Token-level latency varies with output and workload |
+| **Canary regression** | Every required segment: error increase ≤ **0.5 percentage points**, quality drop ≤ **1 percentage point** | No guarantee that every model version improves every benchmark | Internal release criteria use private evaluation data |
+| **Promotion lead time** | **95%** of successful regional promotions finish within **6 h** | Notice period for customer-visible model changes, if contracted | Blocking a bad release is correct even though it delays promotion |
+| **Rollback MTTR** | **95%** of regional rollbacks restore healthy service within **5 min** | Covered indirectly by production availability | Customers experience downtime, not the internal rollback procedure |
+| **Registry availability** | **99.9%** of synthetic registry probes succeed over 28d | **Never in SLA** for the internal registry | Serving uses already verified artifacts during a registry outage |
+| **Release integrity** | **100%** of serving pods run an approved signed digest | Contractual security controls and incident notification | One unauthorized release is a security incident |
+| **Data residency** | **Zero** detected transfers outside the allowed jurisdiction | Data processing and storage locations defined in the DPA | Privacy duties and remedies belong in the DPA and may exceed service credits |
+
+**How SLAs differ:** an SLA defines the contractual measurement point, monthly window, exclusions, and remedy. A typical remedy is tiered **service credits**, for example (illustrative) 10% of the monthly fee below 99.9%, 25% below 99.0%, and 50% below 95.0%, claimed within a specified period. State whether preview models are excluded. Don't exclude a generally available production request merely because it was routed to a canary: the customer still received production service.
+
+**Safe vs unsafe promises:**
+- **Safe:** "The production API maintains 99.9% monthly availability. Customer content, including mirrored inference traffic, is processed only in the regions specified in our agreement. We give advance notice before retiring a generally available model."
+- **Unsafe:** "Every canary is free of regressions," "rollback always completes in five minutes," "every release improves quality," or "our signatures guarantee that model outputs are correct."
+
+### Error-budget burn-rate alerting & toil reduction
+
+```yaml
+# Sloth multi-window burn-rate spec for the production gateway in one region.
+version: "prometheus/v1"
+service: "soc-triage-eu-west-1"
+labels:
+  tier: "agent-inference"
+slos:
+  - name: "production-request-availability"
+    objective: 99.95
+    description: "Valid production requests without a server error"
+    sli:
+      events:
+        error_query: |
+          sum(rate(model_gateway_requests_total{cloud="aws",region="eu-west-1",variant=~"baseline|canary",outcome="server_error"}[{{.window}}]))
+          or vector(0)
+        total_query: |
+          sum(rate(model_gateway_requests_total{cloud="aws",region="eu-west-1",variant=~"baseline|canary",outcome=~"ok|server_error"}[{{.window}}]))
+    alerting:
+      name: SocTriageEUAvailabilityBurn
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+With a **99.95%** objective, the error budget is **0.05%**. Page when the error ratio exceeds **14.4 × 0.05% = 0.72%** over both **1 h and 5 m**, or **6 × 0.05% = 0.30%** over both **6 h and 30 m**. Open a ticket at **3× = 0.15%** over **1 d and 2 h**, or **1× = 0.05%** over **3 d and 6 h**. Add minimum-traffic conditions, and alert separately if gateway metrics disappear.
+
+Keep a regional canary's own regression gate as well: at 5% of traffic, a badly broken canary can be diluted in the overall regional error ratio. If the regional error budget is exhausted, freeze normal promotions and allow only verified security fixes or rollbacks. Security and residency violations don't consume a tolerable budget; stop the release immediately.
+
+```yaml
+groups:
+  - name: model-release-alerts
+    rules:
+      - alert: ModelReleaseSecurityViolation
+        expr: sum by (cloud, region) (increase(model_release_violations_total[5m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Security or residency violation during a model release in {{ $labels.cloud }}/{{ $labels.region }}"
+      - alert: ModelReleaseGateTelemetryMissing
+        expr: |
+          (max by (cloud, region) (model_release_active) == 1)
+          unless on (cloud, region)
+          (count by (cloud, region) (model_release:segment_pass))
+        for: 20m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Active model release has no passing segment telemetry; check the gate"
+      - alert: ModelReleaseStuck
+        expr: model_release_active_age_seconds > 21600
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Model release has remained unfinished for more than six hours"
+```
+
+**Paging hygiene & toil signals:**
+- **Page immediately:** confirmed residency violation, unsigned or revoked bundle serving traffic, shadow execution of live tools, failed rollback, or user-visible fast error burn.
+- **Ticket, don't page:** a candidate correctly blocked by evaluation, one failed artifact download followed by a successful retry, insufficient canary samples, or a slow promotion that hasn't affected users.
+- **Automatic circuit breakers:** stop later waves when a region fails, restore the previous signed bundle, and quarantine the failed digest. A regional controller should cap repeated retries so the same bad artifact doesn't loop through deployment.
+- **Toil killer:** automate lineage reports, regional replication verification, rollback commits, and cleanup of unreferenced artifacts. Track manual promotions, manual rollbacks, alert pages, and operator hours per release. Repeated overrides of the same segment gate usually mean the evaluation design or the gate itself needs fixing ([L37](/lessons/37-chaos-engineering-dr-game-days-gpu-inference)).
+
+---
+
+## Interview soundbites
+
+- *"I release an immutable agent bundle: weights, tokenizer, prompt, tool schemas, and serving configuration. Independent evaluation signs an attestation for that exact digest."*
+- *"MLflow aliases are discovery pointers. I resolve them once during release and deploy a digest, so every pod and every region runs the same approved artifact."*
+- *"Shadow responses don't reach users, but shadow requests still contain user data. Shadow agents run in-region with separate identities and no live tools."*
+- *"Every required region and segment must pass against a concurrent baseline. Missing or stale telemetry blocks promotion."*
+- *"Rollback restores the whole previous bundle and updates GitOps desired state. A failed region freezes subsequent waves."*
+- *"The builder, evaluator, release signer, and serving workload have separate permissions. The serving workload can read only approved artifacts in its own jurisdiction."*
+
+---
+
+## Watch (talks & demos)
+
+### 1. Georgian Pirvu — Manage Databricks ML Model Lifecycle in Unity Catalog with MLflow 3.x
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/DJTp7xsCh58" title="Manage Databricks ML Model Lifecycle in Unity Catalog with MLflow 3.x" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=DJTp7xsCh58)
+
+*Why watch:* Walks through managing the model lifecycle with MLflow 3 and Unity Catalog.
+
+### 2. CNCF — KitOps: AI Model Packaging Standards
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/1TD-e_wVe4Q" title="KitOps: AI Model Packaging Standards" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=1TD-e_wVe4Q)
+
+*Why watch:* Explains the packaging approach behind ModelKit, one way to distribute a complete model bundle through OCI registries.
+
+### 3. CNCF — Progressive Delivery Made Easy with Argo Rollouts
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/8fcC8KVRo4o" title="Progressive Delivery Made Easy with Argo Rollouts - Natalia Angulo &amp; Carlos Sanchez, Adobe" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=8fcC8KVRo4o)
+
+*Why watch:* Introduces Argo Rollouts progressive delivery, the mechanism used here to advance or abort regional canaries.
+
+---
+
+## References
+
+- [MLflow — Model Registry Workflows](https://www.mlflow.org/docs/latest/ml/model-registry/workflow/) — Registration, aliases, tags, Unity Catalog, and migration from stages.
+- [MLflow 3.0](https://mlflow.org/docs/3.0.1/mlflow-3/) — LoggedModel entities and associated metrics and traces.
+- [Databricks — Manage model lifecycle in Unity Catalog](https://docs.databricks.com/aws/en/mlflow/models-in-uc) — Unity Catalog naming, privileges, and model schema requirements.
+- [MLflow — Prompt Registry](https://mlflow.org/docs/latest/genai/prompt-registry/) — Versioning prompt templates.
+- [ORAS](https://oras.land/) and [KitOps getting started](https://kitops.org/docs/get-started/) — Publishing and packaging artifacts in OCI registries.
+- [KServe — Canary Rollout Strategy](https://kserve.github.io/website/docs/model-serving/predictive-inference/rollout-strategies/canary) — Knative and Standard deployment canaries.
+- [Istio — Traffic Mirroring](https://istio.io/latest/docs/tasks/traffic-management/mirroring/) — Fire-and-forget request mirroring.
+- [Argo Rollouts — Analysis](https://argo-rollouts.readthedocs.io/features/analysis/) and [Prometheus analysis provider](https://argoproj.github.io/argo-rollouts/analysis/prometheus/) — Analysis conditions, failure limits, and PromQL.
+- [Flagger — Deployment strategies](https://github.com/fluxcd/flagger/blob/main/docs/gitbook/usage/deployment-strategies.md) — Canary and mirrored deployments.
+- [Sigstore Cosign](https://docs.sigstore.dev/cosign/signing/overview/), [SLSA provenance](https://slsa.dev/spec/v1.0/provenance), and [Kyverno image verification](https://kyverno.io/docs/policy-types/cluster-policy/verify-images/) — Signing, provenance, and admission enforcement.
+- [Google SRE Workbook — Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/) — Multi-window burn-rate alerts.
+- [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) — GPU performance, inference, and distributed inference bibliography.
+- Related lessons: [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L27 — GPU supply chain](/lessons/27-gpu-supply-chain-weight-registry-hydrate), [L31 — Evaluation & release gating](/lessons/31-evaluation-release-gating-canary-weights), [L33 — Prompt & tool catalog](/lessons/33-prompt-tool-catalog-versioning-serving-config), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L51 — GitOps & progressive delivery](/lessons/51-gitops-progressive-delivery-fleet-scale), [L89 — Weight distribution](/lessons/89-model-weight-distribution-inference-cold-start), [L90 — Confidential AI](/lessons/90-confidential-ai-gpu-tee-attested-weight-release), [L91 — Data flywheels](/lessons/91-closed-loop-retraining-data-flywheels-security-agents), [L92 — RLVR](/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. Why should a deployment pin an OCI digest instead of loading `models:/soc-triage-agent@champion-eu` at every pod start?
+2. How do MLflow aliases differ from deprecated stages, and how does a Unity Catalog model signature differ from a cosign signature?
+3. Why are independent evaluation scores attached as attestations rather than written back into the evaluated bundle?
+4. What controls prevent mirrored traffic from causing side effects or violating data residency?
+5. How would you stop a canary when one required segment has no telemetry?
+6. What must a rollback restore besides model weights, and how do you prevent GitOps from redeploying the bad version?
