@@ -1,0 +1,360 @@
+---
+title: "Lab 57 — Agent UI streams: SSE timeouts, heartbeats and durable resume after worker loss"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 57 — Agent UI streams: SSE timeouts, heartbeats and durable resume after worker loss
+
+Lesson: [Lesson 57 — Agent runtime infra: agent UI protocols & durable agent execution — AG-UI event streams and A2UI declarative UI, SSE/WebSocket fan-out at scale, human-in-the-loop interrupts, durable runs with checkpointed state and resume after node loss](/lessons/57-agent-ui-protocols-durable-execution) · Learn: [Learn 57](/learn/57-agent-ui-protocols-durable-execution) · Code: [labs/lessons/57-agent-ui-protocols-durable-execution](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/57-agent-ui-protocols-durable-execution) · About 60-90 minutes
+
+## Goal
+
+You'll simulate an SSE stream through proxies and see why streams die at fixed timeouts or while the model is thinking. Then you'll resume a durable run from checkpoints after a worker is lost, and measure event delivery latency.
+
+Lesson 57 covers agent UI protocols and durable agent execution: AG-UI event streams, SSE and WebSocket fan-out, human-in-the-loop interrupts, checkpointed state and resume after node loss. Its failures include proxy buffering, fixed route timeouts, idle timeouts without heartbeats and connection limits. This lab models stream lifetimes and durable resume.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of stream lifetimes, checkpoints and connection limits with fixed timings. It does not run a browser, proxy, AG-UI server or workflow engine.
+
+```mermaid
+flowchart LR
+  U["Browser UI: AG-UI events"] --> P["Proxy: buffering off, timeouts, HTTP/2"]
+  P --> S["Agent server: SSE with heartbeats"]
+  S --> W["Worker: checkpoints run state"]
+  W --> C["Checkpoint store"]
+  W -.->|"worker lost"| W2["New worker resumes from checkpoint"]
+```
+
+## Concepts you'll use
+
+**Streaming needs the whole path configured.** Proxies can buffer streams or close them at request or idle timeouts.
+
+**Heartbeats keep idle streams alive.** While the model thinks, no events flow. Periodic comments keep idle timeouts from closing the stream.
+
+**Durable runs checkpoint progress.** A run that checkpoints state can resume on another worker after a crash instead of starting over.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 57 — Agent runtime infra: agent UI protocols & durable agent execution — AG-UI event streams and A2UI declarative UI, SSE/WebSocket fan-out at scale, human-in-the-loop interrupts, durable runs with checkpointed state and resume after node loss](/lessons/57-agent-ui-protocols-durable-execution), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/57-agent-ui-protocols-durable-execution
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_streams (test_exercises.Todo1.test_streams) ... ERROR
+test_resume (test_exercises.Todo2.test_resume) ... ERROR
+test_connections (test_exercises.Todo3.test_connections) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_streams (test_exercises.Todo1.test_streams) ... ok
+test_resume (test_exercises.Todo2.test_resume) ... ok
+test_connections (test_exercises.Todo3.test_connections) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: 40 s run, events every 2 s, proxy buffering off, timeouts generous
+============================================================================
+ended at 40.0 s, completed=True, reason=completed, events delivered 19, max delivery delay 0 s
+```
+
+## Step 3 — TODO 1: simulate how long an SSE stream survives
+
+events is a sorted list of times (seconds) when the agent emits an event. duration_s is when the run finishes and sends its terminal event. The stream ends early if request_timeout_s is set and reached, or if idle_timeout_s is set and no bytes were sent for idle_timeout_s. Heartbeats send bytes every heartbeat_s seconds (at heartbeat_s, 2*heartbeat_s, ...) while the stream is open. Return a dict with ended_at, completed (bool, ended_at >= duration_s), reason ('completed', 'request timeout' or 'idle timeout'), delivered (list of event times the client received) and max_delivery_delay_s. If buffering is True, events are delivered only when the stream ends, so delivery time is ended_at; otherwise delivery time is the event time. max_delivery_delay_s is the largest delivery time minus event time among delivered events (0 if none). If several limits hit at the same time, prefer 'request timeout'.
+
+Edit `stream_lifetime` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Walk time forward; track last byte sent.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def stream_lifetime(events, duration_s, request_timeout_s=None, idle_timeout_s=None, heartbeat_s=None, buffering=False):
+    points = sorted(set([0.0] + [float(e) for e in events if e <= duration_s] + [float(duration_s)]))
+    if heartbeat_s:
+        t = float(heartbeat_s)
+        while t < duration_s:
+            points.append(t)
+            t += heartbeat_s
+        points = sorted(set(points))
+    last_byte = 0.0
+    ended_at, reason = float(duration_s), "completed"
+    for t in points[1:]:
+        limits = []
+        if request_timeout_s is not None and request_timeout_s < t:
+            limits.append((float(request_timeout_s), "request timeout"))
+        if idle_timeout_s is not None and last_byte + idle_timeout_s < t:
+            limits.append((last_byte + idle_timeout_s, "idle timeout"))
+        if limits:
+            limits.sort(key=lambda x: (x[0], 0 if x[1] == "request timeout" else 1))
+            ended_at, reason = limits[0]
+            break
+        last_byte = t
+    delivered = [e for e in events if e <= ended_at and (reason == "completed" or e < ended_at or e <= ended_at)]
+    delivered = [e for e in events if e <= ended_at]
+    if buffering:
+        delays = [ended_at - e for e in delivered]
+    else:
+        delays = [0.0 for _ in delivered]
+    return {"ended_at": ended_at, "completed": reason == "completed", "reason": reason, "delivered": delivered,
+            "max_delivery_delay_s": max(delays) if delays else 0.0}
+```
+
+</details>
+
+## Step 4 — TODO 2: resume a durable run after worker loss
+
+steps is the number of steps in the run. crashes is a sorted list of step numbers at which the worker is lost (the crash happens after completing that step). checkpoint_every is how many steps between checkpoints. If durable is True, after a crash the run resumes from the last checkpoint at or before the crash step. If durable is False, it restarts from step 0. Count re-executed steps (steps executed again after a crash). Return a dict with completed (bool, always True if steps > 0), reexecuted, crashes (len), lost_progress (total steps lost) and attempts (1 + crashes).
+
+Edit `resume_run` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Last checkpoint = crash_step - crash_step % checkpoint_every.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def resume_run(steps, crashes, checkpoint_every, durable=True):
+    reexecuted = 0
+    for c in crashes:
+        c = min(c, steps)
+        if durable and checkpoint_every:
+            resume_from = c - (c % checkpoint_every)
+        else:
+            resume_from = 0
+        reexecuted += c - resume_from
+    return {"completed": steps > 0, "reexecuted": reexecuted, "crashes": len(crashes), "lost_progress": reexecuted,
+            "attempts": 1 + len(crashes)}
+```
+
+</details>
+
+## Step 5 — TODO 3: check browser connection limits for streams
+
+Each tab opens one stream. Over HTTP/1.1 a browser allows 6 connections per origin; over HTTP/2 streams are multiplexed on one connection. If multiplex is True, all tabs share one stream connection carrying multiple runs. Return a dict with opened (tabs that get a stream), blocked (tabs that never load) and connections (connections used).
+
+Edit `connection_limit` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+HTTP/1.1 limit is 6.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def connection_limit(tabs, protocol, multiplex=False):
+    if protocol == "h2" or multiplex:
+        return {"opened": tabs, "blocked": 0, "connections": 1 if tabs else 0}
+    opened = min(tabs, 6)
+    return {"opened": opened, "blocked": tabs - opened, "connections": opened}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A compares proxy buffering, a 15 s route timeout, an idle timeout while the model thinks, and heartbeats. Drill B compares re-executed steps with and without durable checkpoints. Drill C opens seven agent tabs over HTTP/1.1 and HTTP/2.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: stream configurations
+==============================
+case                                        ended at  reason           events delivered  max delivery delay
+------------------------------------------  --------  ---------------  ----------------  ------------------
+proxy buffering on                          40.0 s    completed        19                38 s              
+Envoy default route timeout 15 s, 90 s run  15.0 s    request timeout  7                 0 s               
+model thinks for 94 s, idle timeout 60 s    66.0 s    idle timeout     3                 0 s               
+same, heartbeat every 15 s                  130.0 s   completed        18                0 s               
+
+Drill B: worker lost during a 100-step run
+==========================================
+configuration                       worker losses  steps re-executed  attempts
+----------------------------------  -------------  -----------------  --------
+not durable                         2              117                3       
+durable, checkpoint every 10 steps  2              7                  3       
+durable, checkpoint every 25 steps  2              17                 3       
+
+Drill C: several agent tabs in one browser
+==========================================
+setup                       tabs opened  tabs blocked  connections
+--------------------------  -----------  ------------  -----------
+HTTP/1.1                    6            1             6          
+HTTP/2                      7            0             1          
+HTTP/1.1, multiplexed runs  7            0             1
+```
+
+Answer these in your notes:
+
+1. What does the user see when the proxy buffers the stream?
+2. Why does a heartbeat prevent the idle timeout?
+3. How much work is lost when a non-durable run crashes?
+
+## Step 7 — Security hardening
+
+The security scenario reviews stream authentication, resume scoping, checkpoint protection and approval binding.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: agent UI and durable runs
+===================================
+control         configuration                                     verdict
+--------------  ------------------------------------------------  -------
+stream auth     token checked on connect and on resume            ok     
+resume          Last-Event-ID replay scoped to the run owner      ok     
+resume          event ids guessable across users                  REVIEW 
+checkpoints     encrypted, tenant scoped                          ok     
+human approval  approval bound to the exact action and arguments  ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports stream connect success, streams ending with a terminal event, event delivery latency and durable resume.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+stream connects: 9,970 of 10,000 succeeded (99.70%)
+streams ending with a terminal run event: 9,850 of 9,970 (98.80%)
+event delivery latency p50 55 ms, p99 300 ms
+durable resume: 48 of 50 interrupted runs resumed (96.00%)
+Example SLOs: 99.9% stream connects succeed; 99.5% of streams end with a terminal event; 99% durable resume.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-57" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: simulate how long an SSE stream survives"}, {"id": "3", "label": "TODO 2: resume a durable run after worker loss"}, {"id": "4", "label": "TODO 3: check browser connection limits for streams"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why do streams die at exactly 15 s?</summary>
+
+A default route timeout on the proxy closes the whole request after 15 s.
+
+</details>
+
+<details>
+<summary>2. What makes a run durable?</summary>
+
+Checkpointed state that another worker can load to resume after a crash.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 57 — Agent runtime infra: agent UI protocols & durable agent execution — AG-UI event streams and A2UI declarative UI, SSE/WebSocket fan-out at scale, human-in-the-loop interrupts, durable runs with checkpointed state and resume after node loss](/lessons/57-agent-ui-protocols-durable-execution)
+- [Learn 57](/learn/57-agent-ui-protocols-durable-execution)
+- [All lesson labs](/labs/lessons)

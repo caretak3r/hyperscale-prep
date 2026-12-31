@@ -1,0 +1,430 @@
+---
+title: "Lab 60 — Workflow builders: tenant queues, agent loops and budgets, and code-node isolation"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 60 — Workflow builders: tenant queues, agent loops and budgets, and code-node isolation
+
+Lesson: [Lesson 60 — Agent runtime infra: multi-agent orchestration & workflow builders as platform services — multi-tenant Dify, n8n, Langflow and Flowise, code-node and plugin supply-chain risk, secrets in workflows and blast-radius limits for agent swarms](/lessons/60-workflow-builders-multi-agent-orchestration) · Learn: [Learn 60](/learn/60-workflow-builders-multi-agent-orchestration) · Code: [labs/lessons/60-workflow-builders-multi-agent-orchestration](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/60-workflow-builders-multi-agent-orchestration) · About 60-90 minutes
+
+## Goal
+
+You'll simulate a shared worker queue for workflow executions and see how one tenant's burst delays quiet tenants. Then you'll detect loops and fan-out in multi-agent workflows and enforce budgets, and check code-node isolation.
+
+Lesson 60 covers multi-agent orchestration and workflow builders as platform services: multi-tenant builders, code-node and plugin supply-chain risk, secrets in workflows and blast-radius limits for agent swarms. Its failures include unknown outbound processes, unpatched RCEs, runaway loops and unauthenticated webhooks. This lab models fairness, budgets and isolation.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of queues, agent graphs and configuration checks. It does not run Dify, n8n, Langflow or Flowise, and it does not execute tenant code.
+
+```mermaid
+flowchart LR
+  T1["Tenant A burst"] --> Q["Worker queue"]
+  T2["Quiet tenants"] --> Q
+  Q --> F["Fair scheduling per tenant"]
+  F --> W["Workers"]
+  W --> C["Code-node runner: sandboxed"]
+  W --> B["Budgets: steps, fan-out, cost"]
+```
+
+## Concepts you'll use
+
+**Shared queues need fairness.** A tenant that submits a burst can fill a shared queue and delay everyone else.
+
+**Agent loops multiply cost.** Two agents calling each other, or unbounded fan-out, can run until a budget stops them.
+
+**Code nodes run tenant code.** Code nodes and plugins must run in an isolated runner, not in the builder process.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 60 — Agent runtime infra: multi-agent orchestration & workflow builders as platform services — multi-tenant Dify, n8n, Langflow and Flowise, code-node and plugin supply-chain risk, secrets in workflows and blast-radius limits for agent swarms](/lessons/60-workflow-builders-multi-agent-orchestration), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/60-workflow-builders-multi-agent-orchestration
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_queue (test_exercises.Todo1.test_queue) ... ERROR
+test_agents (test_exercises.Todo2.test_agents) ... ERROR
+test_isolation (test_exercises.Todo3.test_isolation) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_queue (test_exercises.Todo1.test_queue) ... ok
+test_agents (test_exercises.Todo2.test_agents) ... ok
+test_isolation (test_exercises.Todo3.test_isolation) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.001s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: 4 quiet tenants, 3 executions each, 4 workers, FIFO
+=============================================================
+tenant   p99 start wait
+-------  --------------
+quiet-0  8 s           
+quiet-1  8 s           
+quiet-2  8 s           
+quiet-3  8 s
+```
+
+## Step 3 — TODO 1: simulate a shared worker queue
+
+arrivals is a list of dicts with id, tenant, arrival (seconds) and duration (seconds), sorted by arrival. workers is the number of workers. With policy 'fifo', waiting executions start in arrival order. With policy 'fair', when a worker frees, pick the waiting execution whose tenant has the fewest running executions, ties by arrival order. Simulate in time order: when a worker is free at time t, start the next waiting execution that has arrived. Return dict with waits (dict id -> start - arrival), p99_wait_by_tenant (dict tenant -> nearest-rank p99 wait), quiet_p99 (max p99 wait among tenants other than the tenant with the most arrivals) and makespan.
+
+Edit `simulate_queue` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Use an event loop over completion times.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def _p99(values):
+    import math
+    if not values:
+        return 0
+    s = sorted(values)
+    return s[max(0, math.ceil(0.99 * len(s)) - 1)]
+
+
+def simulate_queue(arrivals, workers, policy="fifo"):
+    pending = sorted(arrivals, key=lambda a: a["arrival"])
+    waiting = []
+    running = []  # (finish, tenant)
+    free = workers
+    waits = {}
+    t = 0.0
+    idx = 0
+    started_count = 0
+    makespan = 0.0
+    while started_count < len(pending) or waiting or running:
+        # admit arrivals up to t
+        while idx < len(pending) and pending[idx]["arrival"] <= t:
+            waiting.append(pending[idx])
+            idx += 1
+        # finish running
+        still = []
+        for fin, ten in running:
+            if fin <= t:
+                free += 1
+            else:
+                still.append((fin, ten))
+        running = still
+        while free > 0 and waiting:
+            if policy == "fair":
+                counts = {}
+                for _, ten in running:
+                    counts[ten] = counts.get(ten, 0) + 1
+                waiting.sort(key=lambda a: (counts.get(a["tenant"], 0), a["arrival"]))
+            job = waiting.pop(0)
+            waits[job["id"]] = t - job["arrival"]
+            running.append((t + job["duration"], job["tenant"]))
+            free -= 1
+            started_count += 1
+        # advance time
+        nexts = []
+        if running:
+            nexts.append(min(f for f, _ in running))
+        if idx < len(pending):
+            nexts.append(pending[idx]["arrival"])
+        if not nexts:
+            break
+        nt = min(nexts)
+        if nt <= t and not running:
+            nt = t
+        makespan = max(makespan, max([f for f, _ in running] or [t]))
+        if nt <= t:
+            break
+        t = nt
+    by_tenant = {}
+    counts = {}
+    for a in pending:
+        counts[a["tenant"]] = counts.get(a["tenant"], 0) + 1
+        by_tenant.setdefault(a["tenant"], []).append(waits.get(a["id"], 0))
+    p99 = {k: _p99(v) for k, v in by_tenant.items()}
+    noisiest = max(counts, key=lambda k: (counts[k], k)) if counts else None
+    quiet = [v for k, v in p99.items() if k != noisiest]
+    return {"waits": waits, "p99_wait_by_tenant": p99, "quiet_p99": max(quiet) if quiet else 0, "makespan": makespan}
+```
+
+</details>
+
+## Step 4 — TODO 2: run a multi-agent workflow with budgets
+
+graph maps agent name -> list of agent names it calls. Starting from start, execute calls breadth-first. Each call to an agent counts as one step. Stop when budget_steps is reached, returning stopped 'step budget'. If any agent calls more than max_fanout agents, stop with 'fan-out limit' before executing its calls. If the queue empties, stopped is None. Detect a loop if an agent is visited more than once. Return dict with steps, stopped, loop (bool) and visited (sorted unique agents executed).
+
+Edit `run_agents` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Track visits.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def run_agents(graph, start, budget_steps, max_fanout):
+    from collections import deque
+    queue = deque([start])
+    steps = 0
+    visits = {}
+    stopped = None
+    loop = False
+    while queue:
+        if steps >= budget_steps:
+            stopped = "step budget"
+            break
+        agent = queue.popleft()
+        steps += 1
+        visits[agent] = visits.get(agent, 0) + 1
+        if visits[agent] > 1:
+            loop = True
+        calls = graph.get(agent, [])
+        if len(calls) > max_fanout:
+            stopped = "fan-out limit"
+            break
+        queue.extend(calls)
+    return {"steps": steps, "stopped": stopped, "loop": loop, "visited": sorted(visits)}
+```
+
+</details>
+
+## Step 5 — TODO 3: check code-node isolation and webhook auth
+
+workflows is a list of dicts with id, code_nodes (int), code_runner ('sandboxed', 'in-process' or None), webhook (bool), webhook_auth (bool), secrets_in_definition (bool). Return dict with findings (dict id -> sorted findings) and isolated_fraction (code nodes executing in the sandboxed runner / all code nodes, 1.0 if none). Findings: 'code node in builder process' if code_nodes > 0 and code_runner != 'sandboxed'; 'webhook without auth' if webhook and not webhook_auth; 'secrets in workflow definition' if secrets_in_definition.
+
+Edit `isolation_check` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Count code nodes.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def isolation_check(workflows):
+    findings = {}
+    total = sandboxed = 0
+    for w in workflows:
+        f = []
+        n = w.get("code_nodes", 0)
+        total += n
+        if n > 0 and w.get("code_runner") == "sandboxed":
+            sandboxed += n
+        if n > 0 and w.get("code_runner") != "sandboxed":
+            f.append("code node in builder process")
+        if w.get("webhook") and not w.get("webhook_auth"):
+            f.append("webhook without auth")
+        if w.get("secrets_in_definition"):
+            f.append("secrets in workflow definition")
+        if f:
+            findings[w["id"]] = sorted(f)
+    return {"findings": findings, "isolated_fraction": sandboxed / total if total else 1.0}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A compares FIFO and fair scheduling when one tenant bursts. Drill B runs linear, looping and fan-out agent workflows with budgets. Drill C checks code-node isolation, webhook auth and secrets.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: noisy tenant submits 40 executions at once
+===================================================
+policy  noisy tenant p99 wait  quiet tenants p99 wait  makespan
+------  ---------------------  ----------------------  --------
+fifo    45.0 s                 57.0 s                  65.0 s  
+fair    60.0 s                 17.0 s                  65.0 s  
+
+Drill B: multi-agent workflows with budgets
+===========================================
+workflow                       step budget  max fan-out  steps  stopped        loop
+-----------------------------  -----------  -----------  -----  -------------  ----
+linear pipeline                100          20           3      finished       no  
+linear pipeline                100          5            3      finished       no  
+two agents calling each other  100          20           100    step budget    yes 
+two agents calling each other  100          5            100    step budget    yes 
+unbounded fan-out              100          20           13     finished       no  
+unbounded fan-out              100          5            1      fan-out limit  no  
+
+Drill C: code nodes, webhooks and secrets
+=========================================
+workflow      code nodes  findings                      
+------------  ----------  ------------------------------
+wf-support    3           ok                            
+wf-finance    2           code node in builder process  
+wf-marketing  0           webhook without auth          
+wf-ops        1           secrets in workflow definition
+code-node isolation: 66.67% of code-node executions sandboxed (must be 100%)
+```
+
+Answer these in your notes:
+
+1. How long do quiet tenants wait under FIFO when the noisy tenant bursts?
+2. What stops the loop between two agents?
+3. Which workflows fail the isolation checks?
+
+## Step 7 — Security hardening
+
+The security scenario reviews code-node isolation, plugins, secrets, webhook auth and patching.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: workflow builders
+===========================
+control          configuration                                          verdict
+---------------  -----------------------------------------------------  -------
+code nodes       sandboxed runner, no host filesystem                   ok     
+code nodes       in-process execution in the builder                    REVIEW 
+plugins          pinned versions, reviewed, allow-listed                ok     
+secrets          credential store, not workflow definitions or exports  ok     
+webhooks         header, basic or JWT auth                              ok     
+builder version  patched against known RCEs                             ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports execution start latency per tenant, platform-caused failures and fairness for quiet tenants.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+execution start wait p99 by tenant (fair): noisy 60.0 s, quiet-0 17.0 s, quiet-1 12.0 s, quiet-2 17.0 s, quiet-3 17.0 s
+platform-caused execution failures: 60 of 20,000 (0.30%)
+per-tenant fairness: quiet tenant p99 start wait 17.0 s while noisy tenant bursts
+Example SLOs: p99 execution start under 10 s for quiet tenants; platform-caused failures under 0.5%; 100% code-node isolation.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-60" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: simulate a shared worker queue"}, {"id": "3", "label": "TODO 2: run a multi-agent workflow with budgets"}, {"id": "4", "label": "TODO 3: check code-node isolation and webhook auth"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why use fair scheduling per tenant?</summary>
+
+So one tenant's burst cannot fill the shared queue and delay quiet tenants.
+
+</details>
+
+<details>
+<summary>2. Why must code nodes run in a sandboxed runner?</summary>
+
+They execute tenant code, which could otherwise access the builder process, its secrets and the host.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 60 — Agent runtime infra: multi-agent orchestration & workflow builders as platform services — multi-tenant Dify, n8n, Langflow and Flowise, code-node and plugin supply-chain risk, secrets in workflows and blast-radius limits for agent swarms](/lessons/60-workflow-builders-multi-agent-orchestration)
+- [Learn 60](/learn/60-workflow-builders-multi-agent-orchestration)
+- [All lesson labs](/labs/lessons)
