@@ -1,0 +1,558 @@
+---
+title: "Lab 80 — RL post-training: rollout stragglers, partial rollouts, staleness and verifier sandboxes"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 80 — RL post-training: rollout stragglers, partial rollouts, staleness and verifier sandboxes
+
+Lesson: [Lesson 80](/lessons/80-post-training-rl-infrastructure-scale) · Learn: [Learn 80](/learn/80-post-training-rl-infrastructure-scale) · Code: [labs/lessons/80-post-training-rl-infrastructure-scale](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/80-post-training-rl-infrastructure-scale) · About 60-90 minutes
+
+## Goal
+
+You'll implement 5 small functions that capture the decisions in Lesson 80, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 80 covers Post-training and RL infrastructure at scale (GRPO, verifiable-rewards and agentic RL fleets): colocated sleep/wake vs disaggregated async topologies, online NCCL/NIXL weight sync, long-tail rollout stragglers and partial-rollout preemption, train/inference numerical mismatch and MoE routing replay, zero-trust verifier sandbox fleets, and RL platform SLIs/SLOs. This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: a simulation of rollout duration distributions and RL step timing. It does not train a model, run vLLM or SGLang rollouts, or move weights over NCCL or NIXL. Durations are sampled from a lognormal distribution. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+The verifier sandbox rules connect to the SQL verifier in [Lab 3](/labs/03-training-serving).
+
+```mermaid
+flowchart LR
+  L["Lesson 80"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 80](/lessons/80-post-training-rl-infrastructure-scale), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 80](/learn/80-post-training-rl-infrastructure-scale).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/80-post-training-rl-infrastructure-scale
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_empty (test_exercises.Todo1.test_empty) ... ERROR
+test_goodput (test_exercises.Todo1.test_goodput) ... ERROR
+test_partial (test_exercises.Todo2.test_partial) ... ERROR
+test_bad (test_exercises.Todo3.test_bad) ... ERROR
+test_staleness (test_exercises.Todo3.test_staleness) ... ERROR
+test_sync (test_exercises.Todo4.test_sync) ... ERROR
+test_zero (test_exercises.Todo4.test_zero) ... ERROR
+test_bad (test_exercises.Todo5.test_bad) ... ERROR
+test_good (test_exercises.Todo5.test_good) ... ERROR
+
+======================================================================
+ERROR: test_empty (test_exercises.Todo1.test_empty)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 15, in test_empty
+    impl.sync_goodput([])
+    ~~~~~~~~~~~~~~~~~^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 15, in sync_goodput
+    raise NotImplementedError("TODO 1: implement sync_goodput in exercises.py")
+NotImplementedError: TODO 1: implement sync_goodput in exercises.py
+
+======================================================================
+ERROR: test_goodput (test_exercises.Todo1.test_goodput)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 10, in test_goodput
+    self.assertAlmostEqual(impl.sync_goodput([1, 1, 2]), 4 / 6)
+                           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 15, in sync_goodput
+    raise NotImplementedError("TODO 1: implement sync_goodput in exercises.py")
+NotImplementedError: TODO 1: implement sync_goodput in exercises.py
+
+======================================================================
+ERROR: test_partial (test_exercises.Todo2.test_partial)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 23, in test_partial
+    self.assertAlmostEqual(impl.partial_rollout_goodput(ds, 50), expect)
+                           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 26, in partial_rollout_goodput
+    raise NotImplementedError("TODO 2: implement partial_rollout_goodput in exercises.py")
+NotImplementedError: TODO 2: implement partial_rollout_goodput in exercises.py
+
+======================================================================
+ERROR: test_bad (test_exercises.Todo3.test_bad)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 34, in test_bad
+    impl.staleness_ok(5, 4, 2)
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 34, in staleness_ok
+    raise NotImplementedError("TODO 3: implement staleness_ok in exercises.py")
+NotImplementedError: TODO 3: implement staleness_ok in exercises.py
+
+======================================================================
+ERROR: test_staleness (test_exercises.Todo3.test_staleness)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 29, in test_staleness
+    self.assertTrue(impl.staleness_ok(10, 12, 2))
+                    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 34, in staleness_ok
+    raise NotImplementedError("TODO 3: implement staleness_ok in exercises.py")
+NotImplementedError: TODO 3: implement staleness_ok in exercises.py
+
+======================================================================
+ERROR: test_sync (test_exercises.Todo4.test_sync)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 39, in test_sync
+    self.assertAlmostEqual(impl.weight_sync_seconds(671, 300), 671 / 300)
+                           ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 39, in weight_sync_seconds
+    raise NotImplementedError("TODO 4: implement weight_sync_seconds in exercises.py")
+NotImplementedError: TODO 4: implement weight_sync_seconds in exercises.py
+
+======================================================================
+ERROR: test_zero (test_exercises.Todo4.test_zero)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 43, in test_zero
+    impl.weight_sync_seconds(10, 0)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 39, in weight_sync_seconds
+    raise NotImplementedError("TODO 4: implement weight_sync_seconds in exercises.py")
+NotImplementedError: TODO 4: implement weight_sync_seconds in exercises.py
+
+======================================================================
+ERROR: test_bad (test_exercises.Todo5.test_bad)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 56, in test_bad
+    self.assertEqual(impl.sandbox_violations(bad), ["egress", "node-pool", "runtime", "secret-env", "tests-writable"])
+                     ~~~~~~~~~~~~~~~~~~~~~~~^^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 57, in sandbox_violations
+    raise NotImplementedError("TODO 5: implement sandbox_violations in exercises.py")
+NotImplementedError: TODO 5: implement sandbox_violations in exercises.py
+
+======================================================================
+ERROR: test_good (test_exercises.Todo5.test_good)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/test_exercises.py", line 51, in test_good
+    self.assertEqual(impl.sandbox_violations(self.good), [])
+                     ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/workspace/hle4/labs3/80-post-training-rl-infrastructure-scale/exercises.py", line 57, in sandbox_violations
+    raise NotImplementedError("TODO 5: implement sandbox_violations in exercises.py")
+NotImplementedError: TODO 5: implement sandbox_violations in exercises.py
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.002s
+
+FAILED (errors=9)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_empty (test_exercises.Todo1.test_empty) ... ok
+test_goodput (test_exercises.Todo1.test_goodput) ... ok
+test_partial (test_exercises.Todo2.test_partial) ... ok
+test_bad (test_exercises.Todo3.test_bad) ... ok
+test_staleness (test_exercises.Todo3.test_staleness) ... ok
+test_sync (test_exercises.Todo4.test_sync) ... ok
+test_zero (test_exercises.Todo4.test_zero) ... ok
+test_bad (test_exercises.Todo5.test_bad) ... ok
+test_good (test_exercises.Todo5.test_good) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: one synchronous step of 4,096 rollouts (simulated)
+============================================================
+rollouts  p50 s  p95 s  p99 s  max s  p99/p50  sync goodput
+--------  -----  -----  -----  -----  -------  ------------
+4096      39.2   123.3  194.6  868.1  4.97     5.9%        
+
+The step waits for the longest rollout. The lesson's example: 310.1 s step vs 69.1 s ideal, 22.3% goodput.
+A p99/p50 ratio above 3x signals a synchronous straggler bubble.
+```
+
+## Step 3 — TODO 1: `sync_goodput`
+
+Effective GPU goodput of one synchronous RL step.
+
+durations: rollout durations in seconds for one step. The step ends when the
+longest rollout finishes, so goodput = sum(durations) / (len(durations) * max(durations)).
+Raise ValueError if durations is empty.
+
+Edit `sync_goodput` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `sync_goodput` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def sync_goodput(durations):
+    if not durations:
+        raise ValueError("no durations")
+    return sum(durations) / (len(durations) * max(durations))
+```
+
+</details>
+
+## Step 4 — TODO 2: `partial_rollout_goodput`
+
+Goodput when rollouts are preempted at a percentile of their durations.
+
+Compute the cut time as the nearest-rank percentile of durations (see
+labkit.percentile). Every rollout longer than the cut is stopped at the cut
+and resumed in the next step, so its time in this step is the cut.
+Return sum(min(d, cut)) / (len(durations) * cut).
+
+Edit `partial_rollout_goodput` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `partial_rollout_goodput` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def partial_rollout_goodput(durations, cut_percentile):
+    if not durations:
+        raise ValueError("no durations")
+    cut = labkit.percentile(durations, cut_percentile)
+    return sum(min(d, cut) for d in durations) / (len(durations) * cut)
+```
+
+</details>
+
+## Step 5 — TODO 3: `staleness_ok`
+
+True if consumed_step - generated_step &lt;= max_staleness.
+
+Raise ValueError if consumed_step &lt; generated_step.
+
+Edit `staleness_ok` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `staleness_ok` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def staleness_ok(generated_step, consumed_step, max_staleness):
+    if consumed_step < generated_step:
+        raise ValueError("consumed before generated")
+    return consumed_step - generated_step <= max_staleness
+```
+
+</details>
+
+## Step 6 — TODO 4: `weight_sync_seconds`
+
+Seconds to move size_gb at bandwidth_gbps (GB/s). Raise ValueError if bandwidth &lt;= 0.
+
+Edit `weight_sync_seconds` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `weight_sync_seconds` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def weight_sync_seconds(size_gb, bandwidth_gbps):
+    if bandwidth_gbps <= 0:
+        raise ValueError("bandwidth must be positive")
+    return size_gb / bandwidth_gbps
+```
+
+</details>
+
+## Step 7 — TODO 5: `sandbox_violations`
+
+Return a sorted list of hardening violations for a verifier sandbox pod spec.
+
+pod keys: runtime_class, egress (list), read_only_root, automount_sa_token,
+node_pool, bucket_iam, tests_mount_read_only, env (list of env var names).
+Rules:
+  runtime_class must be one of gvisor, kata, firecracker -> "runtime"
+  egress must be empty                                  -> "egress"
+  read_only_root must be True                           -> "rootfs"
+  automount_sa_token must be False                      -> "sa-token"
+  node_pool must be "cpu-sandbox"                       -> "node-pool"
+  bucket_iam must be "none"                             -> "bucket-iam"
+  tests_mount_read_only must be True                    -> "tests-writable"
+  env must not contain names ending in KEY, TOKEN, SECRET or ANSWER -> "secret-env"
+
+Edit `sandbox_violations` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo5` tests should pass.
+
+<details>
+<summary>Hint for TODO 5</summary>
+
+Re-read the docstring of `sandbox_violations` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 5</summary>
+
+```python
+def sandbox_violations(pod):
+    v = []
+    if pod.get("runtime_class") not in ("gvisor", "kata", "firecracker"):
+        v.append("runtime")
+    if pod.get("egress"):
+        v.append("egress")
+    if pod.get("read_only_root") is not True:
+        v.append("rootfs")
+    if pod.get("automount_sa_token") is not False:
+        v.append("sa-token")
+    if pod.get("node_pool") != "cpu-sandbox":
+        v.append("node-pool")
+    if pod.get("bucket_iam") != "none":
+        v.append("bucket-iam")
+    if pod.get("tests_mount_read_only") is not True:
+        v.append("tests-writable")
+    for name in pod.get("env", []):
+        if name.upper().endswith(("KEY", "TOKEN", "SECRET", "ANSWER")):
+            v.append("secret-env")
+            break
+    return sorted(v)
+```
+
+</details>
+
+## Step 8 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: partial-rollout preemption at different percentiles
+============================================================
+policy              step length s  goodput
+------------------  -------------  -------
+none (synchronous)  868.1          5.9%   
+cut at p99          194.6          25.7%  
+cut at p95          123.3          39.1%  
+cut at p90          98.8           47.0%  
+cut at p80          72.4           58.9%  
+Cutting earlier raises goodput, but more rollouts are paused and resumed later.
+
+Drill B: policy staleness of consumed trajectories
+==================================================
+max staleness (steps)  too stale  share
+---------------------  ---------  -----
+1                      385        19.2%
+2                      162        8.1% 
+4                      27         1.4% 
+Async rollouts trade the straggler wall for staleness; the lesson keeps it at 1-2 steps.
+
+Drill C: weight sync over RDMA vs reloading from object storage
+===============================================================
+model         GB   RDMA s (300 GB/s assumed)  S3 s (4 GB/s)
+------------  ---  -------------------------  -------------
+70B FP8       70   0.23                       17.5         
+671B MoE FP8  671  2.24                       167.8        
+Bandwidths are assumptions chosen to match the lesson's order of magnitude; measure your own fabric.
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 9 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: verifier sandbox checks
+=================================
+pod              violations      admission
+---------------  --------------  ---------
+hardened         -               admit    
+default-runtime  runtime         reject   
+open-egress      egress          reject   
+gpu-node         node-pool       reject   
+writable-tests   tests-writable  reject   
+leaky-env        secret-env      reject   
+bucket-reader    bucket-iam      reject   
+sa-token         sa-token        reject   
+
+Generated code is hostile multi-tenant code execution. Grade outputs in a separate trusted
+grader outside the sandbox, and sign reward responses.
+```
+
+Compare this with the Security & hardening section of [Lesson 80](/lessons/80-post-training-rl-infrastructure-scale).
+
+## Step 10 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: per-step SLIs (simulated)
+==============================
+step  stuck fraction  p99/p50  sync goodput  p95-cut goodput  straggler alert
+----  --------------  -------  ------------  ---------------  ---------------
+0     0               5.13     9.4%          38.8%            page           
+1     0.002           5.52     6.1%          37.9%            page           
+2     0.01            7.75     6.4%          36.2%            page           
+3     0.03            20.06    8.1%          32.3%            page           
+
+Platform SLOs cover step completion, weight-sync latency, rollout goodput, staleness and
+verifier availability, never reward curves.
+```
+
+Compare this with the SRE focus section of [Lesson 80](/lessons/80-post-training-rl-infrastructure-scale).
+
+## Step 11 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-80" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Effective GPU goodput of one synchronous RL step"}, {"id": "3", "label": "TODO 2: Goodput when rollouts are preempted at a percentile of their durations"}, {"id": "4", "label": "TODO 3: True if consumed_step - generated_step <= max_staleness"}, {"id": "5", "label": "TODO 4: Seconds to move size_gb at bandwidth_gbps (GB/s). Raise ValueError if bandwidth <= 0"}, {"id": "6", "label": "TODO 5: Return a sorted list of hardening violations for a verifier sandbox pod spec"}, {"id": "7", "label": "Ran the failure drill and explained what happened"}, {"id": "8", "label": "Completed the security-hardening step"}, {"id": "9", "label": "Recorded the SRE/SLI check"}, {"id": "10", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not train a model, run vLLM or SGLang rollouts, or move weights over NCCL or NIXL. Durations are sampled from a lognormal distribution.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 80](/lessons/80-post-training-rl-infrastructure-scale)
+- [Learn 80](/learn/80-post-training-rl-infrastructure-scale)
+- [All lesson labs](/labs/lessons)

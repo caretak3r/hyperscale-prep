@@ -1,0 +1,549 @@
+---
+title: "Lab 79 — Diffusion serving: queue-depth SLOs, backlog autoscaling, batching and download checks"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 79 — Diffusion serving: queue-depth SLOs, backlog autoscaling, batching and download checks
+
+Lesson: [Lesson 79](/lessons/79-image-video-diffusion-serving-platform) · Learn: [Learn 79](/learn/79-image-video-diffusion-serving-platform) · Code: [labs/lessons/79-image-video-diffusion-serving-platform](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/79-image-video-diffusion-serving-platform) · About 60-90 minutes
+
+## Goal
+
+You'll implement 5 small functions that capture the decisions in Lesson 79, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 79 covers Image and video generation (diffusion) serving as a platform product: step scheduling and batching vs autoregressive serving, async job APIs and queue-depth SLOs, GPU memory and sequence-parallel inference for long video, step caching and distillation as cost knobs, per-resolution capacity math, and output provenance and abuse controls (C2PA, watermarking, NCII/CSAM classifiers). This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: a discrete-event simulation of image and video generation job queues, written in Python. It does not run a diffusion model, load a GPU, or measure real denoising step times. Service times are assumptions chosen so the queueing effects are visible. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+```mermaid
+flowchart LR
+  L["Lesson 79"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 79](/lessons/79-image-video-diffusion-serving-platform), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 79](/learn/79-image-video-diffusion-serving-platform).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/79-image-video-diffusion-serving-platform
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_empty (test_exercises.Todo1.test_empty) ... ERROR
+test_ratio (test_exercises.Todo1.test_ratio) ... ERROR
+test_backlog (test_exercises.Todo2.test_backlog) ... ERROR
+test_bad_target (test_exercises.Todo3.test_bad_target) ... ERROR
+test_desired (test_exercises.Todo3.test_desired) ... ERROR
+test_compatible (test_exercises.Todo4.test_compatible) ... ERROR
+test_blocked_and_missing (test_exercises.Todo5.test_blocked_and_missing) ... ERROR
+test_expired (test_exercises.Todo5.test_expired) ... ERROR
+test_other_tenant (test_exercises.Todo5.test_other_tenant) ... ERROR
+test_owner_ok (test_exercises.Todo5.test_owner_ok) ... ERROR
+
+======================================================================
+ERROR: test_empty (test_exercises.Todo1.test_empty)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 14, in test_empty
+    impl.queue_wait_slo_ratio([], 120)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 10, in queue_wait_slo_ratio
+    raise NotImplementedError("TODO 1: implement queue_wait_slo_ratio in exercises.py")
+NotImplementedError: TODO 1: implement queue_wait_slo_ratio in exercises.py
+
+======================================================================
+ERROR: test_ratio (test_exercises.Todo1.test_ratio)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 10, in test_ratio
+    self.assertAlmostEqual(impl.queue_wait_slo_ratio([10, 120, 121, 5], 120), 0.75)
+                           ~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 10, in queue_wait_slo_ratio
+    raise NotImplementedError("TODO 1: implement queue_wait_slo_ratio in exercises.py")
+NotImplementedError: TODO 1: implement queue_wait_slo_ratio in exercises.py
+
+======================================================================
+ERROR: test_backlog (test_exercises.Todo2.test_backlog)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 19, in test_backlog
+    self.assertEqual(impl.backlog_node_seconds(4, 155), 620)
+                     ~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 15, in backlog_node_seconds
+    raise NotImplementedError("TODO 2: implement backlog_node_seconds in exercises.py")
+NotImplementedError: TODO 2: implement backlog_node_seconds in exercises.py
+
+======================================================================
+ERROR: test_bad_target (test_exercises.Todo3.test_bad_target)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 29, in test_bad_target
+    impl.desired_nodes(1, 1, 155, 0)
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 23, in desired_nodes
+    raise NotImplementedError("TODO 3: implement desired_nodes in exercises.py")
+NotImplementedError: TODO 3: implement desired_nodes in exercises.py
+
+======================================================================
+ERROR: test_desired (test_exercises.Todo3.test_desired)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 24, in test_desired
+    self.assertEqual(impl.desired_nodes(10, 30, 155, 300), 36)
+                     ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 23, in desired_nodes
+    raise NotImplementedError("TODO 3: implement desired_nodes in exercises.py")
+NotImplementedError: TODO 3: implement desired_nodes in exercises.py
+
+======================================================================
+ERROR: test_compatible (test_exercises.Todo4.test_compatible)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 35, in test_compatible
+    self.assertTrue(impl.compatible(a, dict(a)))
+                    ~~~~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 28, in compatible
+    raise NotImplementedError("TODO 4: implement compatible in exercises.py")
+NotImplementedError: TODO 4: implement compatible in exercises.py
+
+======================================================================
+ERROR: test_blocked_and_missing (test_exercises.Todo5.test_blocked_and_missing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 53, in test_blocked_and_missing
+    self.assertEqual(impl.authorize_download(dict(self.job, safety="blocked"), "tenant-a", 1000), "denied")
+                     ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 39, in authorize_download
+    raise NotImplementedError("TODO 5: implement authorize_download in exercises.py")
+NotImplementedError: TODO 5: implement authorize_download in exercises.py
+
+======================================================================
+ERROR: test_expired (test_exercises.Todo5.test_expired)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 50, in test_expired
+    self.assertEqual(impl.authorize_download(self.job, "tenant-a", 2000), "denied")
+                     ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 39, in authorize_download
+    raise NotImplementedError("TODO 5: implement authorize_download in exercises.py")
+NotImplementedError: TODO 5: implement authorize_download in exercises.py
+
+======================================================================
+ERROR: test_other_tenant (test_exercises.Todo5.test_other_tenant)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 47, in test_other_tenant
+    self.assertEqual(impl.authorize_download(self.job, "tenant-b", 1000), "denied")
+                     ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 39, in authorize_download
+    raise NotImplementedError("TODO 5: implement authorize_download in exercises.py")
+NotImplementedError: TODO 5: implement authorize_download in exercises.py
+
+======================================================================
+ERROR: test_owner_ok (test_exercises.Todo5.test_owner_ok)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/test_exercises.py", line 44, in test_owner_ok
+    self.assertEqual(impl.authorize_download(self.job, "tenant-a", 1000), "ok")
+                     ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/79-image-video-diffusion-serving-platform/exercises.py", line 39, in authorize_download
+    raise NotImplementedError("TODO 5: implement authorize_download in exercises.py")
+NotImplementedError: TODO 5: implement authorize_download in exercises.py
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.002s
+
+FAILED (errors=10)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_empty (test_exercises.Todo1.test_empty) ... ok
+test_ratio (test_exercises.Todo1.test_ratio) ... ok
+test_backlog (test_exercises.Todo2.test_backlog) ... ok
+test_bad_target (test_exercises.Todo3.test_bad_target) ... ok
+test_desired (test_exercises.Todo3.test_desired) ... ok
+test_compatible (test_exercises.Todo4.test_compatible) ... ok
+test_blocked_and_missing (test_exercises.Todo5.test_blocked_and_missing) ... ok
+test_expired (test_exercises.Todo5.test_expired) ... ok
+test_other_tenant (test_exercises.Todo5.test_other_tenant) ... ok
+test_owner_ok (test_exercises.Todo5.test_owner_ok) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: one hour of video jobs (simulated)
+============================================
+nodes  720p jobs  720p p50 wait s  720p p95 wait s  480p p95 wait s
+-----  ---------  ---------------  ---------------  ---------------
+24     493        119.5            252.1            38.3           
+28     493        0                57.4             12.6           
+32     493        0                14.1             5.5            
+
+Same arrival rate, more nodes: queue wait falls sharply once the fleet has spare capacity.
+The lesson's own simulation saw p95 wait 88 s on 8 nodes and 11 s on 32 nodes at 80% utilization.
+```
+
+## Step 3 — TODO 1: `queue_wait_slo_ratio`
+
+Return the fraction of jobs whose queue wait was &lt;= threshold_s.
+
+waits: list of queue-wait seconds for jobs of one class.
+Raise ValueError if waits is empty.
+
+Edit `queue_wait_slo_ratio` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `queue_wait_slo_ratio` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def queue_wait_slo_ratio(waits, threshold_s):
+    if not waits:
+        raise ValueError("no waits")
+    return sum(1 for w in waits if w <= threshold_s) / len(waits)
+```
+
+</details>
+
+## Step 4 — TODO 2: `backlog_node_seconds`
+
+Return the backlog in node-seconds: queued jobs times service time per job.
+
+Edit `backlog_node_seconds` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `backlog_node_seconds` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def backlog_node_seconds(queued_jobs, service_s):
+    return queued_jobs * service_s
+```
+
+</details>
+
+## Step 5 — TODO 3: `desired_nodes`
+
+Nodes needed = ceil(backlog / target_wait_s) + running jobs.
+
+Use math.ceil. Raise ValueError if target_wait_s &lt;= 0.
+
+Edit `desired_nodes` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `desired_nodes` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def desired_nodes(queued_jobs, running_jobs, service_s, target_wait_s):
+    if target_wait_s <= 0:
+        raise ValueError("target_wait_s must be positive")
+    return math.ceil(backlog_node_seconds(queued_jobs, service_s) / target_wait_s) + running_jobs
+```
+
+</details>
+
+## Step 6 — TODO 4: `compatible`
+
+Two image requests may share a batch only if width, height and lora all match.
+
+Edit `compatible` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `compatible` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def compatible(a, b):
+    return (a["width"], a["height"], a.get("lora")) == (b["width"], b["height"], b.get("lora"))
+```
+
+</details>
+
+## Step 7 — TODO 5: `authorize_download`
+
+Owner-checked download.
+
+job is a dict with keys owner, expires_at, safety ("passed", "blocked", "pending").
+Return "ok" only if requester == job["owner"], now &lt; job["expires_at"], and
+job["safety"] == "passed". Otherwise return "denied". Fail closed: a missing
+safety field counts as not passed.
+
+Edit `authorize_download` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo5` tests should pass.
+
+<details>
+<summary>Hint for TODO 5</summary>
+
+Re-read the docstring of `authorize_download` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 5</summary>
+
+```python
+def authorize_download(job, requester, now):
+    if requester != job.get("owner"):
+        return "denied"
+    if now >= job.get("expires_at", 0):
+        return "denied"
+    if job.get("safety") != "passed":
+        return "denied"
+    return "ok"
+```
+
+</details>
+
+## Step 8 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: 2x burst for 15 minutes on 32 nodes
+============================================
+arrival window  720p jobs  p95 wait s  max wait s
+--------------  ---------  ----------  ----------
+0-15 min        140        2.6         27.7      
+15-30 min       103        14.9        22.3      
+30-45 min       246        644         660.6     
+45-60 min       117        701.9       726.7     
+60-75 min       119        426.7       459       
+75-90 min       109        223         229.8     
+90-105 min      115        28.2        54.5      
+105-120 min     114        23.5        34.2      
+The burst starts at minute 30. Waits keep growing after it ends, until the backlog drains.
+
+Drill B: images and video in one shared FIFO vs separate queues
+===============================================================
+setup                                         image p95 wait s  720p p95 wait s
+--------------------------------------------  ----------------  ---------------
+one shared FIFO                               38.7              39.4           
+separate queues, images served first          14.6              44.4           
+separate pools (4 nodes reserved for images)  1.6               79.8           
+In a shared FIFO an image can wait behind a 155 s clip. Serving the image queue first helps
+images but pushes video waits up; reserving nodes per class isolates the classes.
+
+Drill C: image batching with fixed shapes vs free-form resolutions
+==================================================================
+setup                                 image p50 wait s  image p95 wait s
+------------------------------------  ----------------  ----------------
+no batching                           2391              4517            
+batching, fixed 1024x1024             303.5             548.1           
+batching, free-form shapes and LoRAs  393               704             
+Batching only helps when requests share a shape and LoRA, so the compatibility key matches.
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 9 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: tenant-a asks to download each job at t=1000
+======================================================
+job    owner     expires_at  safety     decision
+-----  --------  ----------  ---------  --------
+job-a  tenant-a  2000        passed     ok      
+job-b  tenant-b  2000        passed     denied  
+job-c  tenant-a  2000        blocked    denied  
+job-d  tenant-a  500         passed     denied  
+job-e  tenant-a  2000        (missing)  denied  
+
+Only job-a is allowed. If the engine's /v1/videos list endpoint were exposed, every job
+would be visible to any tenant, because the engine store has no owner field.
+```
+
+Compare this with the Security & hardening section of [Lesson 79](/lessons/79-image-video-diffusion-serving-platform).
+
+## Step 10 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: share of 720p jobs that started within 120 s (simulated)
+=============================================================
+nodes  within 120 s
+-----  ------------
+24     50.3%       
+28     100.0%      
+32     100.0%      
+
+Backlog autoscaling: desired = ceil(queued x 155 s / 300 s) + running
+=====================================================================
+queued  running  backlog node-min  desired nodes
+------  -------  ----------------  -------------
+0       20       0                 20           
+10      30       25.8              36           
+40      32       103.3             53           
+120     32       310               94           
+
+Scale on backlog in node-seconds, not GPU utilization: one video job pins a node at 100%.
+```
+
+Compare this with the SRE focus section of [Lesson 79](/lessons/79-image-video-diffusion-serving-platform).
+
+## Step 11 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-79" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Return the fraction of jobs whose queue wait was <= threshold_s"}, {"id": "3", "label": "TODO 2: Return the backlog in node-seconds: queued jobs times service time per job"}, {"id": "4", "label": "TODO 3: Nodes needed = ceil(backlog / target_wait_s) + running jobs"}, {"id": "5", "label": "TODO 4: Two image requests may share a batch only if width, height and lora all match"}, {"id": "6", "label": "TODO 5: Owner-checked download"}, {"id": "7", "label": "Ran the failure drill and explained what happened"}, {"id": "8", "label": "Completed the security-hardening step"}, {"id": "9", "label": "Recorded the SRE/SLI check"}, {"id": "10", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not run a diffusion model, load a GPU, or measure real denoising step times. Service times are assumptions chosen so the queueing effects are visible.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 79](/lessons/79-image-video-diffusion-serving-platform)
+- [Learn 79](/learn/79-image-video-diffusion-serving-platform)
+- [All lesson labs](/labs/lessons)
