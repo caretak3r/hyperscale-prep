@@ -1,0 +1,366 @@
+---
+title: "Lab 32 — Offline and online eval consistency: judge agreement, drift and cache keys"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 32 — Offline and online eval consistency: judge agreement, drift and cache keys
+
+Lesson: [Lesson 32 — AI/ML platform: offline/online eval consistency & LLM-as-judge at fleet scale](/lessons/32-offline-online-eval-consistency-llm-judge) · Learn: [Learn 32](/learn/32-offline-online-eval-consistency-llm-judge) · Code: [labs/lessons/32-offline-online-eval-consistency-llm-judge](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/32-offline-online-eval-consistency-llm-judge) · About 60-90 minutes
+
+## Goal
+
+You'll measure agreement between judges with Cohen's kappa, compare offline suite scores with online sampled scores, and see how judge versions, rubrics and cache keys cause offline and online results to disagree.
+
+Lesson 32 covers offline and online eval consistency and LLM-as-judge at fleet scale. Its failures include offline gains that don't show online, different judge digests or rubrics between offline and online, and judge drift from unpinned judge versions. This lab builds agreement and consistency checks.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** with synthetic labels and scores. It does not call a real LLM judge or sample production traffic. You can reuse the kappa and consistency functions on real judge outputs.
+
+```mermaid
+flowchart LR
+  O["Offline suite"] --> J1["Judge: digest, rubric, template"]
+  P["Online sampled traffic"] --> J2["Judge: same manifest"]
+  J1 --> C["Compare offline vs online"]
+  J2 --> C
+  H["Human labels"] --> K["Agreement: Cohen kappa"]
+  J1 --> K
+```
+
+## Concepts you'll use
+
+**Agreement beyond chance.** Two judges can agree often by chance when most answers are good. Cohen's kappa corrects for chance agreement.
+
+**Offline and online must use the same setup.** Different judge digests, rubrics, chat templates or serving stacks make offline and online scores incomparable.
+
+**Judge caches need complete keys.** A cache keyed without the prompt, rubric or judge digest can return scores computed for a different setup.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 32 — AI/ML platform: offline/online eval consistency & LLM-as-judge at fleet scale](/lessons/32-offline-online-eval-consistency-llm-judge), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/32-offline-online-eval-consistency-llm-judge
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_kappa (test_exercises.Todo1.test_kappa) ... ERROR
+test_status (test_exercises.Todo2.test_status) ... ERROR
+test_cache (test_exercises.Todo3.test_cache) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_kappa (test_exercises.Todo1.test_kappa) ... ok
+test_status (test_exercises.Todo2.test_status) ... ok
+test_cache (test_exercises.Todo3.test_cache) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: judge versus human labels on 400 items
+================================================
+judge accuracy  raw agreement  Cohen kappa
+--------------  -------------  -----------
+0.95            94.75%         0.7964     
+0.85            84.50%         0.4781     
+0.7             69.75%         0.1648     
+Raw agreement looks high because most answers are good; kappa subtracts chance agreement.
+
+Offline versus online scores
+============================
+release  offline  online  gap    status    
+-------  -------  ------  -----  ----------
+v1       0.8      0.79    -0.01  consistent
+v2       0.82     0.81    -0.01  consistent
+```
+
+## Step 3 — TODO 1: compute Cohen's kappa
+
+a and b are lists of labels from two raters for the same items. Observed agreement po = share of items where a_i == b_i. Expected agreement pe = sum over labels of (share of a with label) * (share of b with label). Return (po - pe) / (1 - pe), or 1.0 if pe == 1.
+
+Edit `cohen_kappa` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Collect the set of labels.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def cohen_kappa(a, b):
+    n = len(a)
+    if n == 0:
+        return 0.0
+    po = sum(1 for x, y in zip(a, b) if x == y) / n
+    labels = set(a) | set(b)
+    pe = sum((a.count(l) / n) * (b.count(l) / n) for l in labels)
+    if pe == 1:
+        return 1.0
+    return (po - pe) / (1 - pe)
+```
+
+</details>
+
+## Step 4 — TODO 2: compare offline and online scores
+
+offline and online are dicts release -> score. For releases in both, compute gap = online - offline. Return a dict release -> dict with offline, online, gap and status: consistent if abs(gap) &lt;= tolerance, offline_optimistic if gap &lt; -tolerance, online_better otherwise. Releases missing from either side get status missing.
+
+Edit `consistency` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Union of keys.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def consistency(offline, online, tolerance=0.03):
+    out = {}
+    for r in sorted(set(offline) | set(online)):
+        if r not in offline or r not in online:
+            out[r] = {"offline": offline.get(r), "online": online.get(r), "gap": None, "status": "missing"}
+            continue
+        gap = online[r] - offline[r]
+        if abs(gap) <= tolerance:
+            status = "consistent"
+        elif gap < 0:
+            status = "offline_optimistic"
+        else:
+            status = "online_better"
+        out[r] = {"offline": offline[r], "online": online[r], "gap": gap, "status": status}
+    return out
+```
+
+</details>
+
+## Step 5 — TODO 3: look up judge scores with a complete cache key
+
+cache is a dict mapping key tuples to scores. request is a dict. If any field in required is missing from request, return a dict with hit False and reason missing_key_field. Otherwise build the key tuple from required fields in order; return hit True and score if present, else hit False and reason miss.
+
+Edit `cache_lookup` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Check missing fields first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def cache_lookup(cache, request, required=("prompt_digest", "candidate", "judge_digest", "rubric")):
+    if any(k not in request or request[k] is None for k in required):
+        return {"hit": False, "reason": "missing_key_field"}
+    key = tuple(request[k] for k in required)
+    if key in cache:
+        return {"hit": True, "score": cache[key]}
+    return {"hit": False, "reason": "miss"}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A shows a release that improved offline but dropped online. Drill B tracks judge kappa over weeks when the judge changes silently. Drill C compares a complete cache key with one missing the prompt digest.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: offline gain that does not show online
+===============================================
+release  offline  online  gap    status            
+-------  -------  ------  -----  ------------------
+v3       0.81     0.8     -0.01  consistent        
+v4       0.85     0.78    -0.07  offline_optimistic
+v5       0.84     0.86    0.02   consistent        
+v4 improved offline by 4 points but dropped online: check distribution shift and whether the served artifact matches.
+
+Drill B: judge provider updates silently
+========================================
+week  kappa vs human sample  status
+----  ---------------------  ------
+1     0.7967                 ok    
+2     0.6938                 ok    
+3     0.4445                 DRIFT 
+4     0.2839                 DRIFT 
+Pin the judge by digest and track kappa against a fixed human-labeled sample.
+
+Drill C: judge cache without the prompt digest
+==============================================
+complete key, new prompt: {'hit': False, 'reason': 'miss'}
+key without prompt digest: {'hit': True, 'score': 0.88}
+missing field with complete key requirement: {'hit': False, 'reason': 'missing_key_field'}
+A loose key returns the score computed for the old prompt.
+```
+
+Answer these in your notes:
+
+1. Why can raw agreement overstate judge quality?
+2. What are two reasons offline and online scores diverge?
+3. Why must the prompt digest be part of the judge cache key?
+
+## Step 7 — Security hardening
+
+The security scenario reviews redaction of online samples, judge pinning, treating candidate output as data, and tenant-scoped caches.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: LLM-as-judge
+======================
+control         configuration                                      verdict
+--------------  -------------------------------------------------  -------
+online samples  PII redacted before judging, access logged         ok     
+online samples  raw prompts with user data sent to external judge  REVIEW 
+judge model     digest pinned                                      ok     
+judge model     floating provider tag                              REVIEW 
+judge prompt    candidate output delimited and treated as data     ok     
+judge cache     scoped per tenant                                  ok     
+
+Candidate outputs can contain instructions aimed at the judge; keep them as quoted data.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports the offline/online gap, judge kappa, and judge service availability and queue time.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+release  offline/online gap
+-------  ------------------
+v3       0.01              
+v4       0.07              
+judge kappa vs human sample: 0.71
+judge service availability: 99.95%; judge queue p95: 1.8 s
+Example SLOs: offline/online gap within 3 points; judge kappa at least 0.6; judge service availability 99.9%.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-32" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute Cohen's kappa"}, {"id": "3", "label": "TODO 2: compare offline and online scores"}, {"id": "4", "label": "TODO 3: look up judge scores with a complete cache key"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What does Cohen's kappa measure?</summary>
+
+Agreement between raters corrected for agreement expected by chance.
+
+</details>
+
+<details>
+<summary>2. How do you detect judge drift?</summary>
+
+Periodically score a fixed human-labeled sample and alert when kappa drops.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 32 — AI/ML platform: offline/online eval consistency & LLM-as-judge at fleet scale](/lessons/32-offline-online-eval-consistency-llm-judge)
+- [Learn 32](/learn/32-offline-online-eval-consistency-llm-judge)
+- [All lesson labs](/labs/lessons)

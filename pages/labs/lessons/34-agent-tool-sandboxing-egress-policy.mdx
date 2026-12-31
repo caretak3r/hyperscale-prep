@@ -1,0 +1,397 @@
+---
+title: "Lab 34 — Agent tool sandboxing: egress policy, metadata protection and idempotent side effects"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 34 — Agent tool sandboxing: egress policy, metadata protection and idempotent side effects
+
+Lesson: [Lesson 34 — AI/ML platform: agent/tool sandboxing, side-effect controls & egress policy at fleet scale](/lessons/34-agent-tool-sandboxing-egress-policy) · Learn: [Learn 34](/learn/34-agent-tool-sandboxing-egress-policy) · Code: [labs/lessons/34-agent-tool-sandboxing-egress-policy](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/34-agent-tool-sandboxing-egress-policy) · About 60-90 minutes
+
+## Goal
+
+You'll write an egress policy evaluator for agent sandboxes, audit sandbox specs for credential exposure, and make side-effecting tool calls idempotent. Then you'll see how DNS exfiltration, metadata access and retried refunds slip through weak controls.
+
+Lesson 34 covers agent and tool sandboxing, side-effect controls and egress policy at fleet scale. Its failures include public internet egress by default, DNS exfiltration, metadata credentials reachable from sandboxes, automounted service account tokens and duplicate side effects. This lab models those controls.
+
+This lab builds on [Lab 1: MCP gateway](/labs/01-mcp-gateway), which puts a policy gateway in front of tools.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of egress decisions, sandbox audits and idempotency with in-memory data. It does not run agent-sandbox, gVisor, an egress proxy or Cilium DNS policies. The SRE values are illustrative.
+
+```mermaid
+flowchart LR
+  A["Agent"] --> S["Sandbox: no SA token, no metadata"]
+  S --> P["Egress proxy: allowlist"]
+  P --> T["Approved tools and APIs"]
+  S -.->|"blocked"| M["169.254.169.254 metadata"]
+  S -.->|"blocked"| D["Arbitrary DNS"]
+  A --> G["Tool gateway: idempotency keys"]
+```
+
+## Concepts you'll use
+
+**Default-deny egress through a proxy.** Sandboxes should reach only approved destinations through an egress proxy. Direct internet access and open DNS allow data exfiltration.
+
+**Sandboxes must not inherit credentials.** Cloud metadata endpoints and automounted service account tokens give a compromised agent credentials it doesn't need.
+
+**Side effects need idempotency.** Agents retry after timeouts. Without idempotency keys, a retried refund or email happens twice.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 34 — AI/ML platform: agent/tool sandboxing, side-effect controls & egress policy at fleet scale](/lessons/34-agent-tool-sandboxing-egress-policy), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/34-agent-tool-sandboxing-egress-policy
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_decisions (test_exercises.Todo1.test_decisions) ... ERROR
+test_findings (test_exercises.Todo2.test_findings) ... ERROR
+test_idempotent (test_exercises.Todo3.test_idempotent) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_decisions (test_exercises.Todo1.test_decisions) ... ok
+test_findings (test_exercises.Todo2.test_findings) ... ok
+test_idempotent (test_exercises.Todo3.test_idempotent) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: default-deny egress through a proxy
+=============================================
+request                   kind   host                    decision  reason     
+------------------------  -----  ----------------------  --------  -----------
+tool call through proxy   https  tools.internal          allow     allowed    
+tool call direct          https  tools.internal          deny      direct     
+paste site through proxy  https  pastebin.example        deny      not_allowed
+metadata endpoint         tcp    169.254.169.254         deny      metadata   
+DNS for proxy             dns    egress-proxy.internal   allow     allowed    
+DNS for attacker domain   dns    c2VjcmV0.exfil.example  deny      dns
+```
+
+## Step 3 — TODO 1: evaluate egress policy
+
+request has kind (https, dns or tcp), host and via_proxy (bool). policy has allowed_hosts (list), proxy_required (bool), dns_allowed_hosts (list) and metadata_ips (list). Deny if host is in metadata_ips (reason metadata). For dns, allow only if host is in dns_allowed_hosts, else deny with reason dns. Otherwise deny if host not in allowed_hosts (reason not_allowed), or if proxy_required and not via_proxy (reason direct). Otherwise allow. Return a dict with decision (allow or deny) and reason (allowed, metadata, dns, not_allowed or direct).
+
+Edit `egress_decision` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Check metadata first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def egress_decision(request, policy):
+    host = request["host"]
+    if host in policy.get("metadata_ips", []):
+        return {"decision": "deny", "reason": "metadata"}
+    if request["kind"] == "dns":
+        if host in policy.get("dns_allowed_hosts", []):
+            return {"decision": "allow", "reason": "allowed"}
+        return {"decision": "deny", "reason": "dns"}
+    if host not in policy.get("allowed_hosts", []):
+        return {"decision": "deny", "reason": "not_allowed"}
+    if policy.get("proxy_required") and not request.get("via_proxy"):
+        return {"decision": "deny", "reason": "direct"}
+    return {"decision": "allow", "reason": "allowed"}
+```
+
+</details>
+
+## Step 4 — TODO 2: audit a sandbox spec
+
+spec has automount_service_account_token (bool), metadata_reachable (bool), run_as_root (bool), privileged (bool), read_only_root_fs (bool) and runtime (runc, gvisor or kata). Return a sorted list of findings from: service account token automounted, metadata reachable, runs as root, privileged, writable root filesystem, weak runtime isolation (runtime is runc).
+
+Edit `sandbox_findings` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+One check per finding.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def sandbox_findings(spec):
+    f = []
+    if spec.get("automount_service_account_token", True):
+        f.append("service account token automounted")
+    if spec.get("metadata_reachable"):
+        f.append("metadata reachable")
+    if spec.get("run_as_root"):
+        f.append("runs as root")
+    if spec.get("privileged"):
+        f.append("privileged")
+    if not spec.get("read_only_root_fs"):
+        f.append("writable root filesystem")
+    if spec.get("runtime", "runc") == "runc":
+        f.append("weak runtime isolation")
+    return sorted(f)
+```
+
+</details>
+
+## Step 5 — TODO 3: deduplicate side effects with idempotency keys
+
+calls is a list of dicts with tool, idempotency_key (may be None) and side_effect (bool). ledger is a dict mapping idempotency keys to results; update it in place. For each call: if side_effect and no idempotency_key, reject it (status rejected). If the key is already in ledger, return the stored result with status deduplicated. Otherwise execute: store result executed:&lt;tool>:&lt;n> where n is the count of executions so far including this one, status executed. Non-side-effect calls without a key execute normally. Return a list of dicts with tool, status and result (None if rejected).
+
+Edit `execute_tool` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Count executions.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def execute_tool(calls, ledger):
+    out = []
+    executed = sum(1 for v in ledger.values())
+    for c in calls:
+        key = c.get("idempotency_key")
+        if c.get("side_effect") and not key:
+            out.append({"tool": c["tool"], "status": "rejected", "result": None})
+            continue
+        if key and key in ledger:
+            out.append({"tool": c["tool"], "status": "deduplicated", "result": ledger[key]})
+            continue
+        executed += 1
+        result = "executed:%s:%d" % (c["tool"], executed)
+        if key:
+            ledger[key] = result
+        out.append({"tool": c["tool"], "status": "executed", "result": result})
+    return out
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A loosens the egress policy to allow public internet and open DNS. Drill B audits a hardened template and a hand-written sandbox spec. Drill C retries a refund with and without an idempotency key.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: managed default with public internet and open DNS
+==========================================================
+request                   kind   host                    decision  reason  
+------------------------  -----  ----------------------  --------  --------
+tool call through proxy   https  tools.internal          allow     allowed 
+tool call direct          https  tools.internal          allow     allowed 
+paste site through proxy  https  pastebin.example        allow     allowed 
+metadata endpoint         tcp    169.254.169.254         deny      metadata
+DNS for proxy             dns    egress-proxy.internal   allow     allowed 
+DNS for attacker domain   dns    c2VjcmV0.exfil.example  allow     allowed 
+Data can leave in DNS labels of attacker-controlled domains even when HTTP egress is filtered.
+
+Drill B: sandbox spec audit
+===========================
+spec                  findings                                                                                                             
+--------------------  ---------------------------------------------------------------------------------------------------------------------
+hardened template     none                                                                                                                 
+hand-written Sandbox  metadata reachable; runs as root; service account token automounted; weak runtime isolation; writable root filesystem
+
+Drill C: agent retries a refund after a timeout
+===============================================
+tool          idempotency key  status        result                 
+------------  ---------------  ------------  -----------------------
+refund        order-42-refund  executed      executed:refund:1      
+refund        order-42-refund  deduplicated  executed:refund:1      
+lookup_order  -                executed      executed:lookup_order:2
+retry without key  status  
+-----------------  --------
+refund             rejected
+refund             rejected
+Without keys the gateway can't tell a retry from a new refund, so it rejects side effects that lack a key.
+```
+
+Answer these in your notes:
+
+1. How can data leave through DNS when HTTP egress is filtered?
+2. Which findings in the hand-written sandbox expose credentials?
+3. Why should side-effecting tool calls without an idempotency key be rejected?
+
+## Step 7 — Optional: default-deny egress on kind
+
+```bash
+kubectl --context kind-hyperscale-labs create namespace agent-sandbox
+kubectl --context kind-hyperscale-labs -n agent-sandbox run sandbox --image=busybox:1.36 --restart=Never --overrides='{"spec":{"automountServiceAccountToken":false}}' -- sleep 3600
+kubectl --context kind-hyperscale-labs -n agent-sandbox get pod sandbox -o jsonpath='{.spec.automountServiceAccountToken}{"\n"}'
+```
+
+Apply a default-deny egress NetworkPolicy for the namespace, then test DNS and HTTP from the pod. kind's default CNI, kindnet, does not enforce NetworkPolicy, so enforcement needs a CNI such as Cilium or Calico installed in the cluster.
+
+```bash
+kubectl --context kind-hyperscale-labs delete namespace agent-sandbox
+```
+
+Output is illustrative; the build machine has no cluster.
+
+## Step 8 — Security hardening
+
+The security scenario summarizes the hardened sandbox settings.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: sandbox hardening checklist
+=====================================
+control                hardened setting                         target
+---------------------  ---------------------------------------  ------
+egress                 default deny, proxy only, DNS allowlist  ok    
+metadata               blocked, IMDSv2 hop limit 1              ok    
+service account token  automount disabled                       ok    
+runtime                gVisor or Kata                           ok    
+filesystem             read-only root, ephemeral workspace      ok    
+side effects           idempotency keys required                ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario lists sandbox startup latency, warm pool depth and egress proxy latency and errors.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson (illustrative values)
+===============================================
+SLI                                value   note                         
+---------------------------------  ------  -----------------------------
+sandbox claim startup latency p95  180 ms  warm pool hit                
+sandbox creation latency p95       2.4 s   cold start                   
+warm pool ready sandboxes          12      zero means next claim is cold
+egress proxy upstream latency p99  45 ms                                
+egress proxy 5xx ratio             0.02%                                
+Example SLOs: warm claim startup p95 below 500 ms; warm pool ready sandboxes at least 5; egress proxy availability 99.9%.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-34" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: evaluate egress policy"}, {"id": "3", "label": "TODO 2: audit a sandbox spec"}, {"id": "4", "label": "TODO 3: deduplicate side effects with idempotency keys"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why block the metadata endpoint from sandboxes?</summary>
+
+It can hand out cloud credentials to code running in the sandbox.
+
+</details>
+
+<details>
+<summary>2. Why disable service account token automount?</summary>
+
+A compromised agent could use the token to call the Kubernetes API.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 34 — AI/ML platform: agent/tool sandboxing, side-effect controls & egress policy at fleet scale](/lessons/34-agent-tool-sandboxing-egress-policy)
+- [Learn 34](/learn/34-agent-tool-sandboxing-egress-policy)
+- [All lesson labs](/labs/lessons)

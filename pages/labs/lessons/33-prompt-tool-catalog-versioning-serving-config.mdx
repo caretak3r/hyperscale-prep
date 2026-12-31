@@ -1,0 +1,348 @@
+---
+title: "Lab 33 — Prompt and tool catalogs: bundle digests, drift detection and rollback as a unit"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 33 — Prompt and tool catalogs: bundle digests, drift detection and rollback as a unit
+
+Lesson: [Lesson 33 — AI/ML platform: prompt/tool catalog versioning & serving config as code at fleet scale](/lessons/33-prompt-tool-catalog-versioning-serving-config) · Learn: [Learn 33](/learn/33-prompt-tool-catalog-versioning-serving-config) · Code: [labs/lessons/33-prompt-tool-catalog-versioning-serving-config](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/33-prompt-tool-catalog-versioning-serving-config) · About 60-90 minutes
+
+## Goal
+
+You'll compute content digests for catalog bundles that include prompts, templates and tool schemas, detect pods running a different digest than desired, and roll back a bundle as a unit. Then you'll see how a prompt-only change or a missing per-cell override causes drift.
+
+Lesson 33 covers prompt and tool catalog versioning and serving config as code at fleet scale. Its failures include templates not pinned in the bundle, per-cell overrides missing after promotion, and rollbacks that revert weights but not prompts. This lab builds digest and drift checks.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of bundle digests, pod drift and rollback plans with in-memory data. It does not run a config resolver, GitOps controller or real serving pods.
+
+```mermaid
+flowchart LR
+  G["Git: prompts, templates, tool schemas, config"] --> B["CatalogBundle + digest"]
+  B --> R["Registry / config resolver"]
+  R --> C1["Cell A pods"]
+  R --> C2["Cell B pods"]
+  C1 --> D["Drift check: running digest vs desired"]
+  C2 --> D
+```
+
+## Concepts you'll use
+
+**The bundle is the unit of promotion.** Prompts, chat templates, tool schemas and serving config change behavior as much as weights. Version and promote them together under one digest.
+
+**Drift is a running digest mismatch.** A pod whose running config digest differs from the desired digest is drifted, even if the deployment reports healthy.
+
+**Rollback must include the bundle.** Rolling back weights without the prompt and toolset that shipped with them can leave quality broken.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 33 — AI/ML platform: prompt/tool catalog versioning & serving config as code at fleet scale](/lessons/33-prompt-tool-catalog-versioning-serving-config), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/33-prompt-tool-catalog-versioning-serving-config
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_canonical (test_exercises.Todo1.test_canonical) ... ERROR
+test_drift (test_exercises.Todo2.test_drift) ... ERROR
+test_rollback (test_exercises.Todo3.test_rollback) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_canonical (test_exercises.Todo1.test_canonical) ... ok
+test_drift (test_exercises.Todo2.test_drift) ... ok
+test_rollback (test_exercises.Todo3.test_rollback) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: bundle digests
+========================
+bundle                             digest (first 16 hex)
+---------------------------------  ---------------------
+bundle v1                          f7713b3593c51282     
+same content, different key order  f7713b3593c51282     
+prompt tweak                       7d65abeaea69cbae     
+Canonical JSON makes key order irrelevant, while a one-word prompt change produces a new digest.
+```
+
+## Step 3 — TODO 1: compute a canonical bundle digest
+
+bundle is a dict with keys such as prompt, template, tools (a list) and config (a dict). Serialize it as canonical JSON: sorted keys, no extra whitespace (json.dumps(bundle, sort_keys=True, separators=(',', ':'))). Return the sha256 hex digest of the UTF-8 bytes.
+
+Edit `bundle_digest` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+hashlib.sha256.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+import hashlib
+import json
+
+
+def bundle_digest(bundle):
+    data = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+```
+
+</details>
+
+## Step 4 — TODO 2: find pods running the wrong digest
+
+pods is a list of dicts with pod, cell and running_digest. desired_by_cell maps cell -> desired digest. Return a dict with drifted (sorted pod names whose running_digest differs from the desired digest for their cell, or whose cell has no desired digest), unresolved_cells (sorted cells with pods but no desired digest) and drift_ratio (drifted / pods, 0 if none).
+
+Edit `drift_report` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+A missing desired digest counts as drift.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def drift_report(pods, desired_by_cell):
+    drifted, unresolved = [], set()
+    for p in pods:
+        want = desired_by_cell.get(p["cell"])
+        if want is None:
+            unresolved.add(p["cell"])
+            drifted.append(p["pod"])
+        elif p["running_digest"] != want:
+            drifted.append(p["pod"])
+    return {"drifted": sorted(drifted), "unresolved_cells": sorted(unresolved), "drift_ratio": len(drifted) / len(pods) if pods else 0.0}
+```
+
+</details>
+
+## Step 5 — TODO 3: roll back weights and bundle together
+
+history is a list of releases in order, each a dict with release, weights_digest and bundle_digest. current is the current release name. Find the previous release in history. Return a dict with weights_digest and bundle_digest to deploy: the previous release's weights, and its bundle if revert_bundle is True, otherwise the current release's bundle. Include consistent (bool): True if the resulting pair matches some release in history. If there is no previous release, return None.
+
+Edit `rollback_plan` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Index of current minus one.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def rollback_plan(history, current, revert_bundle=True):
+    idx = [h["release"] for h in history].index(current)
+    if idx == 0:
+        return None
+    prev, cur = history[idx - 1], history[idx]
+    w = prev["weights_digest"]
+    b = prev["bundle_digest"] if revert_bundle else cur["bundle_digest"]
+    consistent = any(h["weights_digest"] == w and h["bundle_digest"] == b for h in history)
+    return {"weights_digest": w, "bundle_digest": b, "consistent": consistent}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A shows a rollout in progress with one pod still on the old digest. Drill B leaves one cell without a desired bundle. Drill C compares rolling back weights and bundle together with rolling back weights only.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: rollout in progress
+============================
+pod       cell    running digest
+--------  ------  --------------
+cell-a-0  cell-a  7d65abeaea69  
+cell-a-1  cell-a  7d65abeaea69  
+cell-a-2  cell-a  7d65abeaea69  
+cell-b-0  cell-b  7d65abeaea69  
+cell-b-1  cell-b  7d65abeaea69  
+cell-b-2  cell-b  f7713b3593c5  
+drifted: ['cell-b-2']; drift ratio 16.67%
+
+Drill B: cell-c has no desired bundle after promotion
+=====================================================
+drifted: ['cell-c-0', 'cell-c-1']; unresolved cells: ['cell-c']; drift ratio 33.33%
+A cell without the new bundle keeps serving the old prompt while the fleet looks promoted.
+
+Drill C: rollback
+=================
+rollback            weights  bundle        matches a released pair
+------------------  -------  ------------  -----------------------
+weights and bundle  w-aaa    f7713b3593c5  yes                    
+weights only        w-aaa    7d65abeaea69  no                     
+Reverting only weights leaves the new prompt in place, a combination that was never evaluated.
+```
+
+Answer these in your notes:
+
+1. Why does a prompt-only change need a new bundle digest?
+2. How does a missing per-cell bundle show up in the drift report?
+3. Why is a weights-only rollback risky?
+
+## Step 7 — Security hardening
+
+The security scenario reviews bundle signing, tool allowlists bound to digests, catalog repo protection and stubbing side effects in shadow traffic.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: prompt and tool catalog
+=================================
+control         configuration                       verdict
+--------------  ----------------------------------  -------
+bundle          signed, digest pinned               ok     
+bundle          mutable label prod                  REVIEW 
+tool allowlist  bound to toolset digest             ok     
+tool allowlist  floating schema from registry       REVIEW 
+catalog repo    protected branch, reviewed changes  ok     
+shadow traffic  side-effect tools stubbed           ok     
+shadow traffic  refund tool live                    REVIEW
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports config resolution success, drift after rollout and rollout speed.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+config resolution success: 99.94% (99,940 of 100,000 requests)
+drifted pods after rollout: 0.00%
+rollout p95 from label move to all pods on new digest: 6 min
+Example SLOs: config resolution success 99.99%; zero drifted pods 15 min after rollout; rollout p95 within 10 min.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-33" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute a canonical bundle digest"}, {"id": "3", "label": "TODO 2: find pods running the wrong digest"}, {"id": "4", "label": "TODO 3: roll back weights and bundle together"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why treat prompts and tool schemas as release artifacts?</summary>
+
+They change model behavior and must be versioned, evaluated and rolled back with the weights.
+
+</details>
+
+<details>
+<summary>2. What is config drift?</summary>
+
+A serving pod running a config digest different from the desired one.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 33 — AI/ML platform: prompt/tool catalog versioning & serving config as code at fleet scale](/lessons/33-prompt-tool-catalog-versioning-serving-config)
+- [Learn 33](/learn/33-prompt-tool-catalog-versioning-serving-config)
+- [All lesson labs](/labs/lessons)

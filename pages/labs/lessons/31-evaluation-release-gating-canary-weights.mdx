@@ -1,0 +1,358 @@
+---
+title: "Lab 31 — Evaluation and release gating: paired comparisons, noise margins and canary checks"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 31 — Evaluation and release gating: paired comparisons, noise margins and canary checks
+
+Lesson: [Lesson 31 — AI/ML platform: evaluation & release gating at fleet scale — eval clusters, regression gates, canary rollouts of new weights](/lessons/31-evaluation-release-gating-canary-weights) · Learn: [Learn 31](/learn/31-evaluation-release-gating-canary-weights) · Code: [labs/lessons/31-evaluation-release-gating-canary-weights](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/31-evaluation-release-gating-canary-weights) · About 60-90 minutes
+
+## Goal
+
+You'll build a release gate that compares a candidate with the baseline on the same eval items, computes a confidence interval for the paired difference, and avoids flagging noise as regressions. Then you'll check canary metrics against the baseline and see how artifact mismatches let regressions escape.
+
+Lesson 31 covers evaluation and release gating at fleet scale: eval clusters, regression gates and canary rollouts of new weights. Its failures include gates flagging noise, unpaired tests, and evaluating a different artifact than the one served. This lab builds a small gate. It pairs with Lab 2, the eval gate.
+
+This lab builds on [Lab 2: eval gate](/labs/02-eval-gate), which runs an evaluation gate end to end.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** with synthetic per-item scores drawn from fixed probabilities. It does not run a real model, eval harness or canary deployment. You can point the same gate functions at real eval outputs later.
+
+```mermaid
+flowchart LR
+  C["Candidate digest"] --> E["Eval harness: pinned version"]
+  B["Baseline digest"] --> E
+  E --> P["Paired per-item scores"]
+  P --> G["Gate: CI of difference vs margin"]
+  G -->|"pass"| K["Canary: compare TTFT, errors with stable"]
+  G -->|"fail"| X["Block release"]
+```
+
+## Concepts you'll use
+
+**Paired comparisons reduce noise.** Scoring candidate and baseline on the same items removes item difficulty from the comparison. The paired difference has a smaller standard error than comparing independent averages.
+
+**Gates need margins and intervals.** A small drop on a small benchmark can be noise. Compare the confidence interval with a regression margin instead of treating any drop as a regression.
+
+**Evaluate the artifact you serve.** If the eval runs a different precision, template or harness version than production, the gate can pass a model that fails in production.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 31 — AI/ML platform: evaluation & release gating at fleet scale — eval clusters, regression gates, canary rollouts of new weights](/lessons/31-evaluation-release-gating-canary-weights), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/31-evaluation-release-gating-canary-weights
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_paired (test_exercises.Todo1.test_paired) ... ERROR
+test_decisions (test_exercises.Todo2.test_decisions) ... ERROR
+test_canary (test_exercises.Todo3.test_canary) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_paired (test_exercises.Todo1.test_paired) ... ok
+test_decisions (test_exercises.Todo2.test_decisions) ... ok
+test_canary (test_exercises.Todo3.test_canary) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: candidate similar to baseline, 20000 items, margin 2 points
+=====================================================================
+case          items  baseline  candidate  paired diff  95% CI           gate
+------------  -----  --------  ---------  -----------  ---------------  ----
+same quality  20000  0.7134    0.7175     0.00415      [-0.004, 0.012]  pass
+```
+
+## Step 3 — TODO 1: compute the paired score difference and its interval
+
+baseline and candidate are lists of per-item scores for the same items in the same order. Compute differences d_i = candidate_i - baseline_i. Return a dict with mean (average of d), se (sample standard deviation of d divided by sqrt(n)), low and high (mean - z * se and mean + z * se), and n. Use the sample standard deviation (divide by n - 1). If n &lt; 2, se is 0.
+
+Edit `paired_diff` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+statistics.stdev.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+import math
+import statistics
+
+
+def paired_diff(baseline, candidate, z=1.96):
+    d = [c - b for b, c in zip(baseline, candidate)]
+    n = len(d)
+    mean = sum(d) / n if n else 0.0
+    se = statistics.stdev(d) / math.sqrt(n) if n > 1 else 0.0
+    return {"mean": mean, "se": se, "low": mean - z * se, "high": mean + z * se, "n": n}
+```
+
+</details>
+
+## Step 4 — TODO 2: decide pass, fail or inconclusive
+
+result is the dict from paired_diff. Return fail if high &lt; -margin (the whole interval is worse than the allowed regression), pass if low >= -margin (even the pessimistic end is within the margin), otherwise inconclusive.
+
+Edit `gate` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Three cases on the interval ends.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def gate(result, margin=0.02):
+    if result["high"] < -margin:
+        return "fail"
+    if result["low"] >= -margin:
+        return "pass"
+    return "inconclusive"
+```
+
+</details>
+
+## Step 5 — TODO 3: compare canary serving metrics with stable
+
+stable and canary are dicts with ttft_p99_ms, itl_p99_ms and error_rate. Return a dict with ok (bool) and reasons (sorted list). Add ttft if canary ttft_p99_ms > stable ttft_p99_ms * max_latency_ratio, itl similarly, and errors if canary error_rate > stable error_rate + max_error_increase. ok is True when reasons is empty.
+
+Edit `canary_check` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Collect reasons.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def canary_check(stable, canary, max_latency_ratio=1.1, max_error_increase=0.005):
+    reasons = []
+    if canary["ttft_p99_ms"] > stable["ttft_p99_ms"] * max_latency_ratio:
+        reasons.append("ttft")
+    if canary["itl_p99_ms"] > stable["itl_p99_ms"] * max_latency_ratio:
+        reasons.append("itl")
+    if canary["error_rate"] > stable["error_rate"] + max_error_increase:
+        reasons.append("errors")
+    return {"ok": not reasons, "reasons": sorted(reasons)}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A evaluates an identical model twice across five seeds with a zero margin. Drill B gates a real regression. Drill C uses a small benchmark where the interval is wide. Drill D compares canary serving metrics with stable.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: identical model evaluated twice, 500 items, five seeds
+===============================================================
+case    items  baseline  candidate  paired diff  95% CI           gate        
+------  -----  --------  ---------  -----------  ---------------  ------------
+seed 0  500    0.692     0.692      0            [-0.053, 0.053]  inconclusive
+seed 1  500    0.708     0.688      -0.02        [-0.072, 0.032]  inconclusive
+seed 2  500    0.652     0.684      0.032        [-0.021, 0.085]  inconclusive
+seed 3  500    0.676     0.702      0.026        [-0.028, 0.080]  inconclusive
+seed 4  500    0.712     0.692      -0.02        [-0.072, 0.032]  inconclusive
+With margin 0, noise around zero can land on either side; margins and intervals keep identical models from being blocked.
+
+Drill B: real regression of about 5 points, 2000 items
+======================================================
+case       items  baseline  candidate  paired diff  95% CI            gate
+---------  -----  --------  ---------  -----------  ----------------  ----
+regressed  2000   0.7205    0.6695     -0.051       [-0.077, -0.025]  fail
+
+Drill C: small benchmark, 150 items, candidate slightly worse
+=============================================================
+case         items  baseline  candidate  paired diff  95% CI           gate        
+-----------  -----  --------  ---------  -----------  ---------------  ------------
+small suite  150    0.74      0.7267     -0.01333     [-0.113, 0.086]  inconclusive
+A wide interval that crosses the margin is inconclusive: collect more items instead of guessing.
+
+Drill D: canary serving metrics
+===============================
+canary                           TTFT p99  ITL p99  error rate  verdict      
+-------------------------------  --------  -------  ----------  -------------
+healthy canary                   440       29       0.002       ok           
+FP8 build slower to first token  610       30       0.004       BLOCK: ttft  
+errors up                        430       28       0.02        BLOCK: errors
+```
+
+Answer these in your notes:
+
+1. Why can an identical model show a small drop?
+2. Why is a paired comparison better than comparing two independent averages?
+3. What should happen when the gate returns inconclusive?
+
+## Step 7 — Security hardening
+
+The security scenario reviews digest pinning, harness and judge versions, held-out dataset protection, signed verdicts and separation of promotion identities.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: evaluation gate
+=========================
+control              configuration                                       verdict
+-------------------  --------------------------------------------------  -------
+candidate reference  digest pinned, signature verified                   ok     
+candidate reference  tag latest                                          REVIEW 
+harness and judge    digest pinned and recorded in verdict               ok     
+eval dataset         read-only, access logged, held-out split protected  ok     
+gate verdict         signed attestation bound to candidate digest        ok     
+gate verdict         written by the training job itself                  REVIEW 
+promotion identity   separate from training identity                     ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports gate turnaround, escape rate, inconclusive verdicts and a canary burn check.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+SLI                                value 
+---------------------------------  ------
+gate turnaround p95                42 min
+releases                           40    
+regressions escaped to production  1     
+inconclusive verdicts              3     
+gate escape rate: 2.50%
+canary vs baseline burn check: {'ok': True, 'reasons': []}
+Example SLOs: gate verdict within 60 min p95; escape rate below 2% of releases; canary TTFT within 10% of stable.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-31" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute the paired score difference and its interval"}, {"id": "3", "label": "TODO 2: decide pass, fail or inconclusive"}, {"id": "4", "label": "TODO 3: compare canary serving metrics with stable"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why use paired differences?</summary>
+
+Both models answer the same items, so item difficulty cancels and the standard error of the difference is smaller.
+
+</details>
+
+<details>
+<summary>2. Why does the evaluated artifact matter?</summary>
+
+A different precision, template or harness can hide or create regressions compared with what production serves.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 31 — AI/ML platform: evaluation & release gating at fleet scale — eval clusters, regression gates, canary rollouts of new weights](/lessons/31-evaluation-release-gating-canary-weights)
+- [Learn 31](/learn/31-evaluation-release-gating-canary-weights)
+- [All lesson labs](/labs/lessons)

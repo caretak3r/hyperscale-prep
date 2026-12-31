@@ -1,0 +1,351 @@
+---
+title: "Lab 35 — Fleet incident response: alert grouping, remediation budgets and incident timing"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 35 — Fleet incident response: alert grouping, remediation budgets and incident timing
+
+Lesson: [Lesson 35 — AI/ML platform: fleet-wide incident response & on-call runbooks for GPU, inference and agent workloads](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks) · Learn: [Learn 35](/learn/35-fleet-incident-response-gpu-inference-agent-runbooks) · Code: [labs/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks) · About 60-90 minutes
+
+## Goal
+
+You'll group and inhibit alerts so one cell failure produces one page, cap automated remediation so it can't cordon too much of a cell, and compute time to detect, acknowledge and mitigate. Then you'll see how alert storms and phantom faults overwhelm on-call.
+
+Lesson 35 covers fleet-wide incident response and on-call runbooks for GPU, inference and agent workloads. Its failures include ungrouped alert storms, auto-remediation cordoning too many nodes on phantom errors, and drains without headroom checks. This lab models those controls.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of alert grouping, remediation budgets and incident timelines with in-memory data. It does not run Alertmanager, a paging system or real remediation controllers.
+
+```mermaid
+flowchart LR
+  A["Alerts: node, pod, cell"] --> G["Alertmanager: group by cell, inhibit children"]
+  G --> O["On-call page"]
+  O --> R["Runbook: check demand, capacity, recent changes"]
+  R --> M["Remediation with budget: cordon, drain, rollback"]
+  M --> T["Timeline: detect, ack, mitigate"]
+```
+
+## Concepts you'll use
+
+**Group and inhibit alerts.** Alerts from the same cell should be grouped into one notification, and node or pod alerts inhibited while a cell-level alert fires.
+
+**Remediation needs a budget.** Automated cordon and drain must stop when too much of a cell would be removed, because the signal itself can be wrong.
+
+**Incident timing is an SLI.** Time to detect, acknowledge and mitigate measure how quickly the response works, and page actionability measures alert quality.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 35 — AI/ML platform: fleet-wide incident response & on-call runbooks for GPU, inference and agent workloads](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_grouping (test_exercises.Todo1.test_grouping) ... ERROR
+test_budget (test_exercises.Todo2.test_budget) ... ERROR
+test_timing (test_exercises.Todo3.test_timing) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_grouping (test_exercises.Todo1.test_grouping) ... ok
+test_budget (test_exercises.Todo2.test_budget) ... ok
+test_timing (test_exercises.Todo3.test_timing) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: 45 alerts during a cell-a outage
+==========================================
+cell    pages  notified                            inhibited
+------  -----  ----------------------------------  ---------
+cell-a  1      CellATTFTBurn                       42       
+cell-b  2      GPUXID-cell-b-00, GPUXID-cell-b-01  0        
+One cell-level page replaces dozens of node and pod pages.
+```
+
+## Step 3 — TODO 1: group and inhibit alerts
+
+alerts is a list of dicts with name, cell and level (cell, node or pod). Group by cell. If a cell has any cell-level alert, inhibit its node and pod alerts. Return a dict cell -> dict with notify (sorted names of alerts that page) and inhibited (sorted names of inhibited alerts).
+
+Edit `group_alerts` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Build per-cell lists.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def group_alerts(alerts):
+    cells = {}
+    for a in alerts:
+        cells.setdefault(a["cell"], []).append(a)
+    out = {}
+    for cell, items in cells.items():
+        has_cell = any(a["level"] == "cell" for a in items)
+        notify, inhibited = [], []
+        for a in items:
+            if has_cell and a["level"] != "cell":
+                inhibited.append(a["name"])
+            else:
+                notify.append(a["name"])
+        out[cell] = {"notify": sorted(notify), "inhibited": sorted(inhibited)}
+    return out
+```
+
+</details>
+
+## Step 4 — TODO 2: cap automated remediation
+
+Automated remediation may cordon candidates (a list of node names) only while the total cordoned stays at or below floor(max_fraction * nodes_total). Return a dict with cordon (candidates accepted, in order), skipped (the rest), and frozen (True if any were skipped). Nodes already cordoned count toward the limit.
+
+Edit `remediation_budget` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+math.floor.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+import math
+
+
+def remediation_budget(nodes_total, already_cordoned, candidates, max_fraction=0.1):
+    limit = math.floor(max_fraction * nodes_total)
+    room = max(0, limit - already_cordoned)
+    cordon = list(candidates[:room])
+    skipped = list(candidates[room:])
+    return {"cordon": cordon, "skipped": skipped, "frozen": bool(skipped)}
+```
+
+</details>
+
+## Step 5 — TODO 3: compute incident response times
+
+incident has breach, page, ack and mitigated times in minutes from an arbitrary start. Return a dict with detect (page - breach), ack (ack - page), mitigate (mitigated - ack) and total (mitigated - breach).
+
+Edit `incident_timing` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Simple differences.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def incident_timing(incident):
+    return {
+        "detect": incident["page"] - incident["breach"],
+        "ack": incident["ack"] - incident["page"],
+        "mitigate": incident["mitigated"] - incident["ack"],
+        "total": incident["mitigated"] - incident["breach"],
+    }
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A compares page counts with and without grouping. Drill B lets an exporter bug report phantom XIDs and compares remediation with and without a 10% budget. Drill C compares incident timelines.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: no grouping or inhibition
+==================================
+pages without grouping: 45
+pages with grouping and inhibition: 3
+
+Drill B: exporter bug reports phantom XIDs on 35 of 100 nodes
+=============================================================
+remediation  cordoned  skipped  frozen and page
+-----------  --------  -------  ---------------
+no budget    35        0        no             
+10% budget   10        25       yes            
+A budget stops automated remediation from removing a third of the cell on a bad signal.
+
+Drill C: incident timelines
+===========================
+incident                detect min  ack min  mitigate min  total min
+----------------------  ----------  -------  ------------  ---------
+good response           2           3        15            20       
+alert storm delays ack  2           23       45            70       
+late detection          18          4        38            60
+```
+
+Answer these in your notes:
+
+1. How many pages did grouping remove?
+2. Why should automated remediation freeze and page when it hits its budget?
+3. Which timeline stage suffered in the alert storm?
+
+## Step 7 — Security hardening
+
+The security scenario reviews remediation controller permissions, break-glass access and incident channel hygiene.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: incident response
+===========================
+control                 configuration                          verdict
+----------------------  -------------------------------------  -------
+remediation controller  cordon and drain only, scoped          ok     
+remediation controller  cluster-admin                          REVIEW 
+break-glass access      time-bound, audited                    ok     
+break-glass access      shared permanent admin                 REVIEW 
+incident channel        no secrets or customer prompts pasted  ok     
+alert routes            authenticated receivers                ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports detection, acknowledgement and mitigation times, page actionability and alert delivery failures.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+measure   minutes
+--------  -------
+detect    2      
+ack       3      
+mitigate  15     
+total     20     
+page actionability: 42.50% (34 of 80 pages led to an action)
+alert delivery failures this week: 0
+Example SLOs: detect within 5 min for SEV1; acknowledge within 5 min; page actionability at least 50%.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-35" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: group and inhibit alerts"}, {"id": "3", "label": "TODO 2: cap automated remediation"}, {"id": "4", "label": "TODO 3: compute incident response times"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why inhibit node alerts under a cell alert?</summary>
+
+They are symptoms of the same failure and add noise without new information.
+
+</details>
+
+<details>
+<summary>2. Why limit automated remediation?</summary>
+
+The health signal can be wrong, and unbounded remediation can remove too much capacity.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 35 — AI/ML platform: fleet-wide incident response & on-call runbooks for GPU, inference and agent workloads](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks)
+- [Learn 35](/learn/35-fleet-incident-response-gpu-inference-agent-runbooks)
+- [All lesson labs](/labs/lessons)
