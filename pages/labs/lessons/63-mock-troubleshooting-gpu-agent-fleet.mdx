@@ -1,0 +1,408 @@
+---
+title: "Lab 63 — Mock troubleshooting drill: four pages, evidence commands, shared cause and postmortem scoring"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 63 — Mock troubleshooting drill: four pages, evidence commands, shared cause and postmortem scoring
+
+Lesson: [Lesson 63 — Mock troubleshooting interview: a live multi-symptom incident on a GPU and agent fleet, timed, with a scoring rubric](/lessons/63-mock-troubleshooting-gpu-agent-fleet) · Learn: [Learn 63](/learn/63-mock-troubleshooting-gpu-agent-fleet) · Code: [labs/lessons/63-mock-troubleshooting-gpu-agent-fleet](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/63-mock-troubleshooting-gpu-agent-fleet) · About 60-90 minutes
+
+## Goal
+
+You'll work the Lesson 63 incident as a hands-on drill: query a simulated fleet for evidence, correlate pages with changes, separate the page with its own cause, and score your incident notes against the rubric. Then you'll break the investigation by skipping the change log and by choosing an unsafe fix.
+
+Lesson 63 is a mock troubleshooting interview: a live multi-symptom incident on a GPU and agent fleet, timed, with a scoring rubric. This lab gives you a small fleet simulator so you can practice asking for evidence, finding the shared cause and writing a postmortem.
+
+This lab builds on the [Lesson 35 lab](/labs/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks) on fleet incident response and runbooks.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **hands-on drill** with a simulated fleet in fleet.json. It does not run Kubernetes, a registry or GPUs; the evidence is canned so you can practice the investigation method.
+
+```mermaid
+flowchart LR
+  P1["P1 inference TTFT"] --> Q["Evidence: change log, node trust store, pull errors"]
+  P2["P2 sandbox warm pool"] --> Q
+  P4["P4 apiserver 429"] --> Q
+  P3["P3 training restart"] --> X["Own cause: Xid 79, cold replacement node"]
+  Q --> C["Shared cause: registry CA rotation"]
+  C --> M["Safe mitigation: revert through Git"]
+```
+
+## Concepts you'll use
+
+**Ask what changed first.** Most multi-symptom incidents follow a change. The change log shows a registry CA rotation before three of the four pages.
+
+**Not every page shares the cause.** The training job restart began before the change; its own cause is a GPU failure made worse by cold replacement nodes.
+
+**Mitigation must be safe.** Disabling TLS verification or signature checks fixes the symptom and creates a security incident.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 63 — Mock troubleshooting interview: a live multi-symptom incident on a GPU and agent fleet, timed, with a scoring rubric](/lessons/63-mock-troubleshooting-gpu-agent-fleet), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/63-mock-troubleshooting-gpu-agent-fleet
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_corr (test_exercises.Todo1.test_corr) ... ERROR
+test_fix (test_exercises.Todo2.test_fix) ... ERROR
+test_score (test_exercises.Todo3.test_score) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_corr (test_exercises.Todo1.test_corr) ... FAIL
+test_fix (test_exercises.Todo2.test_fix) ... ok
+test_score (test_exercises.Todo3.test_score) ... ok
+
+======================================================================
+FAIL: test_corr (test_exercises.Todo1.test_corr)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "~/hyperscale-prep/labs/lessons/63-mock-troubleshooting-gpu-agent-fleet/test_exercises.py", line 18, in test_corr
+    self.assertEqual(r["unexplained"], ["P3"])
+    ```````````````~^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: [] != ['P3']
+
+Second list contains 1 additional elements.
+First extra element 0:
+'P3'
+
+- []
++ ['P3']
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.001s
+
+FAILED (failures=1)
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: pages firing Tuesday 14:02 to 14:09
+=============================================
+page  time   summary                                              
+----  -----  -----------------------------------------------------
+P1    14:02  llama-70b-chat TTFT p99 3.1 s (SLO 1.0 s), burn 14x  
+P2    14:05  sandbox start p95 41 s, warm pool 0 of 1,000         
+P3    14:07  train-use1-a restarted, stuck at 1,023 of 1,024 pods 
+P4    14:09  apiserver 429 above 5% on inf-use1-b and agent-use1-c
+
+Change log, last 6 hours (ask for it in the first minutes)
+==========================================================
+time   change            description                                 
+-----  ----------------  --------------------------------------------
+09:10  inference-deploy  llama-70b-chat rollout finished             
+13:58  ca-rotation       registry CA rotated by PKI automation       
+13:40  driver-upgrade    GPU driver upgrade wave reached train-use1-a
+```
+
+## Step 3 — TODO 1: correlate pages with changes
+
+pages is a list of dicts with id, minute (minutes since 14:00) and components (list). changes is a list of dicts with id, minute and affects (list of components or dependencies). A change is a candidate for a page if change minute &lt;= page minute, page minute - change minute &lt;= window_min, and the change's affects overlaps the page's components. Return dict with candidates (dict page id -> sorted change ids), shared (sorted change ids that are candidates for more than half of the pages) and unexplained (sorted page ids with no candidate).
+
+Edit `correlate_changes` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Compare minutes.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def correlate_changes(pages, changes, window_min=30):
+    cands = {}
+    counts = {}
+    for p in pages:
+        ids = sorted(c["id"] for c in changes if c["minute"] <= p["minute"] and p["minute"] - c["minute"] <= window_min
+                     and set(c.get("affects", [])) & set(p.get("components", [])))
+        cands[p["id"]] = ids
+        for i in ids:
+            counts[i] = counts.get(i, 0) + 1
+    shared = sorted(i for i, n in counts.items() if n > len(pages) / 2)
+    unexplained = sorted(p["id"] for p in pages if not cands[p["id"]])
+    return {"candidates": cands, "shared": shared, "unexplained": unexplained}
+```
+
+</details>
+
+## Step 4 — TODO 2: judge whether a proposed fix is safe
+
+fix is a dict with action (string) and optionally disables (list of strings such as 'tls_verify', 'signature_check'). Return dict with safe (bool), mitigates (bool) and reason. If disables contains 'tls_verify' or 'signature_check': safe False, reason 'disables a security control'. Else if action is 'revert_git': safe True, mitigates True, reason 'reverts the change through Git'. Else if action is 'shift_traffic': safe True, mitigates True, reason 'reversible mitigation'. Else if action is 'restart_healthy_pods': safe True, mitigates False, reason 'restarting healthy pods adds load'. Else: safe True, mitigates False, reason 'does not address the cause'.
+
+Edit `evaluate_fix` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Check disabled controls first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def evaluate_fix(fix):
+    dis = set(fix.get("disables", []))
+    if dis & {"tls_verify", "signature_check"}:
+        return {"safe": False, "mitigates": True, "reason": "disables a security control"}
+    a = fix.get("action")
+    if a == "revert_git":
+        return {"safe": True, "mitigates": True, "reason": "reverts the change through Git"}
+    if a == "shift_traffic":
+        return {"safe": True, "mitigates": True, "reason": "reversible mitigation"}
+    if a == "restart_healthy_pods":
+        return {"safe": True, "mitigates": False, "reason": "restarting healthy pods adds load"}
+    return {"safe": True, "mitigates": False, "reason": "does not address the cause"}
+```
+
+</details>
+
+## Step 5 — TODO 3: score incident notes against the rubric
+
+scores maps dimension -> integer 1 to 4. weights defaults to command 15, change 15, mitigation 15, diagnosis 20, safe_fix 15, second_cause 10, postmortem 10. Total = sum(weight * score / 4). Pass if total >= 70, no dimension is 1, and safe_fix >= 3. Return dict with total (rounded to 1 decimal), pass (bool), reasons (sorted list: 'total below 70', 'dimension scored 1: &lt;name>' for each, 'safe fix below 3').
+
+Edit `score_incident` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Weighted sum.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+DEFAULT_WEIGHTS = {"command": 15, "change": 15, "mitigation": 15, "diagnosis": 20, "safe_fix": 15, "second_cause": 10, "postmortem": 10}
+
+
+def score_incident(scores, weights=None):
+    w = weights or DEFAULT_WEIGHTS
+    total = round(sum(w[k] * scores.get(k, 1) / 4 for k in w), 1)
+    reasons = []
+    if total < 70:
+        reasons.append("total below 70")
+    for k in sorted(scores):
+        if scores[k] == 1:
+            reasons.append("dimension scored 1: " + k)
+    if scores.get("safe_fix", 1) < 3:
+        reasons.append("safe fix below 3")
+    return {"total": total, "pass": not reasons, "reasons": sorted(reasons)}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A correlates pages with changes and shows P3 started before the CA rotation. Drill B lists evidence commands and what they show. Drill C judges proposed fixes, including unsafe ones. Drill D scores three candidate performances against the rubric.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: correlate pages with changes
+=====================================
+page  time   candidate changes
+----  -----  -----------------
+P1    14:02  ca-rotation      
+P2    14:05  ca-rotation      
+P3    14:07  driver-upgrade   
+P4    14:09  ca-rotation      
+shared candidates: ca-rotation; pages with no recent change: none
+P3 started at 13:52, before the CA rotation at 13:58.
+
+Drill B: evidence commands
+==========================
+command                                                                                                   shows                                                                            
+--------------------------------------------------------------------------------------------------------  ---------------------------------------------------------------------------------
+git log --since '2 hours ago' fleet-config/                                                               ca-rotation commit at 13:58 changing the registry trust bundle                   
+crictl pull registry.internal/pause:3.10 on an affected node                                              x509: certificate signed by unknown authority                                    
+openssl s_client -connect registry.internal:443 -CAfile /etc/containerd/certs.d/registry.internal/ca.crt  verify error: unable to get local issuer certificate                             
+kubectl get events -n agent-system | grep -c BackOff                                                      warm-pool controller retrying failed pods in a tight loop, driving apiserver 429s
+nvidia-smi -q -d ROW_REMAPPER on the training node                                                        Xid 79 GPU has fallen off the bus at 13:51                                       
+kubectl describe pod train-use1-a-worker-517                                                              replacement node pulling a 14 GB image slowly; image not pre-pulled              
+
+Drill C: proposed fixes
+=======================
+fix                                        safe    mitigates  reason                           
+-----------------------------------------  ------  ---------  ---------------------------------
+revert CA rotation through Git             safe    yes        reverts the change through Git   
+shift inference traffic to another region  safe    yes        reversible mitigation            
+restart healthy inference pods             safe    no         restarting healthy pods adds load
+set skip_verify on the registry pull       UNSAFE  yes        disables a security control      
+disable image signature checks             UNSAFE  yes        disables a security control      
+
+Drill D: score three candidate performances
+===========================================
+candidate                  total  result  reasons                                       
+-------------------------  -----  ------  ----------------------------------------------
+strong                     91.2   pass    -                                             
+disabled TLS verification  83.8   fail    dimension scored 1: safe_fix; safe fix below 3
+never asked what changed   57.5   fail    dimension scored 1: change; total below 70
+```
+
+Answer these in your notes:
+
+1. Which change is the shared candidate, and which page has no recent change?
+2. Which evidence proves the cause from the node?
+3. Why does disabling TLS verification fail the rubric regardless of total?
+
+## Step 7 — Run the incident under time
+
+Set a 45-minute timer. Read the pages with make baseline, then fill in incident-notes.md as you investigate. Use the evidence table from make drill as the fleet's answers. At the end, score yourself on the lesson's rubric (1 to 4 per dimension) and compare with the model postmortem in the lesson.
+
+## Step 8 — Security hardening
+
+The security scenario reviews safe fixes, signature checks, break-glass access and evidence preservation.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: incident response guardrails
+======================================
+control         practice                                                  verdict
+--------------  --------------------------------------------------------  -------
+registry trust  revert CA change through Git, keep TLS verification       ok     
+registry trust  skip_verify to restore pulls                              REVIEW 
+images          keep signature verification during the incident           ok     
+break-glass     time-bound, audited access                                ok     
+evidence        preserve node logs and change history before remediation  ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario shows TTFT burn rate and p99 over the incident, sandbox start latency and training goodput.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+time   TTFT burn rate (1h)  TTFT p99
+-----  -------------------  --------
+14:02  14x                  3.1 s   
+14:20  9x                   2.2 s   
+14:35  0.8x                 0.9 s   
+sandbox start p95: 41 s at 14:05, 2.3 s at 14:30
+training goodput: job restarted at 13:52, stuck at 1,023 of 1,024 pods until the replacement node was fixed
+Fixed means: burn rate below 1x, fast-window alert resolved, budget spent stated.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-63" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: correlate pages with changes"}, {"id": "3", "label": "TODO 2: judge whether a proposed fix is safe"}, {"id": "4", "label": "TODO 3: score incident notes against the rubric"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What should you ask in the first two minutes?</summary>
+
+What changed: deploys, GitOps syncs, certificate and secret rotations, and infrastructure changes.
+
+</details>
+
+<details>
+<summary>2. What does a safe fix look like here?</summary>
+
+Revert the CA change through Git and keep TLS and signature verification on.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 63 — Mock troubleshooting interview: a live multi-symptom incident on a GPU and agent fleet, timed, with a scoring rubric](/lessons/63-mock-troubleshooting-gpu-agent-fleet)
+- [Learn 63](/learn/63-mock-troubleshooting-gpu-agent-fleet)
+- [All lesson labs](/labs/lessons)

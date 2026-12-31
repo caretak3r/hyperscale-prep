@@ -1,0 +1,432 @@
+---
+title: "Lab 61 — Agent platform capstone: capacity math, cost per task, layered SLOs and kill-switch time-to-stop"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 61 — Agent platform capstone: capacity math, cost per task, layered SLOs and kill-switch time-to-stop
+
+Lesson: [Lesson 61 — Agent runtime infra capstone: designing an agent platform for 10K concurrent agents — gateway, memory, sandbox, browser and observability layers on Kubernetes/GPU cells, capacity math, SLOs, cost per agent task and the security review](/lessons/61-agent-platform-capstone-10k) · Learn: [Learn 61](/learn/61-agent-platform-capstone-10k) · Code: [labs/lessons/61-agent-platform-capstone-10k](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/61-agent-platform-capstone-10k) · About 60-90 minutes
+
+## Goal
+
+You'll reproduce the capstone's capacity and cost math in code, compose task availability from serial dependent calls, and measure how long a layered kill switch takes to stop running agents. Then you'll replay the Tuesday incident and see which signals move together.
+
+Lesson 61 is the agent runtime capstone: designing an agent platform for 10K concurrent agents, with gateway, memory, sandbox, browser and observability layers, capacity math, SLOs, cost per task and a security review. This lab turns its worked examples into code you can change and check.
+
+This lab pulls together the labs for [Lesson 52](/labs/lessons/52-mcp-a2a-gateways-fleet-scale), [Lesson 53](/labs/lessons/53-agent-memory-context-infrastructure), [Lesson 54](/labs/lessons/54-sandboxed-agent-execution-scale), [Lesson 56](/labs/lessons/56-agent-observability-evaluation), [Lesson 57](/labs/lessons/57-agent-ui-protocols-durable-execution) and [Lesson 58](/labs/lessons/58-agent-identity-delegated-authorization).
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of the capstone's capacity, cost, availability and kill-switch math with the lesson's assumed values. It does not run an agent platform, and prices and rates are examples for the arithmetic.
+
+```mermaid
+flowchart LR
+  C["10K concurrent agents"] --> L["Little's law: tasks/s"]
+  L --> M["Model calls/s and tokens/s"]
+  L --> S["Sandboxes, browsers, streams"]
+  M --> K["Cost per task"]
+  S --> P["Cells: 4 + 1 spare"]
+  K --> B["Budgets and kill switch"]
+```
+
+## Concepts you'll use
+
+**Capacity starts from Little's law.** Arrival rate is concurrency divided by mean task length. Every other number follows from steps, tokens and shares.
+
+**Serial dependencies multiply failure.** A task with 20 serial calls at 99.9% each succeeds at most about 98% of the time unless retries or fallbacks help.
+
+**A kill switch must stop running work.** Blocking new runs is not enough if existing tokens stay valid.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 61 — Agent runtime infra capstone: designing an agent platform for 10K concurrent agents — gateway, memory, sandbox, browser and observability layers on Kubernetes/GPU cells, capacity math, SLOs, cost per agent task and the security review](/lessons/61-agent-platform-capstone-10k), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/61-agent-platform-capstone-10k
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_capacity (test_exercises.Todo1.test_capacity) ... ERROR
+test_cost (test_exercises.Todo2.test_cost) ... ERROR
+test_layered (test_exercises.Todo3.test_layered) ... ERROR
+test_kill (test_exercises.Todo4.test_kill) ... ERROR
+Ran 4 tests in 0.001s
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_capacity (test_exercises.Todo1.test_capacity) ... ok
+test_cost (test_exercises.Todo2.test_cost) ... ok
+test_layered (test_exercises.Todo3.test_layered) ... ok
+test_kill (test_exercises.Todo4.test_kill) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: capacity for 10,000 concurrent agents
+===============================================
+quantity                        result      
+------------------------------  ------------
+task arrival rate               27.8 tasks/s
+peak arrival rate               55.6 tasks/s
+model calls                     833 calls/s 
+output tokens                   416667 tok/s
+input tokens                    6.67M tok/s 
+uncached prefill                2.00M tok/s 
+live sandboxes                  6000        
+warm pool                       1000 members
+live browsers                   1500        
+streams                         10000       
+model calls per cell (4 cells)  208 calls/s 
+
+Cost per task
+=============
+component  cost   
+---------  -------
+cached     $0.0168
+uncached   $0.0720
+output     $0.0600
+sandbox    $0.0012
+browser    $0.0006
+total      $0.1506
+token share of cost: 98.80%
+```
+
+## Step 3 — TODO 1: compute platform capacity
+
+Compute and return a dict with: tasks_per_s = concurrent / task_s; peak_tasks_per_s = tasks_per_s * peak_factor; steps_per_task = task_s / step_s; calls_per_s = concurrent / step_s; output_tok_s = calls_per_s * output_per_step; input_tok_s = calls_per_s * input_per_step; uncached_input_tok_s = input_tok_s * (1 - prefix_hit); sandboxes = concurrent * sandbox_share; claims_per_s = sandboxes / task_s; peak_claims_per_s = claims_per_s * peak_factor; warm_pool = peak_claims_per_s * refill_s; browsers = concurrent * browser_share; streams = concurrent; per_cell_calls_per_s = calls_per_s / cells.
+
+Edit `capacity` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Follow the lesson's table row by row.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def capacity(concurrent, task_s=360, step_s=12, input_per_step=8000, output_per_step=500, prefix_hit=0.7,
+             sandbox_share=0.6, browser_share=0.15, peak_factor=2, refill_s=30, cells=4):
+    tasks = concurrent / task_s
+    calls = concurrent / step_s
+    inp = calls * input_per_step
+    sandboxes = concurrent * sandbox_share
+    claims = sandboxes / task_s
+    return {"tasks_per_s": tasks, "peak_tasks_per_s": tasks * peak_factor, "steps_per_task": task_s / step_s,
+            "calls_per_s": calls, "output_tok_s": calls * output_per_step, "input_tok_s": inp,
+            "uncached_input_tok_s": inp * (1 - prefix_hit), "sandboxes": sandboxes, "claims_per_s": claims,
+            "peak_claims_per_s": claims * peak_factor, "warm_pool": claims * peak_factor * refill_s,
+            "browsers": concurrent * browser_share, "streams": concurrent, "per_cell_calls_per_s": calls / cells}
+```
+
+</details>
+
+## Step 4 — TODO 2: compute cost per agent task
+
+prices defaults to dict(cached=0.10, uncached=1.00, output=4.00) per million tokens. Per task: cached input = steps * input_per_step * prefix_hit; uncached input = steps * input_per_step * (1 - prefix_hit); output = steps * output_per_step. Token costs are tokens * price / 1e6. Sandbox cost = sandbox_share * 0.5 vCPU * task_h * vcpu_hour. Browser cost = browser_share * 1 vCPU * task_h * vcpu_hour. Return dict with cached, uncached, output, sandbox, browser, total and token_share (token costs / total).
+
+Edit `task_cost` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Compute tokens per task first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def task_cost(steps=30, input_per_step=8000, output_per_step=500, prefix_hit=0.7, prices=None,
+              sandbox_share=0.6, browser_share=0.15, task_h=0.1, vcpu_hour=0.04):
+    p = prices or {"cached": 0.10, "uncached": 1.00, "output": 4.00}
+    cached = steps * input_per_step * prefix_hit * p["cached"] / 1e6
+    uncached = steps * input_per_step * (1 - prefix_hit) * p["uncached"] / 1e6
+    output = steps * output_per_step * p["output"] / 1e6
+    sandbox = sandbox_share * 0.5 * task_h * vcpu_hour
+    browser = browser_share * 1.0 * task_h * vcpu_hour
+    total = cached + uncached + output + sandbox + browser
+    return {"cached": cached, "uncached": uncached, "output": output, "sandbox": sandbox, "browser": browser,
+            "total": total, "token_share": (cached + uncached + output) / total if total else 0.0}
+```
+
+</details>
+
+## Step 5 — TODO 3: compose task availability from dependent calls
+
+A task makes calls serial dependent calls. Without retries, task availability = per_call ** calls. With retries, each call may be attempted 1 + retries times, so the per-call success becomes 1 - (1 - per_call) ** (1 + retries), assuming independent attempts. Return dict with task_availability, per_call_effective and calls.
+
+Edit `layered_availability` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Retry improves each call.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def layered_availability(calls, per_call=0.999, retries=0):
+    eff = 1 - (1 - per_call) ** (1 + retries)
+    return {"task_availability": eff ** calls, "per_call_effective": eff, "calls": calls}
+```
+
+</details>
+
+## Step 6 — TODO 4: measure kill-switch time-to-stop
+
+runs is a list of dicts with id, token_age_s and step_s (time until its next action). After the switch: if cancel_runs, every run stops immediately (0 s). Else a run stops when its token expires (token_ttl_s - token_age_s, at least 0), because its next actions are rejected; if block_new is False, nothing stops (return None for that run). Return dict with per_run (dict id -> seconds or None), last_stop_s (max over runs, None if any never stops) and actions_after_switch (number of runs that perform at least one more action after the switch, i.e. stop time is None or greater than step_s).
+
+Edit `kill_switch_stop` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Handle cancellation first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def kill_switch_stop(runs, block_new=True, cancel_runs=False, token_ttl_s=600):
+    per = {}
+    for r in runs:
+        if cancel_runs:
+            per[r["id"]] = 0
+        elif not block_new:
+            per[r["id"]] = None
+        else:
+            per[r["id"]] = max(0, token_ttl_s - r.get("token_age_s", 0))
+    vals = list(per.values())
+    last = None if any(v is None for v in vals) else (max(vals) if vals else 0)
+    after = sum(1 for r in runs if per[r["id"]] is None or per[r["id"]] > r.get("step_s", 0))
+    return {"per_run": per, "last_stop_s": last, "actions_after_switch": after}
+```
+
+</details>
+
+## Step 7 — Break it: failure drill
+
+Drill A doubles steps per task and lowers the prefix hit rate. Drill B composes task availability from serial calls with and without retries. Drill C compares kill-switch modes. Drill D replays the Tuesday incident signals.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: steps per task double (loops and retries), prefix hit rate drops
+=========================================================================
+case                   cost per task  cost per day at 2.4M tasks
+---------------------  -------------  --------------------------
+baseline               $0.1506        $361440                   
+steps per task 60      $0.2994        $718560                   
+prefix hit 70% -> 30%  $0.2370        $568800                   
+both                   $0.4722        $1133280                  
+
+Drill B: layered availability
+=============================
+serial calls  retries per call  task availability
+------------  ----------------  -----------------
+5             0                 99.501%          
+5             1                 100.000%         
+20            0                 98.019%          
+20            1                 99.998%          
+30            0                 97.043%          
+30            1                 99.997%          
+60            0                 94.174%          
+60            1                 99.994%          
+
+Drill C: kill switch
+====================
+switch                                      last run stopped after  runs acting after switch
+------------------------------------------  ----------------------  ------------------------
+nothing blocked                             never                   5 of 5                  
+new runs blocked only                       595 s                   4 of 5                  
+layered: block, revoke tokens, cancel runs  0 s                     0 of 5                  
+'New runs blocked only' models tokens that stay valid; running agents keep acting until their tokens expire.
+
+Drill D: the Tuesday incident, one SDK release at 14:00
+=======================================================
+signal             13:50  14:05
+-----------------  -----  -----
+warm_hit           0.97   0.04 
+steps_per_task     30     47   
+task_success       0.93   0.81 
+content_in_traces  no     yes  
+All four moved together at 14:00: claims set spec.env (cold starts), retries on timeouts (more steps),
+tools timing out (lower success), and prompt capture into a shared trace project (cross-tenant exposure).
+```
+
+Answer these in your notes:
+
+1. Which cost lever changed cost the most in Drill A?
+2. How many serial calls at 99.9% keep task availability above 98%?
+3. Why did blocking new runs not stop running agents?
+
+## Step 8 — Security hardening
+
+The security scenario walks the capstone security review layer by layer and flags prompt capture into a shared trace project.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: capstone review by layer
+==================================
+layer         control                                                    verdict
+------------  ---------------------------------------------------------  -------
+identity      registered agent workloads, RFC 8693 delegated tokens      ok     
+gateway       registered MCP servers only, no token passthrough          ok     
+execution     gVisor or microVM, no cloud identity, default-deny egress  ok     
+supply chain  signed, digest-pinned harnesses, skills and images         ok     
+data          per-tenant memory, content capture off                     ok     
+data          prompt capture into a shared trace project                 REVIEW 
+weights       agent cells have no route or IAM to weight buckets         ok     
+approvals     bound approvals with step-up for irreversible actions      ok     
+blast radius  per-task budgets, fan-out caps, layered kill switch        ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports task success, first-event latency, sandbox claim-to-ready, cell headroom and layered availability.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+task success: 9,280 of 10,000 (92.80%), target 90%
+first event p99 2.4 s, target 2 s for 99%
+sandbox claim-to-ready: 98.6% under 1000 ms (agent_sandbox_claim_startup_latency_ms bucket le=1000)
+cell headroom: cell-1 34%, cell-2 28%, cell-3 22%, cell-4 17% (target 20%)
+20 serial calls at 99.9%: task availability at most 98.02%
+Example SLOs: task success >= 90%; first event <= 2 s for 99%; sandbox ready <= 1 s for 99%; cell headroom >= 20%.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-61" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute platform capacity"}, {"id": "3", "label": "TODO 2: compute cost per agent task"}, {"id": "4", "label": "TODO 3: compose task availability from dependent calls"}, {"id": "5", "label": "TODO 4: measure kill-switch time-to-stop"}, {"id": "6", "label": "Ran the failure drill and explained what happened"}, {"id": "7", "label": "Completed the security-hardening step"}, {"id": "8", "label": "Recorded the SRE/SLI check"}, {"id": "9", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. How do you get arrival rate from concurrency?</summary>
+
+Divide concurrency by mean task length (Little's law).
+
+</details>
+
+<details>
+<summary>2. Why is task availability lower than per-call availability?</summary>
+
+A task needs every serial dependent call to succeed, so probabilities multiply.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 61 — Agent runtime infra capstone: designing an agent platform for 10K concurrent agents — gateway, memory, sandbox, browser and observability layers on Kubernetes/GPU cells, capacity math, SLOs, cost per agent task and the security review](/lessons/61-agent-platform-capstone-10k)
+- [Learn 61](/learn/61-agent-platform-capstone-10k)
+- [All lesson labs](/labs/lessons)
