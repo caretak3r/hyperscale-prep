@@ -1,0 +1,342 @@
+---
+title: "Lab 71 — Rack-scale inference: disaggregated prefill/decode, KV transfer over NVLink vs RDMA, and replica replacement"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 71 — Rack-scale inference: disaggregated prefill/decode, KV transfer over NVLink vs RDMA, and replica replacement
+
+Lesson: [Lesson 71 — Rack-scale inference serving on NVL72: disaggregated prefill/decode and wide expert parallelism inside one NVLink domain, NIXL KV transfer over NVLink vs RDMA, ComputeDomain-backed replicas, the blast radius of an 18-tray replica, whole-partition scaling and upgrades, and securing KV-cache movement between tenants](/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep) · Learn: [Learn 71](/learn/71-rack-scale-inference-nvl72-disagg-wide-ep) · Code: [labs/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep) · About 60-90 minutes
+
+## Goal
+
+You'll size prefill and decode pools for a disaggregated inference replica, compare KV transfer time over NVLink and RDMA, and plan replacement of failed replicas from spare partitions. Then you'll break the system with slow transfers, imbalanced experts and too few spares.
+
+Lesson 71 covers rack-scale inference serving on NVL72: disaggregated prefill/decode and wide expert parallelism inside one NVLink domain, NIXL KV transfer over NVLink vs RDMA, and replica groups. This lab simulates those tradeoffs with assumed bandwidths, because an NVL72 rack is not available at home.
+
+This lab builds on the [Lesson 22 lab](/labs/lessons/22-prefill-decode-disagg-moe-serving) on prefill/decode disaggregation and MoE serving, and the [Lesson 70 lab](/labs/lessons/70-rack-scale-gpu-nvl72-operations) on rack-scale operations.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** with assumed throughputs, KV sizes and fabric bandwidths. It does not run vLLM, NIXL, wide expert parallelism or NVL72 hardware, and your RTX 3090 cannot reproduce NVLink domains across trays.
+
+```mermaid
+flowchart LR
+  R["Router"] --> P["Prefill workers"]
+  P -->|"KV transfer: NVLink or RDMA"| D["Decode workers"]
+  D --> O["Tokens"]
+  F["Failed replica group"] --> S["Spare partition"]
+```
+
+## Concepts you'll use
+
+**Disaggregation separates prefill and decode.** Prefill and decode have different resource needs; KV cache moves from prefill workers to decode workers.
+
+**Transfer fabric affects TTFT.** KV transfer over NVLink is faster than over RDMA across racks; slow transfers add to TTFT.
+
+**Replicas are groups of trays.** A replica can be a group of trays; replacing a failed replica needs a spare whole partition.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 71 — Rack-scale inference serving on NVL72: disaggregated prefill/decode and wide expert parallelism inside one NVLink domain, NIXL KV transfer over NVLink vs RDMA, ComputeDomain-backed replicas, the blast radius of an 18-tray replica, whole-partition scaling and upgrades, and securing KV-cache movement between tenants](/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_size (test_exercises.Todo1.test_size) ... ERROR
+test_transfer (test_exercises.Todo2.test_transfer) ... ERROR
+test_replace (test_exercises.Todo3.test_replace) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_size (test_exercises.Todo1.test_size) ... ok
+test_transfer (test_exercises.Todo2.test_transfer) ... ok
+test_replace (test_exercises.Todo3.test_replace) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: 20 requests/s, 4,000 input and 500 output tokens
+==========================================================
+pool     workers  GPUs
+-------  -------  ----
+prefill  2        8   
+decode   4        16  
+total    6        24  
+KV transfer for 4,000 tokens over NVLink: 1311 MB in 2.68 ms
+```
+
+## Step 3 — TODO 1: size prefill and decode pools
+
+Compute demand: prefill tokens/s = request_rate * input_tokens; decode tokens/s = request_rate * output_tokens. Workers needed = ceil(demand / throughput per worker) for each pool. Return dict with prefill_workers, decode_workers, prefill_gpus, decode_gpus (workers * gpus_per_worker) and total_gpus.
+
+Edit `size_pools` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Use math.ceil.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def size_pools(request_rate, input_tokens, output_tokens, prefill_tps, decode_tps, gpus_per_worker=4):
+    import math
+    pw = math.ceil(request_rate * input_tokens / prefill_tps)
+    dw = math.ceil(request_rate * output_tokens / decode_tps)
+    return {"prefill_workers": pw, "decode_workers": dw, "prefill_gpus": pw * gpus_per_worker,
+            "decode_gpus": dw * gpus_per_worker, "total_gpus": (pw + dw) * gpus_per_worker}
+```
+
+</details>
+
+## Step 4 — TODO 2: compute KV transfer time
+
+KV size in bytes = tokens * kv_bytes_per_token. Default bandwidths in GB/s: nvlink 600, rdma 50, ethernet 12.5 (use bandwidth_gbps if given). Transfer ms = overhead_ms + bytes / (bandwidth GB/s * 1e9) * 1000. Return dict with kv_mb (bytes / 1e6), transfer_ms and fabric.
+
+Edit `kv_transfer_ms` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Convert units carefully.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+BANDWIDTH = {"nvlink": 600.0, "rdma": 50.0, "ethernet": 12.5}
+
+
+def kv_transfer_ms(tokens, kv_bytes_per_token, fabric, bandwidth_gbps=None, overhead_ms=0.5):
+    b = tokens * kv_bytes_per_token
+    bw = bandwidth_gbps if bandwidth_gbps else BANDWIDTH[fabric]
+    return {"kv_mb": b / 1e6, "transfer_ms": overhead_ms + b / (bw * 1e9) * 1000, "fabric": fabric}
+```
+
+</details>
+
+## Step 5 — TODO 3: replace failed replica groups from spares
+
+replicas is the number of serving replicas, failed is the number that failed, spares is the number of spare whole partitions. Replaced = min(failed, spares). Serving after = replicas - failed + replaced. Return dict with replaced, serving_after, capacity_fraction (serving_after / replicas), meets_slo_capacity (bool, serving_after >= ttft_slo_replicas) and spares_left.
+
+Edit `replace_replicas` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Simple arithmetic.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def replace_replicas(replicas, failed, spares, ttft_slo_replicas):
+    replaced = min(failed, spares)
+    after = replicas - failed + replaced
+    return {"replaced": replaced, "serving_after": after, "capacity_fraction": after / replicas if replicas else 0.0,
+            "meets_slo_capacity": after >= ttft_slo_replicas, "spares_left": spares - replaced}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A changes input length and shows how prefill and decode pools grow. Drill B compares KV transfer time over NVLink, RDMA and Ethernet for growing prompts. Drill C replaces failed replica groups from spare partitions.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: input length changes pool balance
+==========================================
+input tokens  prefill workers  decode workers  total GPUs
+------------  ---------------  --------------  ----------
+1000          1                4               20        
+4000          2                4               24        
+16000         8                4               48        
+64000         32               4               144       
+
+Drill B: KV transfer by fabric
+==============================
+prompt tokens  KV MB  NVLink ms  RDMA ms  Ethernet ms
+-------------  -----  ---------  -------  -----------
+1000           328    1.0        7.1      26.7       
+4000           1311   2.7        26.7     105.4      
+16000          5243   9.2        105.4    419.9      
+64000          20972  35.5       419.9    1678.2     
+Assumed effective bandwidths: NVLink 600 GB/s, RDMA 50 GB/s, Ethernet 12.5 GB/s, plus 0.5 ms overhead.
+
+Drill C: replica failures and spare partitions, 8 replicas, need 7 to hold the TTFT SLO
+=======================================================================================
+failed  spares  replaced  serving after  capacity  meets SLO capacity
+------  ------  --------  -------------  --------  ------------------
+1       1       1         8              100.00%   yes               
+2       1       1         7              87.50%    yes               
+2       2       2         8              100.00%   yes               
+3       0       0         5              62.50%    no
+```
+
+Answer these in your notes:
+
+1. Which pool grew as input length increased?
+2. How much slower was RDMA than NVLink for a 64K-token prompt?
+3. When did replica replacement fail to keep SLO capacity?
+
+## Step 7 — Security hardening
+
+The security scenario reviews KV transfer security, tenant isolation per replica group, weights and router access.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: rack-scale inference
+==============================
+control         configuration                                        verdict
+--------------  ---------------------------------------------------  -------
+KV transfer     within one tenant's NVLink domain or encrypted RDMA  ok     
+KV transfer     plaintext across shared fabric                       REVIEW 
+replica groups  one tenant per replica group                         ok     
+weights         loaded from signed, digest-pinned artifacts          ok     
+router          authenticated, per-tenant quotas                     ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports KV transfer latency, failed transfers, replica availability and spare partitions.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+KV transfer p50 2.8 ms, p99 6.0 ms (NVLink)
+failed transfers 3 of 200,000; expired KV requests 12
+replica availability: 8 of 8 ready replica groups
+spare whole partitions: 1 per cell
+Example SLOs: TTFT within target including transfer; at least 1 spare partition per cell.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-71" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: size prefill and decode pools"}, {"id": "3", "label": "TODO 2: compute KV transfer time"}, {"id": "4", "label": "TODO 3: replace failed replica groups from spares"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why disaggregate prefill and decode?</summary>
+
+They have different compute and memory profiles, so separate pools can be sized and scaled independently.
+
+</details>
+
+<details>
+<summary>2. Why keep spare partitions?</summary>
+
+So a failed replica group can be replaced without dropping below the capacity needed for the TTFT SLO.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 71 — Rack-scale inference serving on NVL72: disaggregated prefill/decode and wide expert parallelism inside one NVLink domain, NIXL KV transfer over NVLink vs RDMA, ComputeDomain-backed replicas, the blast radius of an 18-tray replica, whole-partition scaling and upgrades, and securing KV-cache movement between tenants](/lessons/71-rack-scale-inference-nvl72-disagg-wide-ep)
+- [Learn 71](/learn/71-rack-scale-inference-nvl72-disagg-wide-ep)
+- [All lesson labs](/labs/lessons)

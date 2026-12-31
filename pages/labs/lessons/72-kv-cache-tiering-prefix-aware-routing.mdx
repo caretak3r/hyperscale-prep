@@ -1,0 +1,410 @@
+---
+title: "Lab 72 — KV cache tiering and prefix reuse: measure prefix caching on your RTX 3090 and simulate tiered KV storage"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 72 — KV cache tiering and prefix reuse: measure prefix caching on your RTX 3090 and simulate tiered KV storage
+
+Lesson: [Lesson 72 — KV-cache tiering and prefix-aware routing at rack scale: HBM → Grace memory → local NVMe → shared object tiers via NIXL, LMCache and Dynamo's KV block manager, precise prefix-cache routing from KV events, hit-rate SLOs and capacity math, eviction and stale-index failure modes, and securing offloaded KV](/lessons/72-kv-cache-tiering-prefix-aware-routing) · Learn: [Learn 72](/learn/72-kv-cache-tiering-prefix-aware-routing) · Code: [labs/lessons/72-kv-cache-tiering-prefix-aware-routing](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/72-kv-cache-tiering-prefix-aware-routing) · About 60-90 minutes
+
+## Goal
+
+You'll measure how reusing a cached prefix changes time to first token for a small model on your RTX 3090, with a CPU fallback. Then you'll simulate a tiered KV cache (GPU memory, host memory, NVMe, object storage), route requests by prefix, and break the system with cache thrashing and a cold tier.
+
+Lesson 72 covers KV cache tiering and prefix-aware routing at rack scale: HBM to Grace memory to local NVMe to shared object tiers, LMCache and Dynamo KV block management, and router indexes. This lab measures real prefix reuse on one GPU and simulates the tiers and routing you cannot run at home.
+
+This lab builds on the [Lesson 21 lab](/labs/lessons/21-inference-serving-slos-ttft-tpot-kvcache) on inference SLOs and KV cache admission.
+
+## What this lab simulates, and what it doesn't
+
+The GPU step runs a real model (Qwen2.5-0.5B-Instruct by default) and measures prefix reuse with the transformers KV cache. The tier and routing scenarios are **simulations** with assumed tier latencies; they do not run LMCache, Dynamo, NIXL or a router, and one GPU cannot reproduce Grace memory or rack-scale tiers.
+
+```mermaid
+flowchart LR
+  Q["Request with shared prefix"] --> R["Prefix-aware router"]
+  R --> G["GPU HBM: prefix KV"]
+  G -->|"evicted"| H["Host memory"]
+  H -->|"evicted"| N["Local NVMe"]
+  N -->|"evicted"| O["Shared object tier"]
+  G --> P["Prefill only new tokens"]
+```
+
+## Concepts you'll use
+
+**Prefix reuse saves prefill.** If a request shares a prefix with an earlier one and its KV blocks are still cached, prefill only processes the new tokens.
+
+**Tiers trade capacity for latency.** GPU memory is fastest and smallest; host memory, NVMe and object storage hold more but load KV more slowly.
+
+**Prefix-aware routing raises hit rates.** Sending requests with the same prefix to the same replica keeps its cache warm.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 72 — KV-cache tiering and prefix-aware routing at rack scale: HBM → Grace memory → local NVMe → shared object tiers via NIXL, LMCache and Dynamo's KV block manager, precise prefix-cache routing from KV events, hit-rate SLOs and capacity math, eviction and stale-index failure modes, and securing offloaded KV](/lessons/72-kv-cache-tiering-prefix-aware-routing), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/72-kv-cache-tiering-prefix-aware-routing
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_lookup (test_exercises.Todo1.test_lookup) ... ERROR
+test_route (test_exercises.Todo2.test_route) ... ERROR
+test_tiers (test_exercises.Todo3.test_tiers) ... ERROR
+Ran 3 tests in 0.002s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_lookup (test_exercises.Todo1.test_lookup) ... ok
+test_route (test_exercises.Todo2.test_route) ... ok
+test_tiers (test_exercises.Todo3.test_tiers) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: repeated prefixes that fit in GPU memory
+==================================================
+hits by tier: {'gpu': 54, 'host': 0, 'nvme': 0, 'object': 0}; recomputes: 6; mean TTFT cost 30.0 ms
+```
+
+## Step 3 — TODO 1: find which tier holds a prefix and its load cost
+
+tiers is a dict tier name -> set or list of prefixes stored there. Check tiers in order: gpu, host, nvme, object. tier_latency_ms maps tier -> load latency. If the prefix is in a tier, return dict with tier (name), load_ms (tier latency) and hit True. If not found anywhere, return tier 'recompute', load_ms recompute_ms and hit False.
+
+Edit `tier_lookup` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Check tiers in order.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def tier_lookup(prefix, tiers, tier_latency_ms, recompute_ms):
+    for t in ("gpu", "host", "nvme", "object"):
+        if prefix in tiers.get(t, ()):
+            return {"tier": t, "load_ms": tier_latency_ms[t], "hit": True}
+    return {"tier": "recompute", "load_ms": recompute_ms, "hit": False}
+```
+
+</details>
+
+## Step 4 — TODO 2: route requests by prefix or round robin
+
+requests is a list of prefix ids in order. replicas is the number of replicas. Each replica has an LRU cache of cache_slots prefixes. policy is 'round_robin' (replica = index % replicas) or 'prefix' (send to the replica that already caches the prefix, choosing the lowest replica index if several do; otherwise to the replica with the fewest cached prefixes, ties lowest index). After routing, the chosen replica caches the prefix (most recently used). Return dict with assignment (list of replica indexes), hits (requests whose prefix was cached on the chosen replica), hit_rate and per_replica_hits (list).
+
+Edit `route_prefix` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Track LRU lists per replica.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def route_prefix(requests, replicas, policy, cache_slots=4):
+    caches = [[] for _ in range(replicas)]
+    assignment, hits = [], 0
+    per = [0] * replicas
+    for i, p in enumerate(requests):
+        if policy == "round_robin":
+            r = i % replicas
+        else:
+            owners = [j for j in range(replicas) if p in caches[j]]
+            if owners:
+                r = owners[0]
+            else:
+                r = min(range(replicas), key=lambda j: (len(caches[j]), j))
+        if p in caches[r]:
+            hits += 1
+            per[r] += 1
+            caches[r].remove(p)
+        caches[r].append(p)
+        if len(caches[r]) > cache_slots:
+            caches[r].pop(0)
+        assignment.append(r)
+    return {"assignment": assignment, "hits": hits, "hit_rate": hits / len(requests) if requests else 0.0, "per_replica_hits": per}
+```
+
+</details>
+
+## Step 5 — TODO 3: simulate tiered KV cache with eviction
+
+accesses is a list of prefix ids. sizes maps tier -> capacity in prefixes, for tiers gpu, host, nvme, object. Each tier is LRU. On access: find the first tier holding the prefix. If found, count a hit for that tier, remove it from that tier and insert it into gpu as most recently used. If not found, count a recompute and insert it into gpu. Whenever a tier exceeds its capacity, evict its least recently used prefix into the next lower tier; an overflow from object is dropped. Return dict with hits (dict tier -> count), recomputes, dropped, ttft_ms (list of load cost per access: tier latency on hit, recompute_ms otherwise) and mean_ttft_ms.
+
+Edit `simulate_tiers` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Implement insertion with cascading eviction.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+ORDER = ["gpu", "host", "nvme", "object"]
+
+
+def _insert(store, sizes, tier_idx, prefix):
+    dropped = 0
+    tier = ORDER[tier_idx]
+    if prefix in store[tier]:
+        store[tier].remove(prefix)
+    store[tier].append(prefix)
+    while len(store[tier]) > sizes.get(tier, 0):
+        victim = store[tier].pop(0)
+        if tier_idx + 1 < len(ORDER):
+            dropped += _insert(store, sizes, tier_idx + 1, victim)
+        else:
+            dropped += 1
+    return dropped
+
+
+def simulate_tiers(accesses, sizes, tier_latency_ms, recompute_ms):
+    store = {t: [] for t in ORDER}
+    hits = {t: 0 for t in ORDER}
+    recomputes, dropped = 0, 0
+    ttft = []
+    for p in accesses:
+        found = None
+        for t in ORDER:
+            if p in store[t]:
+                found = t
+                break
+        if found:
+            hits[found] += 1
+            store[found].remove(p)
+            ttft.append(tier_latency_ms[found])
+        else:
+            recomputes += 1
+            ttft.append(recompute_ms)
+        dropped += _insert(store, sizes, 0, p)
+    return {"hits": hits, "recomputes": recomputes, "dropped": dropped, "ttft_ms": ttft,
+            "mean_ttft_ms": sum(ttft) / len(ttft) if ttft else 0.0}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A grows the working set beyond GPU memory so hits move to host, NVMe and object tiers and then to recomputation. Drill B compares round robin with prefix-aware routing. Drill C increases the number of distinct prefixes.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: working set grows beyond GPU memory
+============================================
+distinct prefixes  gpu hits  host hits  nvme hits  object hits  recomputes  dropped  mean TTFT cost ms
+-----------------  --------  ---------  ---------  -----------  ----------  -------  -----------------
+4                  12        0          0          0            4           0        75.0             
+8                  0         24         0          0            8           0        81.0             
+16                 0         0          48         0            16          0        105.0            
+32                 0         0          0          96           32          0        187.5            
+80                 0         0          0          0            320         260      300.0            
+Tier capacities: gpu 4, host 8, nvme 16, object 32 prefixes. Latencies: gpu 0, host 8, nvme 40, object 150, recompute 300 ms.
+
+Drill B: round robin vs prefix-aware routing, 3 replicas with 4 cache slots each
+================================================================================
+policy       hits  hit rate  hits per replica
+-----------  ----  --------  ----------------
+round_robin  92    30.67%    26, 35, 31      
+prefix       202   67.33%    57, 75, 70      
+
+Drill C: prefix routing with many distinct prefixes per replica
+===============================================================
+distinct prefixes  policy       hit rate
+-----------------  -----------  --------
+6                  round_robin  62.75%  
+6                  prefix       98.50%  
+12                 round_robin  32.50%  
+12                 prefix       97.00%  
+24                 round_robin  16.00%  
+24                 prefix       48.00%  
+48                 round_robin  6.75%   
+48                 prefix       21.75%
+```
+
+Answer these in your notes:
+
+1. At which working-set size did hits move from GPU to lower tiers?
+2. How did prefix-aware routing change the hit rate?
+3. Why does prefix reuse produce the same logits as a cold prefill?
+
+## Step 7 — Measure prefix reuse on your RTX 3090
+
+Install the dependencies in a virtual environment (first run downloads about 1 GB of model weights):
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install torch transformers
+nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv
+python3 gpu_prefix_cache.py
+```
+
+CPU fallback, if you have no GPU available:
+
+```bash
+LAB_DEVICE=cpu python3 gpu_prefix_cache.py
+```
+
+**Expected (illustrative, not measured on a GPU here):** the prefix reuse and full reuse TTFT are lower than the cold TTFT, more so for longer shared prefixes, and both logits-match columns say yes. On CPU the absolute times are higher.
+
+Optional: serve the same model with vLLM and its automatic prefix caching, send requests that share a long system prompt, and compare the prefix cache hit ratio with the cold run.
+
+## Step 8 — Security hardening
+
+The security scenario reviews prefix cache isolation across tenants, encryption of lower tiers and KV transfer security.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: KV cache tiers
+========================
+control              configuration                                                  verdict
+-------------------  -------------------------------------------------------------  -------
+prefix cache         cache keys include tenant or adapter identity                  ok     
+prefix cache         shared across tenants without isolation (timing side channel)  REVIEW 
+host and NVMe tiers  encrypted at rest                                              ok     
+object tier          per-tenant keys, lifecycle deletion                            ok     
+KV transfer          authenticated connections between nodes                        ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports GPU-tier and external-tier hit ratios and the recompute ratio.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+GPU-tier hit ratio: 0.00%
+external-tier hit ratio: 90.00%
+recompute ratio: 10.00%
+The outcome SLI is TTFT for follow-up turns; hit ratios are the levers.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-72" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: find which tier holds a prefix and its load cost"}, {"id": "3", "label": "TODO 2: route requests by prefix or round robin"}, {"id": "4", "label": "TODO 3: simulate tiered KV cache with eviction"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why does prefix reuse reduce TTFT?</summary>
+
+The KV cache of the shared prefix is reused, so prefill only processes the new tokens.
+
+</details>
+
+<details>
+<summary>2. Why route by prefix?</summary>
+
+Requests with the same prefix land on the replica that already caches it, raising hit rates.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 72 — KV-cache tiering and prefix-aware routing at rack scale: HBM → Grace memory → local NVMe → shared object tiers via NIXL, LMCache and Dynamo's KV block manager, precise prefix-cache routing from KV events, hit-rate SLOs and capacity math, eviction and stale-index failure modes, and securing offloaded KV](/lessons/72-kv-cache-tiering-prefix-aware-routing)
+- [Learn 72](/learn/72-kv-cache-tiering-prefix-aware-routing)
+- [All lesson labs](/labs/lessons)

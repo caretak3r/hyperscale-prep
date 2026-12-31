@@ -1,0 +1,370 @@
+---
+title: "Lab 73 — Quantization and speculative decoding: measure precision tradeoffs on your RTX 3090 and simulate draft acceptance"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 73 — Quantization and speculative decoding: measure precision tradeoffs on your RTX 3090 and simulate draft acceptance
+
+Lesson: [Lesson 73 — Quantized and speculative serving as a platform product: FP8/NVFP4 weights and KV-cache quantization as release artifacts with accuracy gates, speculative decoding (EAGLE-3 drafts, MTP) with acceptance-rate SLOs and capacity math, serving benchmarks as regression gates on every engine bump, and securing derived artifacts](/lessons/73-quantized-speculative-serving-platform) · Learn: [Learn 73](/learn/73-quantized-speculative-serving-platform) · Code: [labs/lessons/73-quantized-speculative-serving-platform](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/73-quantized-speculative-serving-platform) · About 60-90 minutes
+
+## Goal
+
+You'll compare fp32, fp16, bf16 and weight-only int8 and int4 for a small model on your RTX 3090, with a CPU fallback, and gate releases on accuracy. Then you'll simulate speculative decoding with different draft lengths and acceptance rates, and break it with low acceptance.
+
+Lesson 73 covers quantized and speculative serving as a platform product: FP8/NVFP4 weights and KV cache quantization as release artifacts with accuracy gates, and speculative decoding. This lab measures real precision tradeoffs on one GPU and simulates speculative decoding.
+
+## What this lab simulates, and what it doesn't
+
+The GPU step measures real weight memory and perplexity for different precisions. Its int8 and int4 modes simulate weight-only quantization in PyTorch and dequantize for compute, so they show memory and accuracy but not the speed of FP8, NVFP4 or quantized kernels. Speculative decoding is a **simulation** with independent acceptance probabilities; it does not run a draft model.
+
+```mermaid
+flowchart LR
+  B["Base model"] --> Q["Quantize: fp8, int8, int4"]
+  Q --> G["Accuracy gate vs base"]
+  G --> R["Release artifact by digest"]
+  D["Draft model"] --> V["Target verifies draft tokens"]
+  V --> A["Accepted tokens: speedup"]
+```
+
+## Concepts you'll use
+
+**Quantization trades memory for accuracy.** Lower precision reduces weight memory and can change outputs; releases need accuracy gates.
+
+**Speculative decoding drafts tokens.** A draft model proposes several tokens and the target model verifies them in one pass. Speedup depends on acceptance.
+
+**Low acceptance can slow decoding.** If drafts are often rejected, the extra draft work costs more than it saves.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 73 — Quantized and speculative serving as a platform product: FP8/NVFP4 weights and KV-cache quantization as release artifacts with accuracy gates, speculative decoding (EAGLE-3 drafts, MTP) with acceptance-rate SLOs and capacity math, serving benchmarks as regression gates on every engine bump, and securing derived artifacts](/lessons/73-quantized-speculative-serving-platform), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/73-quantized-speculative-serving-platform
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_gate (test_exercises.Todo1.test_gate) ... ERROR
+test_spec (test_exercises.Todo2.test_spec) ... ERROR
+test_choose (test_exercises.Todo3.test_choose) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_gate (test_exercises.Todo1.test_gate) ... ok
+test_spec (test_exercises.Todo2.test_spec) ... ok
+test_choose (test_exercises.Todo3.test_choose) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.004s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: quantized artifacts through the accuracy gate
+=======================================================
+artifact          base score  candidate score  drop   gate
+----------------  ----------  ---------------  -----  ----
+fp8 weights       0.812       0.809            0.003  pass
+int8 weight-only  0.812       0.806            0.006  pass
+speculative decoding, draft length 4, acceptance 85%: acceptance rate 84.65%, mean tokens per step 3.67, speedup 2.04x
+```
+
+## Step 3 — TODO 1: gate a quantized artifact on accuracy
+
+Return dict with drop (base_score - candidate_score), passed (bool) and reasons (sorted list). Fail if drop > max_drop: reason 'accuracy drop'. Fail if signed is False: reason 'unsigned artifact'. passed is True if reasons is empty.
+
+Edit `accuracy_gate` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Collect reasons.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def accuracy_gate(base_score, candidate_score, max_drop=0.01, signed=True):
+    drop = base_score - candidate_score
+    reasons = []
+    if drop > max_drop + 1e-12:
+        reasons.append("accuracy drop")
+    if not signed:
+        reasons.append("unsigned artifact")
+    return {"drop": drop, "passed": not reasons, "reasons": sorted(reasons)}
+```
+
+</details>
+
+## Step 4 — TODO 2: simulate speculative decoding speedup
+
+Simulate steps speculative steps. In each step the draft proposes draft_len tokens. Each drafted token is accepted independently with probability accept_prob, stopping at the first rejection. The target always produces one extra token (the correction or bonus token). Tokens per step = accepted + 1. Time per step = 1 + draft_len * draft_cost (target pass costs 1). Use random.Random(seed). Return dict with acceptance_rate (accepted draft tokens / drafted tokens), mean_accept_length (mean tokens per step), speedup (mean_accept_length / time per step, relative to one token per target pass) and drafted.
+
+Edit `spec_decode` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Loop over steps and draft tokens.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def spec_decode(draft_len, accept_prob, draft_cost=0.2, steps=1000, seed=0):
+    import random
+    rng = random.Random(seed)
+    accepted_total, drafted, tokens = 0, 0, 0
+    for _ in range(steps):
+        accepted = 0
+        for _ in range(draft_len):
+            drafted += 1
+            if rng.random() < accept_prob:
+                accepted += 1
+            else:
+                break
+        accepted_total += accepted
+        tokens += accepted + 1
+    mean_len = tokens / steps if steps else 0.0
+    step_time = 1 + draft_len * draft_cost
+    return {"acceptance_rate": accepted_total / drafted if drafted else 0.0, "mean_accept_length": mean_len,
+            "speedup": mean_len / step_time, "drafted": drafted}
+```
+
+</details>
+
+## Step 5 — TODO 3: choose the draft length with best speedup
+
+For each draft length in candidates, run spec_decode(draft_len, accept_prob, draft_cost). Return dict with best_len, best_speedup and results (list of dicts with draft_len and speedup, in candidate order). Ties choose the smaller draft length.
+
+Edit `choose_draft_len` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Track the best.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def choose_draft_len(accept_prob, candidates=(1, 2, 3, 4, 6, 8), draft_cost=0.2):
+    results = []
+    for k in candidates:
+        r = spec_decode(k, accept_prob, draft_cost)
+        results.append({"draft_len": k, "speedup": r["speedup"]})
+    best = sorted(results, key=lambda x: (-x["speedup"], x["draft_len"]))[0]
+    return {"best_len": best["draft_len"], "best_speedup": best["speedup"], "results": results}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A runs release gates on artifacts with accuracy drops and missing signatures. Drill B varies acceptance and draft length. Drill C picks the best draft length for each acceptance level.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: release gates
+======================
+artifact                      drop   gate  reasons                         
+----------------------------  -----  ----  --------------------------------
+fp8                           0.003  pass  -                               
+int4, large drop              0.041  fail  accuracy drop                   
+int8 unsigned                 0.005  fail  unsigned artifact               
+int4 unsigned and large drop  0.052  fail  accuracy drop, unsigned artifact
+
+Drill B: speculative decoding speedup by acceptance and draft length
+====================================================================
+accept prob  draft 1  draft 2  draft 4  draft 8
+-----------  -------  -------  -------  -------
+95.00%       1.63x    2.04x    2.53x    2.87x  
+80.00%       1.51x    1.74x    1.84x    1.64x  
+60.00%       1.33x    1.40x    1.28x    0.95x  
+30.00%       1.08x    0.99x    0.78x    0.54x  
+Draft cost is 0.2 of a target pass per drafted token. Speedup below 1.00x means speculation slows decoding.
+
+Drill C: best draft length
+==========================
+accept prob  best draft length  speedup
+-----------  -----------------  -------
+95.00%       8                  2.87x  
+80.00%       4                  1.84x  
+60.00%       2                  1.40x  
+30.00%       1                  1.08x
+```
+
+Answer these in your notes:
+
+1. Which artifacts failed the gate, and why?
+2. When did speculation slow decoding?
+3. How did the best draft length change with acceptance?
+
+## Step 7 — Compare precision on your RTX 3090
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install torch transformers
+python3 gpu_quantization.py
+```
+
+CPU fallback:
+
+```bash
+LAB_DEVICE=cpu python3 gpu_quantization.py
+```
+
+**Expected (illustrative, not measured on a GPU here):** fp16 and bf16 use about half the weight memory of fp32 with similar perplexity, and int4 usually has the highest perplexity. On the CPU fallback measured on the build machine, weight memory was 1885 MiB (fp32), 942 MiB (fp16 and bf16), 861 MiB (int8 weight-only) and 691 MiB (int4 weight-only), with perplexity 2.51, 2.51, 2.50, 2.49 and 3.67. The int8 and int4 savings are smaller than a quarter or an eighth because the tied embedding weights (about 136M of the model's 494M parameters) stay unquantized. The int8 and int4 modes simulate quantization in PyTorch and dequantize for compute, so they show memory and accuracy, not quantized-kernel speed. Feed the perplexity results into your accuracy gate: a large perplexity increase corresponds to a quality drop.
+
+## Step 8 — Security hardening
+
+The security scenario reviews artifact signing, quantization code, eval suites and draft model provenance.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: quantized release artifacts
+=====================================
+control            configuration                                    verdict
+-----------------  -----------------------------------------------  -------
+artifacts          signed and pinned by digest                      ok     
+artifacts          downloaded from public hub without verification  REVIEW 
+quantization code  pinned versions, reviewed                        ok     
+eval suite         pinned, results recorded per digest              ok     
+draft models       same provenance checks as target models          ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports acceptance rate and length, inter-token latency and quality gate results.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+acceptance rate 79.72%; acceptance length 3.32
+inter-token latency p50: 9.8 ms without speculation, 6.1 ms with speculation (illustrative)
+quality gate: 5 of 5 quantized artifacts passed on the pinned eval suite
+Example SLOs: ITL within target per traffic class; every released artifact passes the quality gate.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-73" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: gate a quantized artifact on accuracy"}, {"id": "3", "label": "TODO 2: simulate speculative decoding speedup"}, {"id": "4", "label": "TODO 3: choose the draft length with best speedup"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why gate quantized artifacts on accuracy?</summary>
+
+Lower precision can change model outputs, so each artifact must be checked against the base on a pinned eval suite.
+
+</details>
+
+<details>
+<summary>2. What determines speculative decoding speedup?</summary>
+
+How many drafted tokens are accepted per step compared with the extra cost of drafting.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 73 — Quantized and speculative serving as a platform product: FP8/NVFP4 weights and KV-cache quantization as release artifacts with accuracy gates, speculative decoding (EAGLE-3 drafts, MTP) with acceptance-rate SLOs and capacity math, serving benchmarks as regression gates on every engine bump, and securing derived artifacts](/lessons/73-quantized-speculative-serving-platform)
+- [Learn 73](/learn/73-quantized-speculative-serving-platform)
+- [All lesson labs](/labs/lessons)

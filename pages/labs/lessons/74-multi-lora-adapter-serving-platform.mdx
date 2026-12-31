@@ -1,0 +1,391 @@
+---
+title: "Lab 74 — Multi-LoRA serving: train adapters on your RTX 3090, manage adapter residency and route by adapter affinity"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 74 — Multi-LoRA serving: train adapters on your RTX 3090, manage adapter residency and route by adapter affinity
+
+Lesson: [Lesson 74 — Multi-LoRA and adapter serving as a platform product: adapter residency and dynamic loading in vLLM, adapter-affinity routing in an InferencePool, capacity math for swaps vs dedicated replicas, per-adapter eval and benchmark gates, and securing tenant adapters](/lessons/74-multi-lora-adapter-serving-platform) · Learn: [Learn 74](/learn/74-multi-lora-adapter-serving-platform) · Code: [labs/lessons/74-multi-lora-adapter-serving-platform](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/74-multi-lora-adapter-serving-platform) · About 75-90 minutes
+
+## Goal
+
+You'll train two small LoRA adapters on Qwen2.5-0.5B on your RTX 3090, with a CPU fallback, and see how each adapter changes the base model's answers. Then you'll simulate adapter residency with loading and eviction, route requests by adapter affinity, and break the system with adapter churn.
+
+Lesson 74 covers multi-LoRA and adapter serving as a platform product: adapter residency and dynamic loading in vLLM, adapter-affinity routing in an InferencePool, and capacity. This lab trains real adapters on one GPU and simulates residency and routing across replicas.
+
+## What this lab simulates, and what it doesn't
+
+The GPU step trains two real LoRA adapters on one small base model and measures adapter switching. Residency and routing are **simulations** with assumed load costs; they do not run vLLM multi-LoRA or an InferencePool router.
+
+```mermaid
+flowchart LR
+  Q["Request for adapter X"] --> R["Router: adapter affinity"]
+  R --> S1["Replica 1: base + resident adapters"]
+  R --> S2["Replica 2: base + resident adapters"]
+  S1 -->|"adapter not resident"| L["Load adapter, maybe evict LRU"]
+```
+
+## Concepts you'll use
+
+**Adapters share a base model.** LoRA adapters are small weight deltas. One base model can serve many adapters if they fit in adapter slots.
+
+**Loading adapters costs time.** If a request needs an adapter that is not resident, the server loads it, which adds latency and may evict another adapter.
+
+**Adapter-affinity routing improves residency.** Routing requests for the same adapter to replicas that already have it loaded reduces loads.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 74 — Multi-LoRA and adapter serving as a platform product: adapter residency and dynamic loading in vLLM, adapter-affinity routing in an InferencePool, capacity math for swaps vs dedicated replicas, per-adapter eval and benchmark gates, and securing tenant adapters](/lessons/74-multi-lora-adapter-serving-platform), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/74-multi-lora-adapter-serving-platform
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_memory (test_exercises.Todo1.test_memory) ... ERROR
+test_residency (test_exercises.Todo2.test_residency) ... ERROR
+test_route (test_exercises.Todo3.test_route) ... ERROR
+Ran 3 tests in 0.002s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_memory (test_exercises.Todo1.test_memory) ... ok
+test_residency (test_exercises.Todo2.test_residency) ... ok
+test_route (test_exercises.Todo3.test_route) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.002s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: adapter memory estimates (fp16)
+=========================================
+adapter                         memory   
+------------------------------  ---------
+Qwen2.5-0.5B, rank 8, q and v   1.38 MB  
+7B-class, rank 16, q and v      16.78 MB 
+70B-class, rank 16, q, k, v, o  167.77 MB
+one replica, 2 slots, 2 adapters: loads 2, hits 58, load fraction 3.33%
+```
+
+## Step 3 — TODO 1: estimate LoRA adapter memory
+
+A LoRA adapter for one linear layer of size hidden x hidden has 2 * hidden * rank parameters (A and B). Total parameters = layers * targets * 2 * hidden * rank. Return memory in MB = parameters * bytes_per_param / 1e6.
+
+Edit `adapter_memory_mb` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Multiply.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def adapter_memory_mb(hidden, layers, rank, targets=2, bytes_per_param=2):
+    params = layers * targets * 2 * hidden * rank
+    return params * bytes_per_param / 1e6
+```
+
+</details>
+
+## Step 4 — TODO 2: simulate adapter slots with LRU eviction
+
+requests is a list of adapter ids in order for one replica. The replica holds up to slots adapters, LRU. If the requested adapter is resident, it is a hit (cost hit_ms). Otherwise it is a load (cost load_ms), and if all slots are full the least recently used adapter is evicted. Return dict with hits, loads, evictions, load_fraction and added_latency_ms (total cost).
+
+Edit `simulate_residency` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Keep an LRU list.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def simulate_residency(requests, slots, load_ms=50, hit_ms=0):
+    lru = []
+    hits = loads = evictions = 0
+    cost = 0.0
+    for a in requests:
+        if a in lru:
+            hits += 1
+            lru.remove(a)
+            cost += hit_ms
+        else:
+            loads += 1
+            cost += load_ms
+            if len(lru) >= slots:
+                lru.pop(0)
+                evictions += 1
+        lru.append(a)
+    n = len(requests)
+    return {"hits": hits, "loads": loads, "evictions": evictions, "load_fraction": loads / n if n else 0.0, "added_latency_ms": cost}
+```
+
+</details>
+
+## Step 5 — TODO 3: route requests by adapter affinity
+
+requests is a list of adapter ids. replicas is the number of replicas, each with slots adapter slots and LRU. policy is 'round_robin' (replica = index % replicas) or 'affinity' (choose a replica where the adapter is resident with the fewest queued requests so far, ties lowest index; otherwise the replica with the fewest loads so far, ties lowest index). After routing, update that replica's residency as in simulate_residency. Return dict with loads, hits, load_fraction and per_replica_loads (list).
+
+Edit `route_adapters` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Reuse LRU logic per replica.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def route_adapters(requests, replicas, slots, policy):
+    caches = [[] for _ in range(replicas)]
+    loads_per = [0] * replicas
+    count = [0] * replicas
+    hits = loads = 0
+    for i, a in enumerate(requests):
+        if policy == "round_robin":
+            r = i % replicas
+        else:
+            owners = [j for j in range(replicas) if a in caches[j]]
+            if owners:
+                r = min(owners, key=lambda j: (count[j], j))
+            else:
+                r = min(range(replicas), key=lambda j: (loads_per[j], count[j], j))
+        count[r] += 1
+        if a in caches[r]:
+            hits += 1
+            caches[r].remove(a)
+        else:
+            loads += 1
+            loads_per[r] += 1
+            if len(caches[r]) >= slots:
+                caches[r].pop(0)
+        caches[r].append(a)
+    n = len(requests)
+    return {"loads": loads, "hits": hits, "load_fraction": loads / n if n else 0.0, "per_replica_loads": loads_per}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A increases distinct adapters relative to slots on one replica. Drill B compares round robin with adapter-affinity routing. Drill C uses skewed adapter popularity.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: more distinct adapters than slots on one replica
+=========================================================
+distinct adapters  slots  loads  evictions  load fraction  added latency ms
+-----------------  -----  -----  ---------  -------------  ----------------
+2                  2      2      0          0.50%          100             
+2                  4      2      0          0.50%          100             
+4                  2      202    200        50.50%         10100           
+4                  4      4      0          1.00%          200             
+8                  2      308    306        77.00%         15400           
+8                  4      206    202        51.50%         10300           
+16                 2      338    336        84.50%         16900           
+16                 4      278    274        69.50%         13900           
+
+Drill B: round robin vs adapter-affinity routing, 3 replicas, 4 slots each
+==========================================================================
+distinct adapters  policy       loads  load fraction  loads per replica
+-----------------  -----------  -----  -------------  -----------------
+6                  round_robin  218    36.33%         68, 68, 82       
+6                  affinity     6      1.00%          2, 2, 2          
+12                 round_robin  411    68.50%         144, 133, 134    
+12                 affinity     12     2.00%          4, 4, 4          
+24                 round_robin  490    81.67%         159, 163, 168    
+24                 affinity     307    51.17%         102, 103, 102    
+
+Drill C: skewed adapter popularity
+==================================
+policy       loads  load fraction
+-----------  -----  -------------
+round_robin  206    34.33%       
+affinity     12     2.00%
+```
+
+Answer these in your notes:
+
+1. When did loads and evictions rise on one replica?
+2. How did affinity routing change the load fraction?
+3. Did the adapters you trained change the base model's answers as intended?
+
+## Step 7 — Train and serve LoRA adapters on your RTX 3090
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install torch transformers
+python3 gpu_lora.py
+```
+
+CPU fallback:
+
+```bash
+LAB_DEVICE=cpu LAB_STEPS=60 python3 gpu_lora.py
+```
+
+**Expected (CPU fallback measured on the build machine; GPU timing will differ):** training loss falls for both adapters; for "What is a pod?" adapter A answers starting with "PLATFORM:"; for "Say hello" adapter B answers "HELLO, HOW CAN I HELP YOU TODAY?"; the base model answers differently. Adapter A did not fully learn its prefix for the unseen "Say hello" prompt, which shows adapters specialize to their training data. Adapter switching by copying weights took well under a millisecond on CPU.
+
+## Step 8 — Security hardening
+
+The security scenario reviews adapter upload validation, tenant access, storage and residency.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: multi-LoRA serving
+============================
+control          configuration                                      verdict
+---------------  -------------------------------------------------  -------
+adapter upload   validate format and size, scan for unsafe content  ok     
+adapter access   tenant can use only its own adapters               ok     
+adapter access   adapter ids guessable across tenants               REVIEW 
+adapter storage  signed, digest-pinned, per-tenant encryption       ok     
+residency        no cross-tenant adapter reuse without permission   ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports adapter load fraction and per-adapter TTFT, TPOT and error rate.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+adapter load fraction with affinity routing: 2.00%
+adapter                         TTFT p99  TPOT p99  error rate
+------------------------------  --------  --------  ----------
+adapter-a                       420 ms    18 ms     0.2%      
+adapter-b                       610 ms    21 ms     0.4%      
+adapter-c (cold, often loaded)  1,450 ms  24 ms     1.1%      
+LoRA queue pressure: deferred requests 14 on the busiest pod
+Example SLOs: per-adapter TTFT and TPOT within target; adapter load fraction kept low.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-74" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: estimate LoRA adapter memory"}, {"id": "3", "label": "TODO 2: simulate adapter slots with LRU eviction"}, {"id": "4", "label": "TODO 3: route requests by adapter affinity"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why are LoRA adapters cheap to serve together?</summary>
+
+They are small weight deltas on a shared base model, so many can fit in GPU memory.
+
+</details>
+
+<details>
+<summary>2. Why route by adapter affinity?</summary>
+
+Requests go to replicas that already have the adapter loaded, reducing loads and evictions.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 74 — Multi-LoRA and adapter serving as a platform product: adapter residency and dynamic loading in vLLM, adapter-affinity routing in an InferencePool, capacity math for swaps vs dedicated replicas, per-adapter eval and benchmark gates, and securing tenant adapters](/lessons/74-multi-lora-adapter-serving-platform)
+- [Learn 74](/learn/74-multi-lora-adapter-serving-platform)
+- [All lesson labs](/labs/lessons)
