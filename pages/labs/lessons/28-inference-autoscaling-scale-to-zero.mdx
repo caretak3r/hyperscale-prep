@@ -1,0 +1,407 @@
+---
+title: "Lab 28 — Inference autoscaling: token and queue metrics, cold starts and scale-to-zero"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 28 — Inference autoscaling: token and queue metrics, cold starts and scale-to-zero
+
+Lesson: [Lesson 28 — AI/ML platform: inference autoscaling & scale-to-zero — token-metric HPA/KEDA, warm pools & GPU node provisioning latency](/lessons/28-inference-autoscaling-scale-to-zero) · Learn: [Learn 28](/learn/28-inference-autoscaling-scale-to-zero) · Code: [labs/lessons/28-inference-autoscaling-scale-to-zero](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/28-inference-autoscaling-scale-to-zero) · About 60-90 minutes
+
+## Goal
+
+You'll write an autoscaler that scales inference replicas on queue depth and tokens in flight instead of GPU utilization, add stabilization and a warm pool, and simulate scale-to-zero with cold starts. Then you'll watch oscillation and SLO burn.
+
+Lesson 28 covers inference autoscaling and scale-to-zero: token-metric HPA or KEDA, warm pools and GPU node provisioning latency. Its failures include oscillation when the scale-up window is shorter than cold start, and scaling on GPU utilization while TTFT burns. This lab simulates a controller.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of an HPA-like controller in discrete time steps. It does not run HPA, KEDA or the cluster autoscaler, and cold start is a fixed number of steps. The optional step, if you add one, would use real metrics.
+
+```mermaid
+flowchart LR
+  M["Metrics: queue depth, tokens waiting, TTFT"] --> A["Autoscaler: desired = ceil(demand / per-replica)"]
+  A --> S["Stabilization window"]
+  S --> R["Replicas: pending during cold start, then ready"]
+  R --> M
+  Z["Scale-to-zero + warm pool"] --> R
+```
+
+## Concepts you'll use
+
+**Scale on the signal users feel.** Queue depth, waiting requests, KV usage and TTFT predict SLO burn better than GPU utilization, which can be high while latency is fine or low while requests queue.
+
+**Cold start delays new capacity.** A new replica may need a node, weights and warm-up. If the autoscaler reacts again before new replicas are ready, it overshoots and oscillates.
+
+**Scale-to-zero trades cost for latency.** Scaling idle models to zero saves GPUs, but the first request waits for a cold start unless a warm pool or fast hydrate exists.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 28 — AI/ML platform: inference autoscaling & scale-to-zero — token-metric HPA/KEDA, warm pools & GPU node provisioning latency](/lessons/28-inference-autoscaling-scale-to-zero), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/28-inference-autoscaling-scale-to-zero
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_desired (test_exercises.Todo1.test_desired) ... ERROR
+test_lengths (test_exercises.Todo2.test_lengths) ... ERROR
+test_pending_awareness_reduces_events (test_exercises.Todo2.test_pending_awareness_reduces_events) ... ERROR
+test_zero (test_exercises.Todo3.test_zero) ... ERROR
+Ran 4 tests in 0.001s
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_desired (test_exercises.Todo1.test_desired) ... ok
+test_lengths (test_exercises.Todo2.test_lengths) ... ok
+test_pending_awareness_reduces_events (test_exercises.Todo2.test_pending_awareness_reduces_events) ... ok
+test_zero (test_exercises.Todo3.test_zero) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: desired replicas for queued tokens, target 10,000 tokens per replica
+==============================================================================
+queued tokens  desired (min 1)  desired (min 0)
+-------------  ---------------  ---------------
+0              1                0              
+5000           1                1              
+10000          1                1              
+25000          3                3              
+90000          9                9              
+500000         20               20             
+
+Autoscaler over a traffic step, counting pending replicas
+=========================================================
+demand:  10 10 10 10 10 10 35 35 35 35 35 35 35 35 35 35 35 35 35 35 20 20 20 20 20 20  8  8  8  8  8  8  8  8  8  8
+ready:    1  1  1  1  1  1  1  1  1  1  4  4  4  4  4  4  4  4  4  4  4  4  3  3  3  2  2  2  1  1  1  1  1  1  1  1
+total:    1  1  1  1  1  1  4  4  4  4  4  4  4  4  4  4  4  4  4  4  4  4  3  3  3  2  2  2  1  1  1  1  1  1  1  1
+steps over capacity: 4; scale events: 4
+```
+
+## Step 3 — TODO 1: compute desired replicas from queue and token metrics
+
+Return ceil(queued_tokens / target_tokens_per_replica), clamped to [min_replicas, max_replicas]. If queued_tokens is 0, return min_replicas (which may be 0 for scale-to-zero).
+
+Edit `desired_replicas` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+math.ceil.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+import math
+
+
+def desired_replicas(queued_tokens, target_tokens_per_replica, min_replicas=1, max_replicas=20):
+    want = math.ceil(queued_tokens / target_tokens_per_replica) if queued_tokens > 0 else 0
+    return max(min_replicas, min(max_replicas, want))
+```
+
+</details>
+
+## Step 4 — TODO 2: simulate the autoscaler over time
+
+demand is a list of demand per time step (in capacity units). Each step: ready replicas serve; pending replicas become ready after cold_start_steps steps. Compute utilization signal = demand / (per_replica_capacity * max(ready, 1)) if count_pending is False... Use this rule: observed capacity = per_replica_capacity * (ready + pending if count_pending else ready). desired = ceil(demand / per_replica_capacity * (ready + pending if count_pending else ready) / max(ready + pending if count_pending else ready, 1))? Simpler and standard HPA: desired = ceil(current_replicas_counted * demand / (per_replica_capacity * counted)), where counted = ready + pending if count_pending else ready, at least 1. desired = ceil(demand / per_replica_capacity). Scale up immediately if desired is greater than ready + pending when count_pending is True, or greater than ready alone when count_pending is False; in the second case add desired - ready new replicas, which repeats while earlier ones are still starting. Scale down only if desired &lt; ready for scale_down_delay consecutive steps, and remove one replica at a time. Return a dict with ready (list per step), replicas_series (ready + pending per step), slo_miss_steps (steps where demand > per_replica_capacity * ready), and scale_events (number of steps where replica count changed).
+
+Edit `simulate_autoscaler` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Track pending as a list of remaining steps.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+import math
+
+
+def simulate_autoscaler(demand, per_replica_capacity, cold_start_steps, count_pending, scale_down_delay=3, initial=1):
+    ready = initial
+    pending = []
+    below = 0
+    ready_series, total_series = [], []
+    misses = events = 0
+    for d in demand:
+        pending = [p - 1 for p in pending]
+        arrived = sum(1 for p in pending if p <= 0)
+        pending = [p for p in pending if p > 0]
+        ready += arrived
+        counted = ready + len(pending) if count_pending else ready
+        if counted == 0:
+            desired = math.ceil(d / per_replica_capacity)
+        else:
+            desired = math.ceil(counted * d / (per_replica_capacity * counted))
+        total = ready + len(pending)
+        # A controller that ignores pending replicas compares desired with ready only,
+        # so it requests the same new replicas again on every step while they start.
+        basis = total if count_pending else ready
+        if desired > basis:
+            pending += [cold_start_steps] * (desired - basis)
+            events += 1
+            below = 0
+        elif desired < ready:
+            below += 1
+            if below >= scale_down_delay:
+                ready -= 1
+                below = 0
+                events += 1
+        else:
+            below = 0
+        if d > per_replica_capacity * ready:
+            misses += 1
+        ready_series.append(ready)
+        total_series.append(ready + len(pending))
+    return {"ready": ready_series, "replicas_series": total_series, "slo_miss_steps": misses, "scale_events": events}
+```
+
+</details>
+
+## Step 5 — TODO 3: simulate scale-to-zero with a warm pool
+
+requests_per_step is a list of request counts. Start with 1 replica ready. If requests are 0 for idle_steps_before_zero consecutive steps, scale to warm_pool replicas (0 means zero). When a request arrives and no replica is ready, start cold_start_steps of cold start; requests during cold start are cold_delayed. Return a dict with cold_delayed (requests that arrived while nothing was ready), gpu_steps (sum of ready replicas over steps) and zero_steps (steps with zero ready replicas).
+
+Edit `scale_to_zero` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+A warm pool replica is always ready.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def scale_to_zero(requests_per_step, idle_steps_before_zero, cold_start_steps, warm_pool):
+    ready = 1
+    idle = 0
+    starting = None
+    cold = gpu_steps = zero = 0
+    for req in requests_per_step:
+        if starting is not None:
+            starting -= 1
+            if starting <= 0:
+                ready = max(ready, 1)
+                starting = None
+        if req == 0:
+            idle += 1
+            if idle >= idle_steps_before_zero and starting is None:
+                ready = warm_pool
+        else:
+            idle = 0
+            if ready == 0:
+                cold += req
+                if starting is None:
+                    starting = cold_start_steps
+        gpu_steps += ready
+        if ready == 0:
+            zero += 1
+    return {"cold_delayed": cold, "gpu_steps": gpu_steps, "zero_steps": zero}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A compares controllers that count and ignore pending replicas during cold start. Drill B lengthens cold start to model node provisioning. Drill C compares scale-to-zero with a warm pool of one replica.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: pending replicas not counted during a 4-step cold start
+================================================================
+count pending   total:  1  1  1  1  1  1  4  4  4  4  4  4  4  4  4  4  4  4  4  4  4  4  3  3  3  2  2  2  1  1  1  1  1  1  1  1
+ignore pending  total:  1  1  1  1  1  1  4  7 10 13 13 13 13 12 12 12 11 11 11 10 10 10  9  9  9  8  8  8  7  7  7  6  6  6  5  5
+controller      max replicas  scale events  steps over capacity
+--------------  ------------  ------------  -------------------
+count pending   4             4             4                  
+ignore pending  13            12            4                  
+
+Drill B: cold start grows to 8 steps (node provisioning)
+========================================================
+cold start steps  steps over capacity  scale events
+----------------  -------------------  ------------
+2                 2                    4           
+4                 4                    4           
+8                 8                    4           
+Long cold starts mean capacity arrives late; warm pools or pre-provisioned nodes shorten them.
+
+Drill C: scale-to-zero versus a warm pool
+=========================================
+policy          requests delayed by cold start  GPU-steps used  steps at zero
+--------------  ------------------------------  --------------  -------------
+scale to zero   33                              8               27           
+warm pool of 1  0                               35              0
+```
+
+Answer these in your notes:
+
+1. Why does ignoring pending replicas cause extra scale-ups?
+2. How does a longer cold start affect steps over capacity?
+3. What does a warm pool cost, and what does it save?
+
+## Step 7 — Security hardening
+
+The security scenario reviews autoscaler permissions, metrics endpoint protection and maximum replica bounds.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: autoscaling
+=====================
+control                   configuration                      verdict                
+------------------------  ---------------------------------  -----------------------
+autoscaler identity       scale own Deployments only         ok                     
+autoscaler identity       cluster-admin                      REVIEW                 
+metrics endpoint          authenticated, NetworkPolicy       ok                     
+external scaler           signed or authenticated queries    ok                     
+max replicas              bounded to quota                   ok                     
+max replicas              unbounded                          REVIEW: cost exhaustion
+scale-to-zero activation  only from trusted request metrics  ok                     
+
+An attacker who can inflate metrics or remove max replica bounds can exhaust GPU quota and budget.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports the share of steps within capacity and scale events for different controller settings.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson (simulated)
+=====================================
+controller                     steps within capacity  scale events
+-----------------------------  ---------------------  ------------
+pending counted, cold start 4  88.89%                 4           
+pending ignored, cold start 4  88.89%                 12          
+pending counted, cold start 8  77.78%                 4           
+Example SLOs: TTFT within target for 99% of requests during scale-up; scale from zero to ready within the cold-start budget.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-28" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute desired replicas from queue and token metrics"}, {"id": "3", "label": "TODO 2: simulate the autoscaler over time"}, {"id": "4", "label": "TODO 3: simulate scale-to-zero with a warm pool"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why scale inference on queue or token metrics?</summary>
+
+They reflect waiting work and SLO risk, while GPU utilization can be misleading.
+
+</details>
+
+<details>
+<summary>2. Why count pending replicas?</summary>
+
+Otherwise the controller keeps adding replicas while earlier ones are still starting, causing overshoot.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 28 — AI/ML platform: inference autoscaling & scale-to-zero — token-metric HPA/KEDA, warm pools & GPU node provisioning latency](/lessons/28-inference-autoscaling-scale-to-zero)
+- [Learn 28](/learn/28-inference-autoscaling-scale-to-zero)
+- [All lesson labs](/labs/lessons)

@@ -1,0 +1,350 @@
+---
+title: "Lab 26 — GPU cost attribution: allocation-based billing, restart waste and spot economics"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 26 — GPU cost attribution: allocation-based billing, restart waste and spot economics
+
+Lesson: [Lesson 26 — AI/ML platform: GPU cost attribution, reclaim & spot/preemptible economics on the fleet](/lessons/26-gpu-cost-attribution-reclaim-spot) · Learn: [Learn 26](/learn/26-gpu-cost-attribution-reclaim-spot) · Code: [labs/lessons/26-gpu-cost-attribution-reclaim-spot](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/26-gpu-cost-attribution-reclaim-spot) · About 60-90 minutes
+
+## Goal
+
+You'll attribute GPU cost to tenants from allocation records, separate reserved-idle cost, compute restart waste from spot preemptions, and decide when spot actually saves money. You'll also see why billing utilization instead of allocation hides idle reserved GPUs.
+
+Lesson 26 covers GPU cost attribution, reclaim and spot or preemptible economics. Its failures include bills that don't match cost tools because of missing labels, double counting MIG and parent GPUs, and spot savings lost to restart waste. This lab builds a small cost model.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** over synthetic allocation and interruption records with example prices. It does not read a real cloud bill, OpenCost or Karpenter interruption events, and your single RTX 3090 has no purchase options.
+
+```mermaid
+flowchart LR
+  U["Usage records: tenant, GPU, MIG profile, hours, purchase option"] --> A["Attribution: allocation hours by tenant"]
+  R["Reservations"] --> I["Reserved idle"]
+  A --> B["Chargeback report"]
+  I --> B
+  S["Spot interruptions and checkpoint age"] --> W["Restart waste"]
+  W --> E["Spot economics"]
+```
+
+## Concepts you'll use
+
+**Bill allocation, not utilization.** A reserved GPU costs money whether or not its SMs are busy. Charge tenants for what they reserved or allocated, and show idle reserved capacity separately.
+
+**Don't count MIG and the parent GPU twice.** If a GPU is split into MIG instances, meter either the MIG profile hours or the parent GPU hours, never both.
+
+**Spot savings depend on restart waste.** Preemption loses the work since the last checkpoint. If restarts waste more than the discount, spot costs more.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 26 — AI/ML platform: GPU cost attribution, reclaim & spot/preemptible economics on the fleet](/lessons/26-gpu-cost-attribution-reclaim-spot), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/26-gpu-cost-attribution-reclaim-spot
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_costs (test_exercises.Todo1.test_costs) ... ERROR
+test_none (test_exercises.Todo2.test_none) ... ERROR
+test_waste (test_exercises.Todo2.test_waste) ... ERROR
+test_savings (test_exercises.Todo3.test_savings) ... ERROR
+Ran 4 tests in 0.001s
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_costs (test_exercises.Todo1.test_costs) ... ok
+test_none (test_exercises.Todo2.test_none) ... ok
+test_waste (test_exercises.Todo2.test_waste) ... ok
+test_savings (test_exercises.Todo3.test_savings) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: chargeback from allocation records
+============================================
+tenant         cost
+-------------  ----
+reserved_idle  1470
+team-a         5040
+team-b         2880
+team-c         1575
+The MIG records for team-a are skipped because the parent GPU hours are already counted.
+Reserved idle is shown separately so finance sees capacity that was paid for but not allocated.
+```
+
+## Step 3 — TODO 1: attribute GPU cost by allocation
+
+records is a list of dicts with tenant, gpu_hours, mig (bool), parent_metered (bool) and purchase (reserved, on_demand or spot). prices maps purchase option to price per GPU-hour. Skip records where mig is True and parent_metered is True (the parent GPU is already counted). Return a dict tenant -> cost, plus a key reserved_idle if records contain dicts with tenant None and reserved_idle_hours; charge those at the reserved price.
+
+Edit `attribute_cost` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Accumulate into a dict.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def attribute_cost(records, prices):
+    out = {}
+    for r in records:
+        if r.get("tenant") is None:
+            out["reserved_idle"] = out.get("reserved_idle", 0.0) + r.get("reserved_idle_hours", 0) * prices["reserved"]
+            continue
+        if r.get("mig") and r.get("parent_metered"):
+            continue
+        out[r["tenant"]] = out.get(r["tenant"], 0.0) + r["gpu_hours"] * prices[r["purchase"]]
+    return out
+```
+
+</details>
+
+## Step 4 — TODO 2: compute restart waste from preemptions
+
+interruptions is a list of dicts with gpus, minutes_since_checkpoint and checkpointed_before_deadline (bool). Lost GPU-hours for an interruption = gpus * minutes_since_checkpoint / 60, plus a restart overhead of 5 minutes * gpus / 60 if it was not checkpointed before the deadline. Return a dict with lost_gpu_hours, waste_ratio (lost / gpu_hours_used, 0 if none used) and notice_handled (share of interruptions checkpointed before the deadline).
+
+Edit `restart_waste` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Count handled interruptions.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def restart_waste(interruptions, gpu_hours_used):
+    lost = 0.0
+    handled = 0
+    for i in interruptions:
+        lost += i["gpus"] * i["minutes_since_checkpoint"] / 60
+        if i["checkpointed_before_deadline"]:
+            handled += 1
+        else:
+            lost += 5 * i["gpus"] / 60
+    n = len(interruptions)
+    return {"lost_gpu_hours": lost, "waste_ratio": lost / gpu_hours_used if gpu_hours_used else 0.0,
+            "notice_handled": handled / n if n else 1.0}
+```
+
+</details>
+
+## Step 5 — TODO 3: decide whether spot saves money
+
+Effective spot cost = spot_price * gpu_hours * (1 + waste_ratio), because wasted GPU-hours must be redone. On-demand cost = on_demand_price * gpu_hours. Return a dict with on_demand_cost, spot_cost, savings (on_demand_cost - spot_cost) and use_spot (savings > 0).
+
+Edit `spot_savings` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Wasted hours are paid again.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def spot_savings(on_demand_price, spot_price, gpu_hours, waste_ratio):
+    od = on_demand_price * gpu_hours
+    sp = spot_price * gpu_hours * (1 + waste_ratio)
+    return {"on_demand_cost": od, "spot_cost": sp, "savings": od - sp, "use_spot": od - sp > 0}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A counts MIG instances on top of parent GPUs. Drill B compares allocation and utilization billing. Drill C compares restart waste with frequent and infrequent checkpoints, and checks a small spot discount against waste.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: counting MIG and parent GPUs
+=====================================
+method             team-a cost
+-----------------  -----------
+correct            5040       
+MIG counted twice  6300       
+
+Drill B: billing by utilization hides idle reserved GPUs
+========================================================
+billing basis      reserved pool cost shown
+-----------------  ------------------------
+allocation         6510                    
+utilization (55%)  3581                    
+Utilization-based billing makes the bill look smaller than what was reserved.
+
+Drill C: spot interruptions and checkpoint age
+==============================================
+case                                   lost GPU-hours  waste ratio  notices handled  spot savings  use spot
+-------------------------------------  --------------  -----------  ---------------  ------------  --------
+frequent checkpoints, notices handled  64              0.32%        100.00%          4.293e+04     yes     
+hourly checkpoints, missed notices     384             1.92%        0.00%            4.26e+04      yes     
+small discount (spot 2.90 vs on-demand 3.20), waste ratio 18.67%: savings -1448, use spot: False
+```
+
+Answer these in your notes:
+
+1. How much did double counting add to team-a's cost?
+2. Why does utilization billing understate reserved cost?
+3. When do spot savings turn negative?
+
+## Step 7 — Security hardening
+
+The security scenario reviews cost labels, billing export access and per-tenant report visibility.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: cost attribution
+==========================
+control                configuration                                  verdict
+---------------------  ---------------------------------------------  -------
+cost labels            tenant, SKU, purchase option; no user names    ok     
+cost labels            user emails or prompt text                     REVIEW 
+billing export bucket  private, encrypted, finance and platform only  ok     
+billing export bucket  readable by every tenant                       REVIEW 
+chargeback reports     each tenant sees only its own                  ok     
+label contract         admission requires tenant label                ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario computes restart waste, the share of reclaim notices handled, tier-1 replicas on spot and idle reserved capacity.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+restart waste: 0.44% of training GPU-hours
+reclaim notices handled: 90.00%
+tier-1 inference replicas on spot: 0
+idle reserved capacity: 700 GPU-hours of 3100 reserved (22.58%)
+Example SLOs: at least 95% of spot reclaims checkpoint before termination; restart waste <= 5% of training GPU-hours per week; zero tier-1 inference replicas on spot.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-26" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: attribute GPU cost by allocation"}, {"id": "3", "label": "TODO 2: compute restart waste from preemptions"}, {"id": "4", "label": "TODO 3: decide whether spot saves money"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why bill allocation rather than utilization?</summary>
+
+Reserved capacity costs money while idle, and utilization billing hides that cost.
+
+</details>
+
+<details>
+<summary>2. How is restart waste measured?</summary>
+
+GPU-hours lost since the last checkpoint, times GPUs, divided by GPU-hours used.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 26 — AI/ML platform: GPU cost attribution, reclaim & spot/preemptible economics on the fleet](/lessons/26-gpu-cost-attribution-reclaim-spot)
+- [Learn 26](/learn/26-gpu-cost-attribution-reclaim-spot)
+- [All lesson labs](/labs/lessons)

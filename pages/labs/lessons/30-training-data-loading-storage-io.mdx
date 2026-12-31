@@ -1,0 +1,354 @@
+---
+title: "Lab 30 — Training data loading: storage tiers, cache hit rates and I/O stalls"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 30 — Training data loading: storage tiers, cache hit rates and I/O stalls
+
+Lesson: [Lesson 30 — AI/ML platform: distributed training storage & data loading at scale — dataset streaming, caching tiers & I/O stalls](/lessons/30-training-data-loading-storage-io) · Learn: [Learn 30](/learn/30-training-data-loading-storage-io) · Code: [labs/lessons/30-training-data-loading-storage-io](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/30-training-data-loading-storage-io) · About 60-90 minutes
+
+## Goal
+
+You'll estimate data loader throughput across object storage, a shared file system and local NVMe cache, compute cache hit rates for sharded datasets, and measure how I/O stalls reduce GPU utilization. You'll also stream and cache a synthetic dataset on local disk.
+
+Lesson 30 covers distributed training storage and data loading: dataset streaming, caching tiers and I/O stalls. Its failures include GPUs waiting on data, caches too small for the working set, and metadata bottlenecks. This lab models throughput and stalls.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** with fixed tier bandwidths and a synthetic access trace. It does not run a parallel file system, object storage or a real DataLoader pipeline. The optional step measures your local disk only.
+
+```mermaid
+flowchart LR
+  O["Object storage"] --> F["Shared parallel file system"]
+  F --> N["Node-local NVMe cache"]
+  O --> N
+  N --> L["DataLoader workers: decode, augment"]
+  L --> G["GPU step"]
+```
+
+## Concepts you'll use
+
+**GPUs stall when data arrives late.** If the loader can't deliver a batch before the GPU finishes the previous step, the GPU waits. Data wait time is lost training throughput.
+
+**Caching tiers trade capacity and speed.** Local NVMe is fastest, shared parallel file systems are next, and object storage is cheapest but slower and higher latency.
+
+**Shuffle and epochs affect cache hits.** A cache smaller than the working set thrashes when samples are read in random order across epochs.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 30 — AI/ML platform: distributed training storage & data loading at scale — dataset streaming, caching tiers & I/O stalls](/lessons/30-training-data-loading-storage-io), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/30-training-data-loading-storage-io
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_limits (test_exercises.Todo1.test_limits) ... ERROR
+test_stall (test_exercises.Todo2.test_stall) ... ERROR
+test_hits (test_exercises.Todo3.test_hits) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_limits (test_exercises.Todo1.test_limits) ... ok
+test_stall (test_exercises.Todo2.test_stall) ... ok
+test_hits (test_exercises.Todo3.test_hits) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: batch 1.5 GB, compute 0.8 s per step, 8 workers at 0.3 GB/s, decode 5 GB/s
+====================================================================================
+tier                tier GB/s  loader GB/s  load s  wait s  GPU utilization
+------------------  ---------  -----------  ------  ------  ---------------
+object storage      0.4        0.4          3.75    2.95    21.33%         
+shared file system  2          2            0.75    0       100.00%        
+local NVMe cache    6          2.4          0.625   0       100.00%
+```
+
+## Step 3 — TODO 1: estimate loader throughput across tiers
+
+Throughput in GB/s is limited by the slowest of: the storage tier (tier_gbps), workers * per_worker_limit_gbps, and decode_limit_gbps. Return the minimum.
+
+Edit `loader_throughput` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+min of three.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def loader_throughput(tier_gbps, workers, per_worker_limit_gbps, decode_limit_gbps):
+    return min(tier_gbps, workers * per_worker_limit_gbps, decode_limit_gbps)
+```
+
+</details>
+
+## Step 4 — TODO 2: compute GPU stall from data wait
+
+Load time = batch_gb / throughput_gbps. With prefetching, the GPU waits max(0, load_time - compute_seconds) per step. Return a dict with load_seconds, wait_seconds and stall_fraction = wait / (wait + compute_seconds), and gpu_utilization = 1 - stall_fraction.
+
+Edit `stall_fraction` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Prefetch overlaps loading with compute.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def stall_fraction(batch_gb, throughput_gbps, compute_seconds):
+    load = batch_gb / throughput_gbps
+    wait = max(0.0, load - compute_seconds)
+    return {"load_seconds": load, "wait_seconds": wait, "stall_fraction": wait / (wait + compute_seconds),
+            "gpu_utilization": compute_seconds / (wait + compute_seconds)}
+```
+
+</details>
+
+## Step 5 — TODO 3: simulate a cache tier
+
+accesses is a list of sample ids in read order. Simulate an LRU cache holding cache_samples samples. Return the hit rate as a float (0 if no accesses).
+
+Edit `cache_hit_rate` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+collections.OrderedDict.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+from collections import OrderedDict
+
+
+def cache_hit_rate(accesses, cache_samples):
+    cache = OrderedDict()
+    hits = 0
+    for a in accesses:
+        if a in cache:
+            hits += 1
+            cache.move_to_end(a)
+        else:
+            cache[a] = True
+            if len(cache) > cache_samples:
+                cache.popitem(last=False)
+    return hits / len(accesses) if accesses else 0.0
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A varies DataLoader workers on local NVMe. Drill B reads directly from object storage. Drill C varies cache size against a shuffled 10,000-sample dataset over three epochs.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: worker count on local NVMe
+===================================
+workers  loader GB/s  stall 
+-------  -----------  ------
+1        0.3          84.00%
+2        0.6          68.00%
+4        1.2          36.00%
+8        2.4          0.00% 
+16       4.8          0.00% 
+
+Drill B: training reads directly from object storage
+====================================================
+loader 0.40 GB/s, wait 2.95 s per step, GPU utilization 21.33%
+
+Drill C: cache size versus working set (10,000 samples, 3 epochs, shuffled)
+===========================================================================
+cache samples  share of dataset  LRU hit rate
+-------------  ----------------  ------------
+1000           10.00%            0.34%       
+5000           50.00%            10.43%      
+9000           90.00%            44.80%      
+10000          100.00%           66.67%      
+With random shuffle, an LRU cache smaller than the dataset gets few hits across epochs.
+```
+
+Answer these in your notes:
+
+1. At how many workers does the loader stop being limited by workers?
+2. Why does reading from object storage stall the GPU?
+3. Why does LRU caching help little with a random shuffle and a small cache?
+
+## Step 7 — Optional: measure local disk and cache reads
+
+```bash
+mkdir -p /tmp/lab30 && cd /tmp/lab30
+dd if=/dev/zero of=shard.bin bs=1M count=1024 oflag=direct
+dd if=shard.bin of=/dev/null bs=1M iflag=direct
+dd if=shard.bin of=/dev/null bs=1M
+cd / && rm -rf /tmp/lab30
+```
+
+**Expected:** the direct read shows device throughput; the second read is faster because the page cache serves it. This shows the difference between a cold tier and a warm cache on one machine. Output is illustrative; results depend on your disk.
+
+## Step 8 — Security hardening
+
+The security scenario reviews dataset bucket permissions, node cache cleanup, encryption in transit and dataset provenance.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: training data
+=======================
+control             configuration                            verdict
+------------------  ---------------------------------------  -------
+dataset bucket      read-only for training identities        ok     
+dataset bucket      public or writable by jobs               REVIEW 
+node cache          encrypted local disk, cleaned after job  ok     
+node cache          left on shared nodes for other tenants   REVIEW 
+data in transit     TLS to object storage                    ok     
+dataset provenance  checksums or signatures recorded         ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports data wait per step and stall fraction per tier.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson (simulated)
+=====================================
+tier                data wait s/step  stall fraction
+------------------  ----------------  --------------
+object storage      2.95              78.67%        
+shared file system  0                 0.00%         
+local NVMe cache    0                 0.00%         
+Example SLOs: data stall below 5% of step time; cache hit rate above 90% for cached datasets.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-30" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: estimate loader throughput across tiers"}, {"id": "3", "label": "TODO 2: compute GPU stall from data wait"}, {"id": "4", "label": "TODO 3: simulate a cache tier"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What causes GPU stalls in data loading?</summary>
+
+The next batch is not ready when the GPU finishes the previous step.
+
+</details>
+
+<details>
+<summary>2. When does a cache tier help most?</summary>
+
+When the working set fits or access has locality, so repeated reads hit the cache.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 30 — AI/ML platform: distributed training storage & data loading at scale — dataset streaming, caching tiers & I/O stalls](/lessons/30-training-data-loading-storage-io)
+- [Learn 30](/learn/30-training-data-loading-storage-io)
+- [All lesson labs](/labs/lessons)

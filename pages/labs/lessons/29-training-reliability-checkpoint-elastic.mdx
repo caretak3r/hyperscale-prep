@@ -1,0 +1,358 @@
+---
+title: "Lab 29 — Training reliability: checkpoint interval, restart time and straggler detection"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 29 — Training reliability: checkpoint interval, restart time and straggler detection
+
+Lesson: [Lesson 29 — AI/ML platform: training job reliability at scale — checkpoint/restart, elastic training, straggler & failed-node detection](/lessons/29-training-reliability-checkpoint-elastic) · Learn: [Learn 29](/learn/29-training-reliability-checkpoint-elastic) · Code: [labs/lessons/29-training-reliability-checkpoint-elastic](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/29-training-reliability-checkpoint-elastic) · About 60-90 minutes
+
+## Goal
+
+You'll choose a checkpoint interval that minimizes lost work plus checkpoint overhead, compute goodput after failures and restarts, and detect stragglers and failed ranks from step times. Then you'll see how elastic restart changes recovery.
+
+Lesson 29 covers training job reliability at scale: checkpoint and restart, elastic training, and straggler and failed-node detection. Its failures include checkpoints too rare or too frequent, slow restarts, and stragglers that slow every rank. This lab models those tradeoffs.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** using analytic formulas and synthetic step times. It does not run distributed training, torch elastic or real checkpoints. On one RTX 3090 you can run a small single-GPU training loop, but multi-rank stragglers and node failures need several GPUs or nodes.
+
+```mermaid
+flowchart LR
+  T["Training steps"] --> C["Checkpoint every I minutes"]
+  F["Failure: node, GPU, NCCL timeout"] --> L["Lost work since last checkpoint"]
+  L --> R["Restart: reschedule, reload, resume"]
+  S["Step times per rank"] --> D["Straggler and failure detection"]
+  D --> R
+```
+
+## Concepts you'll use
+
+**Checkpoint interval is a tradeoff.** Frequent checkpoints reduce lost work but add overhead. The optimal interval balances checkpoint cost against expected lost work from failures.
+
+**Goodput excludes wasted time.** Training goodput is useful step time divided by wall time, including checkpoint overhead, lost work and restart time.
+
+**Stragglers slow synchronous training.** In synchronous data parallel training, every step waits for the slowest rank. Detecting a slow or failed rank early limits wasted time.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 29 — AI/ML platform: training job reliability at scale — checkpoint/restart, elastic training, straggler & failed-node detection](/lessons/29-training-reliability-checkpoint-elastic), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/29-training-reliability-checkpoint-elastic
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_interval (test_exercises.Todo1.test_interval) ... ERROR
+test_goodput (test_exercises.Todo2.test_goodput) ... ERROR
+test_short_interval_more_overhead (test_exercises.Todo2.test_short_interval_more_overhead) ... ERROR
+test_detect (test_exercises.Todo3.test_detect) ... ERROR
+Ran 4 tests in 0.001s
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_interval (test_exercises.Todo1.test_interval) ... ok
+test_goodput (test_exercises.Todo2.test_goodput) ... ok
+test_short_interval_more_overhead (test_exercises.Todo2.test_short_interval_more_overhead) ... ok
+test_detect (test_exercises.Todo3.test_detect) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: checkpoint takes 120 s, job MTBF 4 h
+==============================================
+Young interval: 1859 s (31.0 min); Daly: 1979 s
+interval min  overhead min/day  lost min/day  goodput
+------------  ----------------  ------------  -------
+5             576               15            0.5479 
+15            192               45            0.7937 
+30            96                90            0.8292 
+60            48                180           0.8    
+120           24                360           0.6917
+```
+
+## Step 3 — TODO 1: choose a checkpoint interval
+
+Use Young's approximation: optimal interval in seconds = sqrt(2 * checkpoint_seconds * mtbf_seconds). Also compute the Daly first-order interval: sqrt(2 * checkpoint_seconds * mtbf_seconds) + checkpoint_seconds. Return a dict with young and daly.
+
+Edit `optimal_interval` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+math.sqrt.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+import math
+
+
+def optimal_interval(checkpoint_seconds, mtbf_seconds):
+    young = math.sqrt(2 * checkpoint_seconds * mtbf_seconds)
+    return {"young": young, "daly": young + checkpoint_seconds}
+```
+
+</details>
+
+## Step 4 — TODO 2: compute training goodput
+
+Over total_seconds of wall time: number of checkpoints = total_seconds / interval_seconds; checkpoint overhead = checkpoints * checkpoint_seconds. Each failure loses on average interval_seconds / 2 of work and costs restart_seconds. Useful = total_seconds - overhead - failures * (interval_seconds / 2 + restart_seconds), not below 0. Return a dict with overhead_seconds, lost_seconds, restart_total_seconds and goodput (useful / total_seconds).
+
+Edit `training_goodput` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Clamp useful at zero.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def training_goodput(total_seconds, failures, checkpoint_seconds, interval_seconds, restart_seconds):
+    overhead = total_seconds / interval_seconds * checkpoint_seconds
+    lost = failures * interval_seconds / 2
+    restart = failures * restart_seconds
+    useful = max(0.0, total_seconds - overhead - lost - restart)
+    return {"overhead_seconds": overhead, "lost_seconds": lost, "restart_total_seconds": restart, "goodput": useful / total_seconds}
+```
+
+</details>
+
+## Step 5 — TODO 3: detect stragglers and failed ranks
+
+step_times maps rank -> list of recent step durations in seconds; a rank that stopped reporting has an empty list or None. Compute the median of each reporting rank's median step time, across ranks. Return a dict rank -> status: failed if no step times, straggler if its median exceeds slow_ratio * fleet median, timeout if it exceeds timeout_ratio * fleet median, otherwise ok.
+
+Edit `detect_stragglers` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+statistics.median.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+import statistics
+
+
+def detect_stragglers(step_times, slow_ratio=1.3, timeout_ratio=5.0):
+    med = {r: statistics.median(v) for r, v in step_times.items() if v}
+    fleet = statistics.median(med.values()) if med else 0
+    out = {}
+    for r, v in step_times.items():
+        if not v:
+            out[r] = "failed"
+        elif fleet and med[r] > timeout_ratio * fleet:
+            out[r] = "timeout"
+        elif fleet and med[r] > slow_ratio * fleet:
+            out[r] = "straggler"
+        else:
+            out[r] = "ok"
+    return out
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A checkpoints every 2 minutes and shows overhead. Drill B increases restart time. Drill C classifies ranks from step times as ok, straggler, timeout or failed.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: checkpoint every 2 minutes
+===================================
+interval   2 min: overhead 1440 min/day, goodput 0.000
+interval  30 min: overhead 96 min/day, goodput 0.829
+
+Drill B: restart time grows from 10 to 60 minutes (cold hydrate, reschedule)
+============================================================================
+restart min  restart min/day  goodput
+-----------  ---------------  -------
+10           60               0.8292 
+30           180              0.7458 
+60           360              0.6208 
+Elastic training with spare nodes and warm caches cuts restart time.
+
+Drill C: step times per rank
+============================
+rank  median step s  status   
+----  -------------  ---------
+0     2.0            ok       
+1     2.0            ok       
+2     2.0            ok       
+3     2.9            straggler
+4     2.0            ok       
+5     14.0           timeout  
+6     -              failed   
+7     2.0            ok       
+Every synchronous step waits for rank 3; rank 5 is stuck and rank 6 stopped reporting.
+```
+
+Answer these in your notes:
+
+1. Why does a very short checkpoint interval lower goodput?
+2. Which term grows when restart takes longer, and how can elastic training reduce it?
+3. Why does one straggler slow every rank in synchronous training?
+
+## Step 7 — Security hardening
+
+The security scenario reviews checkpoint bucket access, integrity checks on restore and unsafe deserialization.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: training reliability
+==============================
+control               configuration                                     verdict
+--------------------  ------------------------------------------------  -------
+checkpoint bucket     encrypted, training identity write, restore read  ok     
+checkpoint bucket     world readable                                    REVIEW 
+checkpoint integrity  checksums verified on restore                     ok     
+restart code          loads only signed or trusted checkpoints          ok     
+restart code          pickle from untrusted path                        REVIEW 
+job identity          namespace scoped                                  ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports goodput at the optimal interval and compares recovery times.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+goodput at the optimal interval: 0.829
+recovery path                        time to resume training, min
+-----------------------------------  ----------------------------
+warm restart from local cache        8                           
+restart with reschedule and hydrate  35                          
+Example SLOs: training goodput at least 95%; resume within 15 min for 90% of failures; straggler detected within 5 min.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-29" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: choose a checkpoint interval"}, {"id": "3", "label": "TODO 2: compute training goodput"}, {"id": "4", "label": "TODO 3: detect stragglers and failed ranks"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What does Young's formula balance?</summary>
+
+Checkpoint overhead against expected lost work from failures.
+
+</details>
+
+<details>
+<summary>2. How do you detect a failed rank?</summary>
+
+It stops reporting step times, or its step time exceeds a timeout multiple of the fleet median.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 29 — AI/ML platform: training job reliability at scale — checkpoint/restart, elastic training, straggler & failed-node detection](/lessons/29-training-reliability-checkpoint-elastic)
+- [Learn 29](/learn/29-training-reliability-checkpoint-elastic)
+- [All lesson labs](/labs/lessons)
