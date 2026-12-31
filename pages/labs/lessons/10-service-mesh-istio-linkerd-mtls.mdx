@@ -1,0 +1,383 @@
+---
+title: "Lab 10 — Service mesh and mTLS: STRICT mode, authorization policies and certificate rotation"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 10 — Service mesh and mTLS: STRICT mode, authorization policies and certificate rotation
+
+Lesson: [Lesson 10 — Service mesh: Istio/Envoy/Linkerd & mTLS](/lessons/10-service-mesh-istio-linkerd-mtls) · Learn: [Learn 10](/learn/10-service-mesh-istio-linkerd-mtls) · Code: [labs/lessons/10-service-mesh-istio-linkerd-mtls](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/10-service-mesh-istio-linkerd-mtls) · About 60-90 minutes
+
+## Goal
+
+You'll decide whether a mesh connection is accepted under PERMISSIVE or STRICT mTLS, evaluate authorization policies by workload identity, and check certificate rotation before expiry. Then you'll measure request success at the mesh and, optionally, install a mesh on kind.
+
+Lesson 10 covers Istio, Envoy and Linkerd, mTLS between workloads, and authorization by identity. Its failures include mass 503s after enabling the mesh, traffic that works in PERMISSIVE but dies in STRICT, and mTLS without authorization so any service account can call. This lab implements those checks.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of mTLS mode checks, identity-based authorization and certificate timing. It does not run Envoy or Linkerd proxies, issue real certificates, or reproduce SDS, ambient mode, waypoints or control-plane convergence. The optional kind step installs a real mesh if you choose to run it.
+
+```mermaid
+flowchart LR
+  A["client sidecar: SPIFFE id"] -->|"mTLS"| B["server sidecar"]
+  P["PeerAuthentication: PERMISSIVE or STRICT"] --> B
+  Z["AuthorizationPolicy: allowed principals"] --> B
+  CA["Mesh CA: short-lived certs via SDS"] --> A
+  CA --> B
+```
+
+## Concepts you'll use
+
+**PERMISSIVE vs STRICT.** In PERMISSIVE mode a sidecar accepts both plaintext and mTLS. In STRICT mode it accepts only mTLS, so any unmeshed client fails.
+
+**mTLS is not authorization.** mTLS proves the caller's identity. Without an AuthorizationPolicy, any authenticated workload can call. Authorize by SPIFFE identity or service account.
+
+**Short-lived certificates.** Workload certificates rotate frequently. If rotation fails, connections fail when the certificate expires, so alert before expiry.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 10 — Service mesh: Istio/Envoy/Linkerd & mTLS](/lessons/10-service-mesh-istio-linkerd-mtls), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/10-service-mesh-istio-linkerd-mtls
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_disable (test_exercises.Todo1.test_disable) ... ERROR
+test_permissive (test_exercises.Todo1.test_permissive) ... ERROR
+test_strict (test_exercises.Todo1.test_strict) ... ERROR
+test_allowed (test_exercises.Todo2.test_allowed) ... ERROR
+test_denied (test_exercises.Todo2.test_denied) ... ERROR
+test_no_policy (test_exercises.Todo2.test_no_policy) ... ERROR
+test_states (test_exercises.Todo3.test_states) ... ERROR
+Ran 7 tests in 0.013s
+FAILED (errors=7)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_disable (test_exercises.Todo1.test_disable) ... ok
+test_permissive (test_exercises.Todo1.test_permissive) ... ok
+test_strict (test_exercises.Todo1.test_strict) ... ok
+test_allowed (test_exercises.Todo2.test_allowed) ... ok
+test_denied (test_exercises.Todo2.test_denied) ... ok
+test_no_policy (test_exercises.Todo2.test_no_policy) ... ok
+test_states (test_exercises.Todo3.test_states) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: PERMISSIVE, no AuthorizationPolicy
+============================================
+client           connection  mTLS check  authz  result
+---------------  ----------  ----------  -----  ------
+frontend         mTLS        ACCEPT      ALLOW  200   
+ingress-gateway  mTLS        ACCEPT      ALLOW  200   
+debug            mTLS        ACCEPT      ALLOW  200   
+legacy-cronjob   plaintext   ACCEPT      ALLOW  200   
+
+Everything is accepted, including plaintext from the legacy cronjob and any meshed identity.
+```
+
+## Step 3 — TODO 1: accept or reject a connection by mTLS mode
+
+mode is PERMISSIVE or STRICT. client_mtls is True if the connection uses mTLS. client_meshed is True if the client has a sidecar. Return ACCEPT or REJECT. STRICT accepts only mTLS connections. PERMISSIVE accepts mTLS and plaintext. DISABLE accepts only plaintext.
+
+Edit `mtls_accept` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Decide from mode and client_mtls. client_meshed is informational.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def mtls_accept(mode, client_mtls, client_meshed):
+    if mode == "STRICT":
+        return "ACCEPT" if client_mtls else "REJECT"
+    if mode == "DISABLE":
+        return "REJECT" if client_mtls else "ACCEPT"
+    return "ACCEPT"
+```
+
+</details>
+
+## Step 4 — TODO 2: authorize by workload identity
+
+principal is the caller's SPIFFE id, like spiffe://cluster.local/ns/app/sa/frontend, or None for plaintext. policies is a list of dicts with ns and allow (a list of principals). If no policy applies to namespace, return ALLOW. Otherwise return ALLOW only if principal is not None and is listed in the allow list of some applicable policy, else DENY.
+
+Edit `authz_decision` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Default-deny applies once any policy exists in the namespace. Plaintext callers have no principal and can't match an allow list.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def authz_decision(principal, policies, namespace):
+    applicable = [p for p in policies if p["ns"] == namespace]
+    if not applicable:
+        return "ALLOW"
+    if principal is None:
+        return "DENY"
+    return "ALLOW" if any(principal in p.get("allow", []) for p in applicable) else "DENY"
+```
+
+</details>
+
+## Step 5 — TODO 3: check workload certificate rotation
+
+Times are in seconds. A certificate expires at issued_at + lifetime and should rotate at issued_at + lifetime * rotate_at_fraction. Return expired if now is at or after expiry, rotation_overdue if now is at or after the rotation time, otherwise ok.
+
+Edit `cert_status` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Check expiry first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def cert_status(now, issued_at, lifetime, rotate_at_fraction=0.8):
+    expires = issued_at + lifetime
+    if now >= expires:
+        return "expired"
+    if now >= issued_at + lifetime * rotate_at_fraction:
+        return "rotation_overdue"
+    return "ok"
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A switches the model namespace to STRICT, so the plaintext legacy cronjob gets 503 while every meshed identity still gets 200. Drill B adds an AuthorizationPolicy allowing only frontend and the ingress gateway, so debug gets 403. Drill C follows one certificate through its lifetime.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: STRICT without AuthorizationPolicy
+===========================================
+client           connection  mTLS check  authz  result
+---------------  ----------  ----------  -----  ------
+frontend         mTLS        ACCEPT      ALLOW  200   
+ingress-gateway  mTLS        ACCEPT      ALLOW  200   
+debug            mTLS        ACCEPT      ALLOW  200   
+legacy-cronjob   plaintext   REJECT      -      503   
+
+The legacy cronjob now gets 503. Any meshed identity, including debug, still gets 200.
+
+Drill B: STRICT with AuthorizationPolicy allowing frontend and gateway
+======================================================================
+client           connection  mTLS check  authz  result
+---------------  ----------  ----------  -----  ------
+frontend         mTLS        ACCEPT      ALLOW  200   
+ingress-gateway  mTLS        ACCEPT      ALLOW  200   
+debug            mTLS        ACCEPT      DENY   403   
+legacy-cronjob   plaintext   REJECT      -      503   
+
+Now debug gets 403: mTLS proved its identity, and authorization rejected it.
+
+Drill C: certificate rotation fails on the frontend sidecar
+===========================================================
+seconds since issue  certificate status
+-------------------  ------------------
+0                    ok                
+1800                 ok                
+2900                 rotation_overdue  
+3500                 rotation_overdue  
+3700                 expired           
+
+If SDS rotation fails at 80% of the lifetime, the certificate still works until expiry, which is your window to alert.
+```
+
+Answer these in your notes:
+
+1. In Drill A, which client failed and why?
+2. Why did debug still succeed in Drill A but fail in Drill B?
+3. In Drill C, how long is the window between rotation_overdue and expired for a 1-hour certificate?
+
+## Step 7 — Optional: install Linkerd on your kind cluster
+
+This step needs internet access to pull images and the Linkerd CLI.
+
+```bash
+curl -sL https://run.linkerd.io/install | sh
+export PATH=$PATH:$HOME/.linkerd2/bin
+linkerd check --pre --context kind-hyperscale-labs
+linkerd install --crds | kubectl --context kind-hyperscale-labs apply -f -
+linkerd install | kubectl --context kind-hyperscale-labs apply -f -
+linkerd check --context kind-hyperscale-labs
+```
+
+**Expected:** all pre-checks and checks pass. Linkerd uses mesh mTLS by default for meshed pods. To remove it afterwards: linkerd uninstall | kubectl --context kind-hyperscale-labs delete -f -. Output here is not verified on the build machine, which has no Docker.
+
+## Step 8 — Security hardening
+
+The security scenario checks that unauthorized clients are kept out under STRICT with default-deny authorization, and lists RBAC permissions on mesh security objects that should be limited to the platform team.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: model-serving namespace with STRICT and default-deny authorization
+============================================================================
+client           connection  mTLS check  authz  result
+---------------  ----------  ----------  -----  ------
+frontend         mTLS        ACCEPT      ALLOW  200   
+ingress-gateway  mTLS        ACCEPT      ALLOW  200   
+debug            mTLS        ACCEPT      DENY   403   
+legacy-cronjob   plaintext   REJECT      -      503   
+
+unauthorized clients kept out: yes
+
+subject        permission                                    verdict
+-------------  --------------------------------------------  -------
+platform-team  edit PeerAuthentication, AuthorizationPolicy  ok     
+app-team       edit PeerAuthentication                       REVIEW 
+ci-deployer    edit AuthorizationPolicy in models            REVIEW 
+Also protect the mesh CA like a KMS, keep Envoy admin ports unreachable cluster-wide, and pair mesh authz with NetworkPolicy.
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints legitimate client success for PERMISSIVE, STRICT and STRICT with authorization, and counts certificate checks in ok and rotation_overdue states.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+PERMISSIVE: legitimate client success 100.00%
+STRICT: legitimate client success 100.00%
+STRICT + authz: legitimate client success 100.00%
+
+certificate checks over one lifetime: ok 48, rotation_overdue 12
+Example SLOs: mesh request success 99.9% for legitimate clients; no workload certificate reaches expiry.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-10" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: accept or reject a connection by mTLS mode"}, {"id": "3", "label": "TODO 2: authorize by workload identity"}, {"id": "4", "label": "TODO 3: check workload certificate rotation"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why can traffic work in PERMISSIVE and fail in STRICT?</summary>
+
+PERMISSIVE accepts plaintext from unmeshed clients; STRICT accepts only mTLS.
+
+</details>
+
+<details>
+<summary>2. Why is mTLS alone not enough?</summary>
+
+It authenticates the caller but doesn't restrict which identities may call; that needs authorization policy.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 10 — Service mesh: Istio/Envoy/Linkerd & mTLS](/lessons/10-service-mesh-istio-linkerd-mtls)
+- [Learn 10](/learn/10-service-mesh-istio-linkerd-mtls)
+- [All lesson labs](/labs/lessons)

@@ -1,0 +1,374 @@
+---
+title: "Lab 06 — Hybrid networking: BGP path selection, prefix filters and NAT port exhaustion"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 06 — Hybrid networking: BGP path selection, prefix filters and NAT port exhaustion
+
+Lesson: [Lesson 6 — Cloud Interconnect / Direct Connect, Cloud NAT, BGP & route control](/lessons/06-cloud-interconnect-nat-bgp) · Learn: [Learn 06](/learn/06-cloud-interconnect-nat-bgp) · Code: [labs/lessons/06-cloud-interconnect-nat-bgp](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/06-cloud-interconnect-nat-bgp) · About 60-75 minutes
+
+## Goal
+
+You'll implement BGP best-path selection between Direct Connect and VPN, write an inbound prefix filter that rejects a default route and unexpected prefixes, and size NAT gateways so ephemeral ports don't run out, then measure BGP session uptime and egress success.
+
+Lesson 6 covers the hybrid paths behind model and image pulls, on-prem data and egress to model hubs. Its failures include traffic taking the VPN while Direct Connect is up, the corporate core learning a cloud default route, and NAT port exhaustion. This lab implements the decisions behind those incidents.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of BGP best-path choice, prefix filtering and NAT port accounting. It does not reproduce real BGP timers, BFD, route propagation through Transit Gateway, provider Direct Connect behavior, or real NAT gateway implementations. No cloud account is needed.
+
+```mermaid
+flowchart LR
+  C["Cloud VPC"] --> DX["Direct Connect (preferred)"]
+  C --> VPN["VPN backup"]
+  DX --> O["On-prem core"]
+  VPN --> O
+  C --> N["NAT gateway: egress to model hubs"]
+  O --> F["Prefix filters both directions"]
+```
+
+## Concepts you'll use
+
+**BGP best path.** When several paths exist, BGP compares local preference first (higher wins), then AS path length (shorter wins). A VPN with higher local preference beats a healthy Direct Connect link.
+
+**Prefix filters.** What you accept from and advertise to a peer is policy. Deny the default route and prefixes outside the agreed list, and alert on new announcements.
+
+**NAT port exhaustion.** Each NAT IP has about 64k ephemeral ports per destination. Many short connections to the same registry can exhaust them, which shows up as random timeouts.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 6 — Cloud Interconnect / Direct Connect, Cloud NAT, BGP & route control](/lessons/06-cloud-interconnect-nat-bgp), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/06-cloud-interconnect-nat-bgp
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_as_path_tiebreak (test_exercises.Todo1.test_as_path_tiebreak) ... ERROR
+test_down_ignored (test_exercises.Todo1.test_down_ignored) ... ERROR
+test_local_pref_wins (test_exercises.Todo1.test_local_pref_wins) ... ERROR
+test_filter (test_exercises.Todo2.test_filter) ... ERROR
+test_exhausted (test_exercises.Todo3.test_exhausted) ... ERROR
+test_headroom (test_exercises.Todo3.test_headroom) ... ERROR
+test_ok (test_exercises.Todo3.test_ok) ... ERROR
+Ran 7 tests in 0.002s
+FAILED (errors=7)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_as_path_tiebreak (test_exercises.Todo1.test_as_path_tiebreak) ... ok
+test_down_ignored (test_exercises.Todo1.test_down_ignored) ... ok
+test_local_pref_wins (test_exercises.Todo1.test_local_pref_wins) ... ok
+test_filter (test_exercises.Todo2.test_filter) ... ok
+test_exhausted (test_exercises.Todo3.test_exhausted) ... ok
+test_headroom (test_exercises.Todo3.test_headroom) ... ok
+test_ok (test_exercises.Todo3.test_ok) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: path selection
+========================
+path            local_pref  AS path length  up 
+--------------  ----------  --------------  ---
+direct-connect  200         1               yes
+vpn             90          2               yes
+best path: direct-connect
+
+Baseline: prefixes received from on-prem
+========================================
+accepted: 10.20.0.0/16, 10.21.4.0/24, 172.16.0.0/16
+rejected: none
+
+Baseline: NAT ports
+===================
+capacity 129024, used 40000, utilization 31.00%, needed IPs 1
+```
+
+## Step 3 — TODO 1: choose the best BGP path
+
+paths is a list of dicts with name, local_pref, as_path (a list of AS numbers) and up (boolean). Ignore paths that are down. Among the rest, pick the highest local_pref, then the shortest as_path, then the name that sorts first. Return the chosen path's name, or None if no path is up.
+
+Edit `best_path` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Filter to up paths, then use max with a key, or sort with a tuple key such as (-local_pref, len(as_path), name).
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def best_path(paths):
+    up = [p for p in paths if p.get("up", True)]
+    if not up:
+        return None
+    return sorted(up, key=lambda p: (-p["local_pref"], len(p["as_path"]), p["name"]))[0]["name"]
+```
+
+</details>
+
+## Step 4 — TODO 2: filter received BGP prefixes
+
+Return a dict with accepted and rejected lists, keeping input order. Reject 0.0.0.0/0 always. Accept a prefix only if it is equal to or more specific than one of the allowed prefixes (it is a subnet of an allowed prefix). Reject everything else.
+
+Edit `prefix_filter` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+ipaddress networks have subnet_of. Compare the received prefix with each allowed prefix.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+import ipaddress
+
+
+def prefix_filter(prefixes, allowed):
+    allowed_nets = [ipaddress.ip_network(a) for a in allowed]
+    accepted, rejected = [], []
+    for p in prefixes:
+        net = ipaddress.ip_network(p)
+        if p == "0.0.0.0/0" or not any(net.subnet_of(a) for a in allowed_nets):
+            rejected.append(p)
+        else:
+            accepted.append(p)
+    return {"accepted": accepted, "rejected": rejected}
+```
+
+</details>
+
+## Step 5 — TODO 3: size NAT ports and detect exhaustion
+
+Return a dict with capacity (nat_ips times ports_per_ip), used (concurrent_connections), utilization (used divided by capacity) and exhausted (True if used exceeds capacity). Also return needed_ips, the smallest number of NAT IPs that keeps utilization at or below 0.8.
+
+Edit `nat_ports` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+needed_ips = ceil(concurrent_connections / (0.8 * ports_per_ip)). Use math.ceil.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+import math
+
+
+def nat_ports(nat_ips, concurrent_connections, ports_per_ip=64512):
+    capacity = nat_ips * ports_per_ip
+    return {
+        "capacity": capacity,
+        "used": concurrent_connections,
+        "utilization": concurrent_connections / capacity if capacity else float("inf"),
+        "exhausted": concurrent_connections > capacity,
+        "needed_ips": max(1, math.ceil(concurrent_connections / (0.8 * ports_per_ip))),
+    }
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A gives the VPN a higher local preference, so traffic takes the VPN while Direct Connect is up; then Direct Connect goes down and the VPN becomes the only path. Drill B receives a default route and an unexpected summary from on-prem. Drill C raises concurrent connections until one NAT IP runs out of ports.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: traffic takes VPN while Direct Connect is up
+=====================================================
+path            local_pref  AS path length  up 
+--------------  ----------  --------------  ---
+direct-connect  200         1               yes
+vpn             250         2               yes
+best path: vpn
+Direct Connect is up, but the VPN has higher local preference.
+
+Drill A2: Direct Connect goes down
+==================================
+best path: vpn
+
+Drill B: on-prem advertises a default route and an unexpected summary
+=====================================================================
+accepted: 10.20.0.0/16, 172.16.8.0/22
+rejected: 0.0.0.0/0, 10.0.0.0/8
+
+Drill C: registry pulls exhaust NAT ports
+=========================================
+concurrent connections  capacity (1 NAT IP)  utilization  exhausted  NAT IPs needed
+----------------------  -------------------  -----------  ---------  --------------
+30000                   64512                46.50%       no         1             
+60000                   64512                93.01%       no         2             
+90000                   64512                139.51%      yes        2             
+150000                  64512                232.51%      yes        3
+```
+
+Answer these in your notes:
+
+1. In Drill A, which attribute made the VPN win, and how would you fix it?
+2. In Drill B, why is accepting 0.0.0.0/0 from on-prem dangerous?
+3. In Drill C, how many NAT IPs keep utilization at or below 80% for 150,000 connections?
+
+## Step 7 — Security hardening
+
+The security scenario applies the prefix filter to outbound advertisements and shows a default route that must not be advertised to the corporate core. Read the notes on why NAT is not a security boundary.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: what we advertise to on-prem
+======================================
+prefix         outbound policy
+-------------  ---------------
+10.100.0.0/16  advertise      
+10.100.0.0/15  advertise      
+0.0.0.0/0      DENY           
+
+Advertising 0.0.0.0/0 to the corporate core can pull corporate internet traffic through the cloud.
+NAT hides source addresses but does not authenticate or authorize. Use Private Link plus IAM for registries,
+encrypt the hybrid hop when policy requires it, and keep forward and return paths symmetric so inspection isn't bypassed.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints simulated BGP session up ratios for Direct Connect and VPN, egress success for registry pulls, and NAT utilization. Example SLOs: BGP session up 99.9% per link and egress success 99.95%.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+BGP session     minutes  minutes up  session up ratio
+--------------  -------  ----------  ----------------
+direct-connect  10080    10052       99.722%         
+vpn             10080    9988        99.087%         
+
+egress success (registry pulls): 99.994%
+NAT utilization: 73.63% across 2 IPs; needed IPs at 80% headroom: 2
+Example SLOs: BGP session up 99.9% per link; egress success 99.95%. Session values here are simulated.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-06" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: choose the best BGP path"}, {"id": "3", "label": "TODO 2: filter received BGP prefixes"}, {"id": "4", "label": "TODO 3: size NAT ports and detect exhaustion"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which BGP attribute is compared first in this lab?</summary>
+
+Local preference: higher wins. AS path length is the tiebreaker.
+
+</details>
+
+<details>
+<summary>2. Why add NAT IPs or use Private Link for registries?</summary>
+
+Many concurrent connections to one destination can exhaust ephemeral ports on a NAT IP, causing random timeouts.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 6 — Cloud Interconnect / Direct Connect, Cloud NAT, BGP & route control](/lessons/06-cloud-interconnect-nat-bgp)
+- [Learn 06](/learn/06-cloud-interconnect-nat-bgp)
+- [All lesson labs](/labs/lessons)

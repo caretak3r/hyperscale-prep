@@ -1,0 +1,412 @@
+---
+title: "Lab 08 — Cluster networking with Cilium and eBPF: identities, policy verdicts and IPAM"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 08 — Cluster networking with Cilium and eBPF: identities, policy verdicts and IPAM
+
+Lesson: [Lesson 8 — Cluster networking: CNI, Cilium, eBPF fundamentals](/lessons/08-cni-cilium-ebpf) · Learn: [Learn 08](/learn/08-cni-cilium-ebpf) · Code: [labs/lessons/08-cni-cilium-ebpf](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/08-cni-cilium-ebpf) · About 60-90 minutes
+
+## Goal
+
+You'll compute Cilium-style security identities from labels, evaluate network policy verdicts for pod-to-pod flows, and track IPAM allocations so you can see when a node runs out of pod IPs. Then you'll inspect the CNI on your kind cluster if it uses Cilium, and measure unexpected drops.
+
+Lesson 8 explains how a CNI gives pods IPs, how Cilium uses eBPF and identities instead of IP lists, and why policy that looks applied may not be enforced. Its SRE section tracks unexpected drops, eBPF map pressure and node-to-node health. This lab models identity and policy decisions and IPAM.
+
+If you installed Cilium as part of [Lab 0](/labs/00-env) or another lab, use the optional step to compare real identities with the simulation.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of Cilium identity assignment, ingress policy verdicts and node IPAM. It does not run eBPF programs, enforce policy on real packets, or reproduce conntrack, MTU, kube-proxy replacement or Hubble. Identity numbers are assigned in order of appearance and won't match a real cluster's.
+
+```mermaid
+flowchart LR
+  P1["frontend pod: app=frontend"] --> ID1["identity 1001"]
+  P2["api pod: app=api"] --> ID2["identity 2002"]
+  ID1 --> POL["CiliumNetworkPolicy: allow frontend to api:8080"]
+  POL --> V["verdict: FORWARDED or DROPPED"]
+  IPAM["Node IPAM pool"] --> P1
+  IPAM --> P2
+```
+
+## Concepts you'll use
+
+**Identity comes from labels.** Cilium assigns each unique set of security-relevant labels a numeric identity. Policy refers to identities, so pods can move and change IPs without rewriting rules.
+
+**Default deny needs explicit allows.** Once a pod is selected by a policy for ingress, only allowed sources get through. DNS egress needs its own allow.
+
+**IPAM is capacity.** Each node has a pool of pod IPs. When the pool is exhausted, new pods stay Pending even if CPU and memory are free.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 8 — Cluster networking: CNI, Cilium, eBPF fundamentals](/lessons/08-cni-cilium-ebpf), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/08-cni-cilium-ebpf
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_same_labels_same_identity (test_exercises.Todo1.test_same_labels_same_identity) ... ERROR
+test_allowed (test_exercises.Todo2.test_allowed) ... ERROR
+test_no_policy_allows (test_exercises.Todo2.test_no_policy_allows) ... ERROR
+test_wrong_port (test_exercises.Todo2.test_wrong_port) ... ERROR
+test_wrong_source (test_exercises.Todo2.test_wrong_source) ... ERROR
+test_delete_unallocated (test_exercises.Todo3.test_delete_unallocated) ... ERROR
+test_exhaustion (test_exercises.Todo3.test_exhaustion) ... ERROR
+Ran 7 tests in 0.002s
+FAILED (errors=7)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_same_labels_same_identity (test_exercises.Todo1.test_same_labels_same_identity) ... ok
+test_allowed (test_exercises.Todo2.test_allowed) ... ok
+test_no_policy_allows (test_exercises.Todo2.test_no_policy_allows) ... ok
+test_wrong_port (test_exercises.Todo2.test_wrong_port) ... ok
+test_wrong_source (test_exercises.Todo2.test_wrong_source) ... ok
+test_delete_unallocated (test_exercises.Todo3.test_delete_unallocated) ... ok
+test_exhaustion (test_exercises.Todo3.test_exhaustion) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.005s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: security identities
+=============================
+pod         labels                                      identity
+----------  ------------------------------------------  --------
+frontend-a  app=frontend, ignore_pod-template-hash=7c9  1000    
+frontend-b  app=frontend, ignore_pod-template-hash=7c9  1000    
+api-a       app=api                                     1001    
+db-a        app=db                                      1002    
+debug-a     app=debug                                   1003    
+dns         k8s-app=kube-dns                            1004    
+
+frontend-a and frontend-b share an identity because only the ignored hash label differs.
+
+Baseline: policy verdicts
+=========================
+source      destination  port  verdict  
+----------  -----------  ----  ---------
+frontend-a  api-a        8080  FORWARDED
+frontend-b  api-a        8080  FORWARDED
+debug-a     api-a        8080  DROPPED  
+api-a       db-a         5432  FORWARDED
+frontend-a  db-a         5432  DROPPED  
+api-a       frontend-a   80    FORWARDED
+api-a       dns          53    FORWARDED
+```
+
+## Step 3 — TODO 1: derive security identities from labels
+
+pods is a list of dicts with name and labels (a dict). Security-relevant labels are those whose keys don't start with ignore_. Group pods by their sorted security-relevant labels and assign identities starting at 1000 in order of first appearance. Return a dict mapping pod name to identity.
+
+Edit `identity_for` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Build a key from sorted (k, v) pairs excluding keys that start with ignore_. Keep a dict from key to identity.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def identity_for(pods):
+    ids, out, nxt = {}, {}, 1000
+    for p in pods:
+        key = tuple(sorted((k, v) for k, v in p["labels"].items() if not k.startswith("ignore_")))
+        if key not in ids:
+            ids[key] = nxt
+            nxt += 1
+        out[p["name"]] = ids[key]
+    return out
+```
+
+</details>
+
+## Step 4 — TODO 2: decide FORWARDED or DROPPED for a flow
+
+flow is a dict with src_labels, dst_labels, port and proto. policies is a list of ingress policies, each with endpoint (label selector dict the destination must match), from (label selector dict the source must match) and ports (list of ports). If no policy selects the destination, return FORWARDED (no ingress policy means allow). Otherwise return FORWARDED if some selecting policy allows the source and port, else DROPPED. A selector matches if all its key-value pairs are in the labels.
+
+Edit `policy_verdict` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+First find policies whose endpoint selects the destination. If there are none, allow. Then look for one whose from selects the source and whose ports include the port.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def _matches(selector, labels):
+    return all(labels.get(k) == v for k, v in selector.items())
+
+
+def policy_verdict(flow, policies):
+    selecting = [p for p in policies if _matches(p["endpoint"], flow["dst_labels"])]
+    if not selecting:
+        return "FORWARDED"
+    for p in selecting:
+        if _matches(p["from"], flow["src_labels"]) and flow["port"] in p["ports"]:
+            return "FORWARDED"
+    return "DROPPED"
+```
+
+</details>
+
+## Step 5 — TODO 3: allocate pod IPs and report exhaustion
+
+events is a list of tuples: ('add', pod) or ('del', pod). Start with pool_size free IPs. An add allocates one IP if any are free, otherwise the pod fails with IPAM exhausted. A del frees the pod's IP if it had one. Return a dict with allocated (pods holding IPs at the end, sorted), failed (pods that failed to get an IP, in order) and free (free IPs at the end).
+
+Edit `ipam_allocate` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Keep a set of pods holding IPs. Deleting a pod that never got an IP changes nothing.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def ipam_allocate(pool_size, events):
+    held, failed = set(), []
+    for op, pod in events:
+        if op == "add":
+            if pod in held:
+                continue
+            if len(held) < pool_size:
+                held.add(pod)
+            else:
+                failed.append(pod)
+        elif op == "del":
+            held.discard(pod)
+    return {"allocated": sorted(held), "failed": failed, "free": pool_size - len(held)}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A renames the frontend label app=frontend to app=web on one pod without updating policy, so that pod's traffic to the API is dropped. Drill B models default-deny egress without a DNS allow. Drill C fills a node IPAM pool of 6 and shows pods failing to get an IP.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: frontend relabeled app=web without updating policy
+===========================================================
+
+Verdicts after relabel
+======================
+source      destination  port  verdict  
+----------  -----------  ----  ---------
+frontend-a  api-a        8080  DROPPED  
+frontend-b  api-a        8080  FORWARDED
+Policy drops after an upgrade are often identity changes from label renames.
+
+Drill B: default-deny egress without a DNS carve-out
+====================================================
+
+Egress from api to DNS, modeled as ingress to DNS
+=================================================
+source  destination  port  verdict  
+------  -----------  ----  ---------
+api-a   dns          53    FORWARDED
+Here the DNS pod is selected by an egress-deny modeled as a policy with no allowed ports, so DNS is DROPPED.
+
+Drill C: IPAM exhaustion on one node
+====================================
+pool size 6; allocated: pod-01, pod-02, pod-04, pod-05, pod-06, pod-09
+failed to get an IP: pod-07, pod-08
+free IPs: 0
+These pods would be Pending with free CPU and memory.
+```
+
+Answer these in your notes:
+
+1. In Drill A, why did frontend-b keep working?
+2. In Drill B, what allow would restore DNS?
+3. In Drill C, what would kubectl show for the pods that failed to get an IP?
+
+## Step 7 — Optional: inspect the CNI on your kind cluster
+
+```bash
+kubectl --context kind-hyperscale-labs -n kube-system get pods -o wide
+kubectl --context kind-hyperscale-labs get ciliumidentities 2>/dev/null || echo "Cilium is not installed; kind uses kindnet by default"
+kubectl --context kind-hyperscale-labs get networkpolicy -A
+```
+
+**Expected:** kind's default CNI is kindnet, which doesn't enforce NetworkPolicy or create Cilium identities. If you installed Cilium in Lab 0 or later, the identities list shows one identity per label set. The simulation models Cilium's identity and policy logic either way.
+
+## Step 8 — Security hardening
+
+The security scenario checks who can reach a model-serving pod and lists RBAC permissions on policy CRDs. Only the gateway should reach model pods, and only platform teams should edit policy.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: model-serving namespace
+=================================
+source      destination  port  verdict  
+----------  -----------  ----  ---------
+gateway-a   model-a      8000  FORWARDED
+debug-a     model-a      8000  DROPPED  
+frontend-a  model-a      8000  DROPPED  
+
+Only the ingress gateway should reach model pods. A debug pod reaching them is a finding.
+
+subject        permission                           verdict
+-------------  -----------------------------------  -------
+platform-team  edit CiliumNetworkPolicy             ok     
+app-team       edit CiliumNetworkPolicy             REVIEW 
+app-team       edit CiliumClusterwideNetworkPolicy  REVIEW 
+Restrict policy CRDs to platform teams, and review cluster-wide policies as carefully as RBAC.
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario counts dropped flows, separates expected policy drops from unexpected ones, and prints IPAM usage on a node. Example SLOs: unexpected drops near zero, and an alert when a node IPAM pool is above 90%.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+
+Flows and verdicts
+==================
+source      destination  port  verdict  
+----------  -----------  ----  ---------
+frontend-a  api-a        8080  FORWARDED
+frontend-b  api-a        8080  FORWARDED
+debug-a     api-a        8080  DROPPED  
+api-a       db-a         5432  FORWARDED
+frontend-a  db-a         5432  DROPPED  
+api-a       frontend-a   80    FORWARDED
+api-a       dns          53    FORWARDED
+
+dropped flows: 2; unexpected drops: 0
+IPAM on node-1: 60 of 64 used (93.75%)
+Example SLOs: unexpected drops near zero; alert when a node IPAM pool is above 90%.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-08" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: derive security identities from labels"}, {"id": "3", "label": "TODO 2: decide FORWARDED or DROPPED for a flow"}, {"id": "4", "label": "TODO 3: allocate pod IPs and report exhaustion"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why does Cilium use identities instead of IP addresses in policy?</summary>
+
+Pods change IPs as they are rescheduled, but their security-relevant labels, and so their identity, stay the same.
+
+</details>
+
+<details>
+<summary>2. Why can pods be Pending when CPU and memory are free?</summary>
+
+The node's pod IP pool can be exhausted.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 8 — Cluster networking: CNI, Cilium, eBPF fundamentals](/lessons/08-cni-cilium-ebpf)
+- [Learn 08](/learn/08-cni-cilium-ebpf)
+- [All lesson labs](/labs/lessons)

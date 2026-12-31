@@ -1,0 +1,370 @@
+---
+title: "Lab 07 — Edge load balancing and DDoS: WAF rules in count mode, rate limits and origin protection"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 07 — Edge load balancing and DDoS: WAF rules in count mode, rate limits and origin protection
+
+Lesson: [Lesson 7 — Edge load balancing & DDoS (Cloud Armor / AWS Shield)](/lessons/07-edge-lb-ddos-armor-shield) · Learn: [Learn 07](/learn/07-edge-lb-ddos-armor-shield) · Code: [labs/lessons/07-edge-lb-ddos-armor-shield](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/07-edge-lb-ddos-armor-shield) · About 60-90 minutes
+
+## Goal
+
+You'll run a small edge proxy in front of a local origin, evaluate WAF-style rules in count and block mode, add per-client rate limits, and lock the origin so clients can't bypass the edge. Then you'll measure edge availability, latency and false positives.
+
+Lesson 7 covers the edge where the customer-facing SLA is usually measured: load balancing, WAF rules, DDoS protection and origin lock-down. Its failures include legitimate users getting 403 after tuning the WAF, L7 floods passing the WAF, and clients bypassing the edge. This lab reproduces those on your own machine.
+
+## What this lab simulates, and what it doesn't
+
+This lab runs **real local HTTP servers**: an edge proxy and an origin on 127.0.0.1, using only the Python standard library. It does not reproduce a global anycast edge, CDN caching, volumetric L3/L4 attacks, managed WAF engines, Shield or Cloud Armor, or TLS. Latencies are loopback latencies on your machine.
+
+```mermaid
+flowchart LR
+  U["Clients"] --> E["Edge proxy: WAF rules, rate limits"]
+  E --> O["Origin: inference API"]
+  B["Bypass client"] -.->|"blocked by origin token"| O
+```
+
+## Concepts you'll use
+
+**Count before block.** A new WAF rule in count mode logs matches without blocking. Compare matches against known-good traffic to find false positives before you enforce.
+
+**Rate limits protect expensive backends.** An L7 flood of valid-looking requests passes static rules. Per-client rate limits keep one client from burning GPU inference capacity.
+
+**Origin lock-down.** If clients can reach the origin directly, edge rules don't apply. The origin should accept traffic only from the edge.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 7 — Edge load balancing & DDoS (Cloud Armor / AWS Shield)](/lessons/07-edge-lb-ddos-armor-shield), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/07-edge-lb-ddos-armor-shield
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_block (test_exercises.Todo1.test_block) ... ERROR
+test_clean (test_exercises.Todo1.test_clean) ... ERROR
+test_count_mode_does_not_block (test_exercises.Todo1.test_count_mode_does_not_block) ... ERROR
+test_burst_then_limit (test_exercises.Todo2.test_burst_then_limit) ... ERROR
+test_clients_are_separate (test_exercises.Todo2.test_clients_are_separate) ... ERROR
+test_refill (test_exercises.Todo2.test_refill) ... ERROR
+test_locked (test_exercises.Todo3.test_locked) ... ERROR
+test_unlocked (test_exercises.Todo3.test_unlocked) ... ERROR
+Ran 8 tests in 0.007s
+FAILED (errors=8)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_block (test_exercises.Todo1.test_block) ... ok
+test_clean (test_exercises.Todo1.test_clean) ... ok
+test_count_mode_does_not_block (test_exercises.Todo1.test_count_mode_does_not_block) ... ok
+test_burst_then_limit (test_exercises.Todo2.test_burst_then_limit) ... ok
+test_clients_are_separate (test_exercises.Todo2.test_clients_are_separate) ... ok
+test_refill (test_exercises.Todo2.test_refill) ... ok
+test_locked (test_exercises.Todo3.test_locked) ... ok
+test_unlocked (test_exercises.Todo3.test_unlocked) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.005s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: requests through the edge
+===================================
+path                               user-agent  kind    status
+---------------------------------  ----------  ------  ------
+/                                  -           legit   200   
+/v1/chat?q=hello                   -           legit   200   
+/search?q=select+a+plan            -           legit   200   
+/search?q=1+union+select+password  -           attack  200   
+/                                  sqlmap/1.7  attack  200   
+
+The 'select a plan' query matches the count-mode rule select-word. In count mode it is logged, not blocked.
+```
+
+## Step 3 — TODO 1: evaluate WAF rules in count or block mode
+
+request is a dict with path, query and headers (a dict). rules is a list of dicts with name, field (path, query or a header name like header:user-agent), contains (a substring, matched case-insensitively) and mode (count or block). Return a dict with action (block if any matching rule is in block mode, otherwise allow) and matched (names of matching rules, in order).
+
+Edit `evaluate_rules` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+For header fields, strip the header: prefix and look the header up case-insensitively. Count-mode matches are recorded but don't block.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def _field(request, field):
+    if field in ("path", "query"):
+        return str(request.get(field, ""))
+    if field.startswith("header:"):
+        want = field.split(":", 1)[1].lower()
+        for k, v in request.get("headers", {}).items():
+            if k.lower() == want:
+                return str(v)
+    return ""
+
+
+def evaluate_rules(request, rules):
+    matched, block = [], False
+    for r in rules:
+        if r["contains"].lower() in _field(request, r["field"]).lower():
+            matched.append(r["name"])
+            if r.get("mode", "count") == "block":
+                block = True
+    return {"action": "block" if block else "allow", "matched": matched}
+```
+
+</details>
+
+## Step 4 — TODO 2: per-client token-bucket rate limit
+
+Implement a token bucket per client. state is a dict you keep between calls, mapping client to tokens and last (time). Each client starts full with burst tokens. Tokens refill at rate tokens per second, capped at burst. If at least one token is available at time now (seconds), consume one and return True; otherwise return False. Update state.
+
+Edit `rate_limit` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+On first sight, tokens = burst and last = now. Refill: tokens = min(burst, tokens + (now - last) * rate). Then check tokens >= 1.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def rate_limit(state, client, now, rate, burst):
+    b = state.get(client)
+    if b is None:
+        b = {"tokens": float(burst), "last": now}
+        state[client] = b
+    elapsed = max(0.0, now - b["last"])
+    b["tokens"] = min(float(burst), b["tokens"] + elapsed * rate)
+    b["last"] = now
+    if b["tokens"] >= 1:
+        b["tokens"] -= 1
+        return True
+    return False
+```
+
+</details>
+
+## Step 5 — TODO 3: lock the origin to the edge
+
+The edge adds the header x-edge-token with a shared secret. If locked is False, the origin accepts every request. If locked is True, it accepts only requests whose x-edge-token equals secret. Header names are case-insensitive. Return True or False. Compare secrets in constant time with hmac.compare_digest.
+
+Edit `origin_allows` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Build a lowercase header dict first. Use hmac.compare_digest on the token and the secret.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+import hmac
+
+
+def origin_allows(headers, secret, locked):
+    if not locked:
+        return True
+    token = ""
+    for k, v in headers.items():
+        if k.lower() == "x-edge-token":
+            token = str(v)
+    return hmac.compare_digest(token.encode(), secret.encode())
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A switches the broad select-word rule from count to block, which blocks the legitimate query 'select a plan'. Drill B sends 200 valid-looking requests from one client, first without and then with a rate limit. Drill C calls the origin directly with the origin unlocked and then locked.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: ship select-word in block mode
+=======================================
+path                               user-agent  kind    status
+---------------------------------  ----------  ------  ------
+/                                  -           legit   200   
+/v1/chat?q=hello                   -           legit   200   
+/search?q=select+a+plan            -           legit   403   
+/search?q=1+union+select+password  -           attack  403   
+/                                  sqlmap/1.7  attack  200   
+
+legitimate requests blocked (false positives): 1
+
+Drill B: L7 flood of valid-looking requests from one client
+===========================================================
+no rate limit: 200: 200
+rate 20/s, burst 40: 200: 43, 429: 157
+
+Drill C: client bypasses the edge and calls the origin directly
+===============================================================
+origin locked=no: direct client 200, request with edge token 200
+origin locked=yes: direct client 403, request with edge token 200
+```
+
+Answer these in your notes:
+
+1. Which legitimate request became a false positive in Drill A, and how would count mode have warned you?
+2. In Drill B, how many flood requests were served without a rate limit?
+3. In Drill C, what status does a direct client get once the origin is locked?
+
+## Step 7 — Security hardening
+
+The security scenario checks origin lock-down, that the attack query is blocked, and that the broad rule stays in count mode. It uses your three TODO functions, so the checks pass only when your implementations are correct.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: edge hardening checklist
+==================================
+check                               result
+----------------------------------  ------
+origin accepts only edge traffic    pass  
+attack query blocked                pass  
+new broad rule stays in count mode  pass  
+
+Also: terminate TLS at the edge, require API keys or JWT before inference, and keep rate limits per token as well as per IP.
+The origin token here is a stand-in for private origins, security-group prefix lists or authenticated origin pulls.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints request counts, edge latency percentiles measured on loopback, and WAF false positives on legitimate requests, the SLIs behind the lesson's edge availability and latency SLOs.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+requests: 5; blocked by rules: 0
+edge latency p50 1.42 ms, p99 1.83 ms (local loopback, includes origin call)
+WAF false positives on legitimate requests: 0 of 3
+Example SLOs: edge availability 99.99%; WAF false-positive rate near zero. Availability here counts rule blocks as intended, not errors.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-07" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: evaluate WAF rules in count or block mode"}, {"id": "3", "label": "TODO 2: per-client token-bucket rate limit"}, {"id": "4", "label": "TODO 3: lock the origin to the edge"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why ship new WAF rules in count mode first?</summary>
+
+To see what they match, including legitimate traffic, before they can block users.
+
+</details>
+
+<details>
+<summary>2. Why lock down the origin?</summary>
+
+If clients can reach the origin directly, they bypass WAF rules, rate limits and DDoS protection at the edge.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 7 — Edge load balancing & DDoS (Cloud Armor / AWS Shield)](/lessons/07-edge-lb-ddos-armor-shield)
+- [Learn 07](/learn/07-edge-lb-ddos-armor-shield)
+- [All lesson labs](/labs/lessons)

@@ -69,7 +69,13 @@ def main(argv=None):
             print(f"unknown scenario {name!r}; available: {', '.join(scen.SCENARIOS)}")
             return 2
         print(f"Scenario {name!r} using {which()}")
-        fn(load_impl())
+        try:
+            fn(load_impl())
+        except NotImplementedError as e:
+            print()
+            print(f"Stopped: {e}")
+            print("Implement the TODOs in exercises.py, or run with REFERENCE=1 to use the reference solution.")
+            return 1
         return 0
     if cmd == "list":
         scen = _scenarios()
