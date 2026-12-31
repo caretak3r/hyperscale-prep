@@ -1,0 +1,417 @@
+---
+title: "Lab 91 — Retraining flywheels: label quality, poisoning caps, retraining triggers and promotion gates"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 91 — Retraining flywheels: label quality, poisoning caps, retraining triggers and promotion gates
+
+Lesson: [Lesson 91](/lessons/91-closed-loop-retraining-data-flywheels-security-agents) · Learn: [Learn 91](/learn/91-closed-loop-retraining-data-flywheels-security-agents) · Code: [labs/lessons/91-closed-loop-retraining-data-flywheels-security-agents](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/91-closed-loop-retraining-data-flywheels-security-agents) · About 60-90 minutes
+
+## Goal
+
+You'll implement 4 small functions that capture the decisions in Lesson 91, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 91 covers Closed-loop retraining & data flywheels for security and agentic AI platforms at scale. This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: synthetic feedback records and model scores. It does not train a model or run a feature store. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+Evaluation gates overlap [Lab 3](/labs/03-training-serving) and [Lab 2](/labs/02-eval-gate).
+
+```mermaid
+flowchart LR
+  L["Lesson 91"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 91](/lessons/91-closed-loop-retraining-data-flywheels-security-agents), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 91](/learn/91-closed-loop-retraining-data-flywheels-security-agents).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/91-closed-loop-retraining-data-flywheels-security-agents
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_quality (test_exercises.Todo1.test_quality) ... ERROR
+test_filter (test_exercises.Todo2.test_filter) ... ERROR
+test_trigger (test_exercises.Todo3.test_trigger) ... ERROR
+test_promote (test_exercises.Todo4.test_promote) ... ERROR
+
+======================================================================
+ERROR: test_quality (test_exercises.Todo1.test_quality)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/91-closed-loop-retraining-data-flywheels-security-agents/test_exercises.py", line 11, in test_quality
+    self.assertAlmostEqual(impl.label_quality(recs), 0.5)
+                           ~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/workspace/hle4/labs3/91-closed-loop-retraining-data-flywheels-security-agents/exercises.py", line 14, in label_quality
+    raise NotImplementedError("TODO 1: implement label_quality in exercises.py")
+NotImplementedError: TODO 1: implement label_quality in exercises.py
+
+======================================================================
+ERROR: test_filter (test_exercises.Todo2.test_filter)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/91-closed-loop-retraining-data-flywheels-security-agents/test_exercises.py", line 18, in test_filter
+    kept, dropped = impl.poison_filter(recs, 2)
+                    ~~~~~~~~~~~~~~~~~~^^^^^^^^^
+  File "/workspace/hle4/labs3/91-closed-loop-retraining-data-flywheels-security-agents/exercises.py", line 24, in poison_filter
+    raise NotImplementedError("TODO 2: implement poison_filter in exercises.py")
+NotImplementedError: TODO 2: implement poison_filter in exercises.py
+
+======================================================================
+ERROR: test_trigger (test_exercises.Todo3.test_trigger)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/91-closed-loop-retraining-data-flywheels-security-agents/test_exercises.py", line 25, in test_trigger
+    self.assertTrue(impl.should_retrain(1000, 0.0, 1000, 0.2))
+                    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/91-closed-loop-retraining-data-flywheels-security-agents/exercises.py", line 32, in should_retrain
+    raise NotImplementedError("TODO 3: implement should_retrain in exercises.py")
+NotImplementedError: TODO 3: implement should_retrain in exercises.py
+
+======================================================================
+ERROR: test_promote (test_exercises.Todo4.test_promote)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/91-closed-loop-retraining-data-flywheels-security-agents/test_exercises.py", line 32, in test_promote
+    self.assertEqual(impl.promote(0.91, 0.90, 0.005, True), "promote")
+                     ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/91-closed-loop-retraining-data-flywheels-security-agents/exercises.py", line 41, in promote
+    raise NotImplementedError("TODO 4: implement promote in exercises.py")
+NotImplementedError: TODO 4: implement promote in exercises.py
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.001s
+
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_quality (test_exercises.Todo1.test_quality) ... ok
+test_filter (test_exercises.Todo2.test_filter) ... ok
+test_trigger (test_exercises.Todo3.test_trigger) ... ok
+test_promote (test_exercises.Todo4.test_promote) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: feedback label quality from analyst review
+====================================================
+records=2000 reviewed=588 agreement=0.937
+Only reviewed records measure label quality; unreviewed feedback can still be wrong.
+```
+
+## Step 3 — TODO 1: `label_quality`
+
+Fraction of feedback records whose label agrees with the reviewer.
+
+records is a list of dicts with keys label and reviewed (both strings).
+Ignore records where reviewed is None. Return 1.0 if nothing was reviewed.
+
+Edit `label_quality` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `label_quality` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def label_quality(records):
+    reviewed = [r for r in records if r.get("reviewed") is not None]
+    if not reviewed:
+        return 1.0
+    agree = sum(1 for r in reviewed if r["label"] == r["reviewed"])
+    return agree / len(reviewed)
+```
+
+</details>
+
+## Step 4 — TODO 2: `poison_filter`
+
+Drop feedback from sources that submit too much.
+
+records is a list of dicts with key source. Keep records in order, but once
+a source has contributed max_per_source records, drop its later records.
+Return (kept, dropped_counts) where dropped_counts maps source -> dropped.
+
+Edit `poison_filter` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `poison_filter` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def poison_filter(records, max_per_source):
+    seen = {}
+    kept = []
+    dropped = {}
+    for r in records:
+        s = r["source"]
+        if seen.get(s, 0) < max_per_source:
+            seen[s] = seen.get(s, 0) + 1
+            kept.append(r)
+        else:
+            dropped[s] = dropped.get(s, 0) + 1
+    return kept, dropped
+```
+
+</details>
+
+## Step 5 — TODO 3: `should_retrain`
+
+Trigger retraining when enough new labels exist or drift is high.
+
+Return True if new_labels >= min_labels or drift >= drift_threshold.
+
+Edit `should_retrain` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `should_retrain` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def should_retrain(new_labels, drift, min_labels, drift_threshold):
+    return new_labels >= min_labels or drift >= drift_threshold
+```
+
+</details>
+
+## Step 6 — TODO 4: `promote`
+
+Promote a retrained model only if it beats the champion and no slice regresses.
+
+Return "promote" if candidate_score >= champion_score + min_gain and slices_ok
+is True, otherwise "keep-champion".
+
+Edit `promote` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `promote` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def promote(candidate_score, champion_score, min_gain, slices_ok):
+    if candidate_score >= champion_score + min_gain and slices_ok:
+        return "promote"
+    return "keep-champion"
+```
+
+</details>
+
+## Step 7 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill: label poisoning in the feedback loop
+===========================================
+poison share  review agreement  dropped by cap  score unfiltered  score filtered
+------------  ----------------  --------------  ----------------  --------------
+0             0.937             0               0.92              0.92          
+0.05          0.808             0               0.89              0.886         
+0.2           0.568             0               0.8               0.807         
+A flywheel learns from whoever writes the feedback. Cap each source and review samples.
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 8 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: per-source caps
+=========================
+source     kept  dropped
+---------  ----  -------
+analyst-1  323   0      
+analyst-2  294   0      
+analyst-3  324   0      
+analyst-4  347   0      
+attacker   378   0      
+auto       334   0      
+Also strip secrets and customer data from feedback before it enters the training set.
+```
+
+Compare this with the Security & hardening section of [Lesson 91](/lessons/91-closed-loop-retraining-data-flywheels-security-agents).
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: retraining triggers and promotion gate (simulated)
+=======================================================
+new labels  drift  decision
+----------  -----  --------
+200         0.02   wait    
+1200        0.02   retrain 
+200         0.25   retrain 
+
+candidate                                score  champion  gate         
+---------------------------------------  -----  --------  -------------
+better overall                           0.925  0.918     promote      
+tiny gain                                0.92   0.918     keep-champion
+better overall, rare-attack slice worse  0.93   0.918     keep-champion
+Track time from feedback to promoted model, and the share of promotions rolled back.
+```
+
+Compare this with the SRE focus section of [Lesson 91](/lessons/91-closed-loop-retraining-data-flywheels-security-agents).
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-91" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Fraction of feedback records whose label agrees with the reviewer"}, {"id": "3", "label": "TODO 2: Drop feedback from sources that submit too much"}, {"id": "4", "label": "TODO 3: Trigger retraining when enough new labels exist or drift is high"}, {"id": "5", "label": "TODO 4: Promote a retrained model only if it beats the champion and no slice regresses"}, {"id": "6", "label": "Ran the failure drill and explained what happened"}, {"id": "7", "label": "Completed the security-hardening step"}, {"id": "8", "label": "Recorded the SRE/SLI check"}, {"id": "9", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not train a model or run a feature store.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 91](/lessons/91-closed-loop-retraining-data-flywheels-security-agents)
+- [Learn 91](/learn/91-closed-loop-retraining-data-flywheels-security-agents)
+- [All lesson labs](/labs/lessons)

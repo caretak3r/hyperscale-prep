@@ -1,0 +1,420 @@
+---
+title: "Lab 92 — RLVR verifiers: error handling, reward hacking, trainer/rollout mismatch and sandbox checks"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 92 — RLVR verifiers: error handling, reward hacking, trainer/rollout mismatch and sandbox checks
+
+Lesson: [Lesson 92](/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting) · Learn: [Learn 92](/learn/92-rlvr-verifiers-reward-hacking-benchmark-overfitting) · Code: [labs/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting) · About 60-90 minutes
+
+## Goal
+
+You'll implement 4 small functions that capture the decisions in Lesson 92, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 92 covers RLVR verifiers, reward hacking & benchmark overfitting defense at scale. This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: simulated rollouts, verifier outcomes and rewards. It does not train a model, execute generated code or enforce a sandbox. Sandbox rules are checked as configuration. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+The SQL verifier in [Lab 3](/labs/03-training-serving) is a hands-on verifier you can extend.
+
+```mermaid
+flowchart LR
+  L["Lesson 92"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 92](/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 92](/learn/92-rlvr-verifiers-reward-hacking-benchmark-overfitting).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_grade (test_exercises.Todo1.test_grade) ... ERROR
+test_hack (test_exercises.Todo2.test_hack) ... ERROR
+test_gap (test_exercises.Todo3.test_gap) ... ERROR
+test_weight (test_exercises.Todo4.test_weight) ... ERROR
+
+======================================================================
+ERROR: test_grade (test_exercises.Todo1.test_grade)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/92-rlvr-verifiers-reward-hacking-benchmark-overfitting/test_exercises.py", line 11, in test_grade
+    self.assertEqual(impl.grade({"status": "pass"}), (1.0, "pass"))
+                     ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/92-rlvr-verifiers-reward-hacking-benchmark-overfitting/exercises.py", line 17, in grade
+    raise NotImplementedError("TODO 1: implement grade in exercises.py")
+NotImplementedError: TODO 1: implement grade in exercises.py
+
+======================================================================
+ERROR: test_hack (test_exercises.Todo2.test_hack)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/92-rlvr-verifiers-reward-hacking-benchmark-overfitting/test_exercises.py", line 20, in test_hack
+    self.assertTrue(impl.hack_detected("42", "42", True))
+                    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/92-rlvr-verifiers-reward-hacking-benchmark-overfitting/exercises.py", line 27, in hack_detected
+    raise NotImplementedError("TODO 2: implement hack_detected in exercises.py")
+NotImplementedError: TODO 2: implement hack_detected in exercises.py
+
+======================================================================
+ERROR: test_gap (test_exercises.Todo3.test_gap)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/92-rlvr-verifiers-reward-hacking-benchmark-overfitting/test_exercises.py", line 27, in test_gap
+    self.assertAlmostEqual(impl.reward_gap(0.9, 0.7), 0.2)
+                           ~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/workspace/hle4/labs3/92-rlvr-verifiers-reward-hacking-benchmark-overfitting/exercises.py", line 32, in reward_gap
+    raise NotImplementedError("TODO 3: implement reward_gap in exercises.py")
+NotImplementedError: TODO 3: implement reward_gap in exercises.py
+
+======================================================================
+ERROR: test_weight (test_exercises.Todo4.test_weight)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/92-rlvr-verifiers-reward-hacking-benchmark-overfitting/test_exercises.py", line 32, in test_weight
+    self.assertAlmostEqual(impl.importance_weight(-1.0, -1.0, 2.0), 1.0)
+                           ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/92-rlvr-verifiers-reward-hacking-benchmark-overfitting/exercises.py", line 41, in importance_weight
+    raise NotImplementedError("TODO 4: implement importance_weight in exercises.py")
+NotImplementedError: TODO 4: implement importance_weight in exercises.py
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.001s
+
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_grade (test_exercises.Todo1.test_grade) ... ok
+test_hack (test_exercises.Todo2.test_hack) ... ok
+test_gap (test_exercises.Todo3.test_gap) ... ok
+test_weight (test_exercises.Todo4.test_weight) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: verifier outcomes
+===========================
+status  rollouts
+------  --------
+error   53      
+fail    359     
+pass    588     
+mean reward excluding errors=0.621; scoring errors as failures=0.588; errors=53
+A sandbox timeout is not a wrong answer. Retry errors; do not punish the policy for them.
+```
+
+## Step 3 — TODO 1: `grade`
+
+Turn a verifier result into a reward and a status.
+
+result is a dict with key status, one of "pass", "fail", "error".
+Return (reward, status):
+  pass -> (1.0, "pass"), fail -> (0.0, "fail"), error -> (None, "error")
+Verifier errors must not be scored as failures. Raise ValueError for any
+other status.
+
+Edit `grade` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `grade` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def grade(result):
+    status = result.get("status")
+    if status == "pass":
+        return 1.0, "pass"
+    if status == "fail":
+        return 0.0, "fail"
+    if status == "error":
+        return None, "error"
+    raise ValueError(f"unknown status {status!r}")
+```
+
+</details>
+
+## Step 4 — TODO 2: `hack_detected`
+
+Detect reward hacking.
+
+Return True if the output equals expected but used_forbidden is True
+(the answer is right only because the solution read hidden tests or
+hard-coded outputs), otherwise False.
+
+Edit `hack_detected` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `hack_detected` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def hack_detected(output, expected, used_forbidden):
+    return output == expected and bool(used_forbidden)
+```
+
+</details>
+
+## Step 5 — TODO 3: `reward_gap`
+
+Gap between training reward and held-out evaluation score.
+
+Edit `reward_gap` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `reward_gap` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def reward_gap(train_reward, eval_score):
+    return train_reward - eval_score
+```
+
+</details>
+
+## Step 6 — TODO 4: `importance_weight`
+
+Clipped importance weight for trainer/rollout mismatch.
+
+weight = exp(train_logprob - rollout_logprob), clipped to [1/clip, clip].
+Raise ValueError if clip &lt;= 1.
+
+Edit `importance_weight` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `importance_weight` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def importance_weight(train_logprob, rollout_logprob, clip):
+    if clip <= 1:
+        raise ValueError("clip must be > 1")
+    w = math.exp(train_logprob - rollout_logprob)
+    return min(max(w, 1.0 / clip), clip)
+```
+
+</details>
+
+## Step 7 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: reward hacking raises training reward without real skill
+=================================================================
+day  training reward  hacked passes  honest reward  private eval
+---  ---------------  -------------  -------------  ------------
+1    0.57             0              0.57           0.56        
+2    0.598            64             0.534          0.514       
+3    0.614            169            0.445          0.415       
+4    0.59             293            0.297          0.257       
+Training reward climbs while the private evaluation stays flat: check for hacking before celebrating.
+
+Drill B: trainer vs rollout log-prob mismatch
+=============================================
+logprob gap  raw weight  clipped weight (clip 2)
+-----------  ----------  -----------------------
+0            1           1                      
+0.05         1.051       1.051                  
+0.2          1.221       1.221                  
+1            2.718       2                      
+3            20.09       2
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 8 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: verifier sandbox checklist
+====================================
+configuration                                    problems               verdict
+-----------------------------------------------  ---------------------  -------
+fresh sandbox, no network, hidden tests outside  -                      ok     
+hidden tests mounted read-only inside sandbox    hidden-tests-readable  FIX    
+network enabled                                  network                FIX    
+cloud credentials mounted                        credentials            FIX    
+sandbox reused between rollouts                  state-carried-over     FIX    
+Generated code is untrusted. The reward is computed by a trusted service outside the sandbox.
+```
+
+Compare this with the Security & hardening section of [Lesson 92](/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting).
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: verifier health and reward gap (simulated)
+===============================================
+run             valid verifier results  reward gap  decision              
+--------------  ----------------------  ----------  ----------------------
+healthy         99.60%                  0.02        ok                    
+verifier flaky  97.00%                  0.04        pause: verifier errors
+reward hacking  99.60%                  0.24        review: reward gap
+```
+
+Compare this with the SRE focus section of [Lesson 92](/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting).
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-92" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Turn a verifier result into a reward and a status"}, {"id": "3", "label": "TODO 2: Detect reward hacking"}, {"id": "4", "label": "TODO 3: Gap between training reward and held-out evaluation score"}, {"id": "5", "label": "TODO 4: Clipped importance weight for trainer/rollout mismatch"}, {"id": "6", "label": "Ran the failure drill and explained what happened"}, {"id": "7", "label": "Completed the security-hardening step"}, {"id": "8", "label": "Recorded the SRE/SLI check"}, {"id": "9", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not train a model, execute generated code or enforce a sandbox. Sandbox rules are checked as configuration.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 92](/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting)
+- [Learn 92](/learn/92-rlvr-verifiers-reward-hacking-benchmark-overfitting)
+- [All lesson labs](/labs/lessons)

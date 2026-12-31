@@ -1,0 +1,468 @@
+---
+title: "Lab 88 — Multi-tenant fairness: FIFO vs fair sharing, tenant limits, deficit round robin and load shedding"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 88 — Multi-tenant fairness: FIFO vs fair sharing, tenant limits, deficit round robin and load shedding
+
+Lesson: [Lesson 88](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding) · Learn: [Learn 88](/learn/88-multi-tenant-inference-fairness-flow-control-load-shedding) · Code: [labs/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding) · About 60-90 minutes
+
+## Goal
+
+You'll implement 4 small functions that capture the decisions in Lesson 88, run them against simulated scenarios, then break the system, harden it and check its SLIs. By the end you should be able to explain each result in an interview.
+
+Lesson 88 covers Multi-tenant inference fairness, priority scheduling, flow control & SLO-aware load shedding at fleet scale. This lab turns those ideas into code you write and run yourself.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation**: a discrete-event simulation of one shared inference queue measured in tokens. It does not run a model, gateway or GPU. Service capacity is an assumption. Output shown on this page was produced on a build machine without a GPU; your numbers should match because the simulations are deterministic.
+
+Noisy neighbors overlap [Lab 25](/labs/lessons/25-multi-tenant-gpu-isolation-quota).
+
+```mermaid
+flowchart LR
+  L["Lesson 88"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: failure drill"]
+  D --> S["Security hardening"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Your RTX 3090 and the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) are not required for this simulation.
+- Read [Lesson 88](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding), especially its Failures & fixes, Security & hardening, and SRE sections, or watch [Learn 88](/learn/88-multi-tenant-inference-fairness-flow-control-load-shedding).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+Testing exercises.py
+test_drr (test_exercises.Todo1.test_drr) ... ERROR
+test_admit (test_exercises.Todo2.test_admit) ... ERROR
+test_shed (test_exercises.Todo3.test_shed) ... ERROR
+test_jain (test_exercises.Todo4.test_jain) ... ERROR
+
+======================================================================
+ERROR: test_drr (test_exercises.Todo1.test_drr)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/88-multi-tenant-inference-fairness-flow-control-load-shedding/test_exercises.py", line 12, in test_drr
+    served = impl.deficit_pick(queues, deficits, 100)
+  File "/workspace/hle4/labs3/88-multi-tenant-inference-fairness-flow-control-load-shedding/exercises.py", line 20, in deficit_pick
+    raise NotImplementedError("TODO 1: implement deficit_pick in exercises.py")
+NotImplementedError: TODO 1: implement deficit_pick in exercises.py
+
+======================================================================
+ERROR: test_admit (test_exercises.Todo2.test_admit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/88-multi-tenant-inference-fairness-flow-control-load-shedding/test_exercises.py", line 24, in test_admit
+    self.assertEqual(impl.admit(10, 50, 100, 1000), "admit")
+                     ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/88-multi-tenant-inference-fairness-flow-control-load-shedding/exercises.py", line 32, in admit
+    raise NotImplementedError("TODO 2: implement admit in exercises.py")
+NotImplementedError: TODO 2: implement admit in exercises.py
+
+======================================================================
+ERROR: test_shed (test_exercises.Todo3.test_shed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/88-multi-tenant-inference-fairness-flow-control-load-shedding/test_exercises.py", line 34, in test_shed
+    self.assertEqual(impl.shed_order(reqs), ["new-low", "old-low", "high"])
+                     ~~~~~~~~~~~~~~~^^^^^^
+  File "/workspace/hle4/labs3/88-multi-tenant-inference-fairness-flow-control-load-shedding/exercises.py", line 43, in shed_order
+    raise NotImplementedError("TODO 3: implement shed_order in exercises.py")
+NotImplementedError: TODO 3: implement shed_order in exercises.py
+
+======================================================================
+ERROR: test_jain (test_exercises.Todo4.test_jain)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/hle4/labs3/88-multi-tenant-inference-fairness-flow-control-load-shedding/test_exercises.py", line 39, in test_jain
+    self.assertAlmostEqual(impl.fairness_index([10, 10, 10]), 1.0)
+                           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/workspace/hle4/labs3/88-multi-tenant-inference-fairness-flow-control-load-shedding/exercises.py", line 52, in fairness_index
+    raise NotImplementedError("TODO 4: implement fairness_index in exercises.py")
+NotImplementedError: TODO 4: implement fairness_index in exercises.py
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.001s
+
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_drr (test_exercises.Todo1.test_drr) ... ok
+test_admit (test_exercises.Todo2.test_admit) ... ok
+test_shed (test_exercises.Todo3.test_shed) ... ok
+test_jain (test_exercises.Todo4.test_jain) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the starting behavior, so you know what normal looks like before you change anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: shared FIFO vs per-tenant fair sharing, normal load
+=============================================================
+policy=fifo  Jain fairness=0.970
+tenant    completed  rejected  shed  p99 latency s
+--------  ---------  --------  ----  -------------
+tenant-a  739        0         0     1.11         
+tenant-b  738        0         0     1.12         
+noisy     493        0         0     1.24         
+
+policy=fair  Jain fairness=0.970
+tenant    completed  rejected  shed  p99 latency s
+--------  ---------  --------  ----  -------------
+tenant-a  739        0         0     0.09         
+tenant-b  738        0         0     0.09         
+noisy     493        0         0     1.49         
+
+FIFO looks fine until one tenant sends long requests.
+```
+
+## Step 3 — TODO 1: `deficit_pick`
+
+One round of deficit round robin.
+
+queues maps tenant -> list of request costs (tokens), front of the queue first.
+deficits maps tenant -> current deficit counter.
+Visit tenants in sorted order. For each tenant with a non-empty queue, add
+quantum to its deficit, then serve requests from the front while the front
+request's cost is &lt;= the tenant's deficit, subtracting each served cost.
+A tenant with an empty queue has its deficit reset to 0.
+Return the list of (tenant, cost) served this round, in service order.
+Mutate queues and deficits in place.
+
+Edit `deficit_pick` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Re-read the docstring of `deficit_pick` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def deficit_pick(queues, deficits, quantum):
+    served = []
+    for t in sorted(queues):
+        q = queues[t]
+        if not q:
+            deficits[t] = 0
+            continue
+        deficits[t] = deficits.get(t, 0) + quantum
+        while q and q[0] <= deficits[t]:
+            cost = q.pop(0)
+            deficits[t] -= cost
+            served.append((t, cost))
+    return served
+```
+
+</details>
+
+## Step 4 — TODO 2: `admit`
+
+Admission control.
+
+Return "reject-tenant" if tenant_tokens + the new request would exceed
+tenant_limit, "shed" if queue_tokens is already above global_limit,
+otherwise "admit". queue_tokens is the queued work before this request;
+tenant_tokens is the tenant's queued work including this request.
+Check the tenant limit first.
+
+Edit `admit` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Re-read the docstring of `admit` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def admit(queue_tokens, tenant_tokens, tenant_limit, global_limit):
+    if tenant_tokens > tenant_limit:
+        return "reject-tenant"
+    if queue_tokens > global_limit:
+        return "shed"
+    return "admit"
+```
+
+</details>
+
+## Step 5 — TODO 3: `shed_order`
+
+Order requests for load shedding, first to shed first.
+
+requests is a list of dicts with keys id, priority (lower number = more
+important) and age_s. Shed lowest priority first; within a priority, shed
+the youngest first so requests that already waited are kept.
+Return the list of ids.
+
+Edit `shed_order` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Re-read the docstring of `shed_order` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def shed_order(requests):
+    ordered = sorted(requests, key=lambda r: (-r["priority"], r["age_s"], r["id"]))
+    return [r["id"] for r in ordered]
+```
+
+</details>
+
+## Step 6 — TODO 4: `fairness_index`
+
+Jain's fairness index: (sum x)^2 / (n * sum x^2).
+
+throughputs is a list of per-tenant throughput values. Return 1.0 for an
+empty list or if every value is 0.
+
+Edit `fairness_index` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo4` tests should pass.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Re-read the docstring of `fairness_index` in `exercises.py`; it states the rule precisely. Then run `make test` and read the failing assertion.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def fairness_index(throughputs):
+    if not throughputs:
+        return 1.0
+    s = sum(throughputs)
+    sq = sum(x * x for x in throughputs)
+    if sq == 0:
+        return 1.0
+    return s * s / (len(throughputs) * sq)
+```
+
+</details>
+
+## Step 7 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill: the noisy tenant sends 4x its usual long requests
+========================================================
+policy=fifo  Jain fairness=0.805
+tenant    completed  rejected  shed  p99 latency s
+--------  ---------  --------  ----  -------------
+tenant-a  445        0         0     107.8        
+tenant-b  435        0         0     107.3        
+noisy     1144       0         0     108.9        
+
+policy=fair  Jain fairness=0.962
+tenant    completed  rejected  shed  p99 latency s
+--------  ---------  --------  ----  -------------
+tenant-a  739        0         0     0.09         
+tenant-b  738        0         0     0.1          
+noisy     1103       0         0     111.2        
+
+policy=tenant-limit  Jain fairness=1.000
+tenant    completed  rejected  shed  p99 latency s
+--------  ---------  --------  ----  -------------
+tenant-a  739        0         0     0.09         
+tenant-b  738        0         0     0.09         
+noisy     749        1256      0     1.75         
+
+
+Deficit round robin: one round, quantum 1,000 tokens
+====================================================
+round 1: served=[('tenant-a', 400), ('tenant-a', 500), ('tenant-b', 300)] deficits={'noisy': 1000, 'tenant-a': 100, 'tenant-b': 700}
+round 2: served=[] deficits={'noisy': 2000, 'tenant-a': 0, 'tenant-b': 0}
+round 3: served=[] deficits={'noisy': 3000, 'tenant-a': 0, 'tenant-b': 0}
+round 4: served=[] deficits={'noisy': 4000, 'tenant-a': 0, 'tenant-b': 0}
+round 5: served=[] deficits={'noisy': 5000, 'tenant-a': 0, 'tenant-b': 0}
+round 6: served=[('noisy', 6000)] deficits={'noisy': 0, 'tenant-a': 0, 'tenant-b': 0}
+```
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Which mitigation in the drill helped most, and what did it cost?
+3. How would you detect this failure in production before customers notice?
+
+## Step 8 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: shedding order protects high-priority and already-waiting requests
+============================================================================
+shed order  request   
+----------  ----------
+1           batch-new 
+2           batch-eval
+3           chat-new  
+4           chat-old  
+5           soc-alert 
+Tenant identity must come from the authenticated token, never from a request header the client controls.
+```
+
+Compare this with the Security & hardening section of [Lesson 88](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding).
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: goodput and fairness as the noisy tenant grows
+===================================================
+noisy x  policy        Jain fairness  worst victim p99 s  rejected+shed
+-------  ------------  -------------  ------------------  -------------
+1        fifo          0.97           1.12                0            
+1        tenant-limit  0.969          0.09                2            
+2        fifo          0.984          38.66               0            
+2        tenant-limit  1              0.12                243          
+4        fifo          0.805          107.8               0            
+4        tenant-limit  1              0.09                1256         
+8        fifo          0.596          142.3               0            
+8        tenant-limit  0.999          0.1                 3081         
+An SLO per tenant catches a noisy neighbor that a fleet-wide average hides.
+```
+
+Compare this with the SRE focus section of [Lesson 88](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding).
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-88" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: One round of deficit round robin"}, {"id": "3", "label": "TODO 2: Admission control"}, {"id": "4", "label": "TODO 3: Order requests for load shedding, first to shed first"}, {"id": "5", "label": "TODO 4: Jain's fairness index: (sum x)^2 / (n * sum x^2)"}, {"id": "6", "label": "Ran the failure drill and explained what happened"}, {"id": "7", "label": "Completed the security-hardening step"}, {"id": "8", "label": "Recorded the SRE/SLI check"}, {"id": "9", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Which TODO was hardest, and why?</summary>
+
+Explain it in your own words, then compare with the reference solution.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It does not run a model, gateway or GPU. Service capacity is an assumption.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 88](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding)
+- [Learn 88](/learn/88-multi-tenant-inference-fairness-flow-control-load-shedding)
+- [All lesson labs](/labs/lessons)
