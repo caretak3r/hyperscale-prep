@@ -1,0 +1,388 @@
+---
+title: "Lab 39 — GPU fleet lifecycle: acceptance, burn-in, rollout waves and RMA"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 39 — GPU fleet lifecycle: acceptance, burn-in, rollout waves and RMA
+
+Lesson: [Lesson 39 — AI/ML platform: GPU fleet lifecycle — node acceptance, burn-in, firmware/driver rollouts & RMA at 10K+ GPUs](/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma) · Learn: [Learn 39](/learn/39-gpu-fleet-lifecycle-acceptance-burn-in-rma) · Code: [labs/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma) · About 60-90 minutes
+
+## Goal
+
+You'll evaluate node acceptance and burn-in results, plan driver and firmware rollout waves with an unhealthy-node breaker, and track repeat offenders and burn-in escapes. Then you'll see how skipping fabric tests lets bad nodes into production.
+
+Lesson 39 covers GPU fleet lifecycle: node acceptance, burn-in, firmware and driver rollouts, and RMA at scale. Its failures include skipped fabric burn-in, driver and fabric manager version mismatches, and remediation that drains many nodes on a bad signal. This lab models lifecycle decisions.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of acceptance results, version tuples and rollout waves with in-memory data. It does not run GPU diagnostics, burn-in or multi-node NCCL tests. Your RTX 3090 can run single-GPU stress tests, but fabric burn-in needs multiple GPUs and nodes.
+
+```mermaid
+flowchart LR
+  N["New node"] --> A["Acceptance: diagnostics, memory, PCIe"]
+  A --> B["Burn-in: GPU stress + multi-node NCCL"]
+  B --> P["Production"]
+  P --> U["Rollout waves: driver, firmware tuple"]
+  P --> Q["Quarantine / RMA"]
+  Q --> A
+```
+
+## Concepts you'll use
+
+**Acceptance and burn-in catch infant mortality.** New nodes should pass GPU diagnostics, memory tests and multi-node fabric tests before joining production.
+
+**Software versions move as a tuple.** Driver, fabric manager, firmware and kernel versions must be compatible and rolled together.
+
+**Rollouts need breakers.** A wave should pause when too many nodes are unhealthy, so a bad signal or bad release doesn't drain the fleet.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 39 — AI/ML platform: GPU fleet lifecycle — node acceptance, burn-in, firmware/driver rollouts & RMA at 10K+ GPUs](/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_accept (test_exercises.Todo1.test_accept) ... ERROR
+test_incomplete (test_exercises.Todo1.test_incomplete) ... ERROR
+test_reject (test_exercises.Todo1.test_reject) ... ERROR
+test_tuple (test_exercises.Todo2.test_tuple) ... ERROR
+test_waves (test_exercises.Todo3.test_waves) ... ERROR
+Ran 5 tests in 0.001s
+FAILED (errors=5)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_accept (test_exercises.Todo1.test_accept) ... ok
+test_incomplete (test_exercises.Todo1.test_incomplete) ... ok
+test_reject (test_exercises.Todo1.test_reject) ... ok
+test_tuple (test_exercises.Todo2.test_tuple) ... ok
+test_waves (test_exercises.Todo3.test_waves) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: acceptance and burn-in
+================================
+node         burn-in h  NCCL ratio  verdict     reasons                               
+-----------  ---------  ----------  ----------  --------------------------------------
+node-new-01  48         0.97        accept      -                                     
+node-new-02  6          -           incomplete  burn-in too short; fabric test missing
+node-new-03  48         0.62        reject      fabric bandwidth low                  
+node-new-04  48         0.97        reject      memory errors                         
+node-new-05  48         0.97        reject      XID during burn-in                    
+node-new-06  48         0.97        reject      PCIe link
+```
+
+## Step 3 — TODO 1: decide acceptance from test results
+
+result has diagnostics_passed (bool), memory_errors, pcie_link_ok (bool), burn_in_hours, nccl_busbw_ratio (measured / baseline, may be None if not run) and xid_during_burn_in. Return a dict with verdict (accept, reject or incomplete) and reasons (sorted). Incomplete if burn_in_hours &lt; 24 or nccl_busbw_ratio is None. Reject if diagnostics failed, memory_errors > 0, pcie not ok, nccl_busbw_ratio &lt; 0.9 or xid_during_burn_in > 0. Reject takes precedence over incomplete. Reasons: diagnostics failed, memory errors, PCIe link, burn-in too short, fabric test missing, fabric bandwidth low, XID during burn-in.
+
+Edit `acceptance` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Collect reject reasons and incomplete reasons separately.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def acceptance(result):
+    reject, incomplete = [], []
+    if not result.get("diagnostics_passed", False):
+        reject.append("diagnostics failed")
+    if result.get("memory_errors", 0) > 0:
+        reject.append("memory errors")
+    if not result.get("pcie_link_ok", True):
+        reject.append("PCIe link")
+    ratio = result.get("nccl_busbw_ratio")
+    if ratio is None:
+        incomplete.append("fabric test missing")
+    elif ratio < 0.9:
+        reject.append("fabric bandwidth low")
+    if result.get("burn_in_hours", 0) < 24:
+        incomplete.append("burn-in too short")
+    if result.get("xid_during_burn_in", 0) > 0:
+        reject.append("XID during burn-in")
+    if reject:
+        return {"verdict": "reject", "reasons": sorted(reject + incomplete)}
+    if incomplete:
+        return {"verdict": "incomplete", "reasons": sorted(incomplete)}
+    return {"verdict": "accept", "reasons": []}
+```
+
+</details>
+
+## Step 4 — TODO 2: check a software version tuple
+
+node has driver, fabric_manager, firmware and kernel. matrix is a list of approved dicts with the same keys. Return True if node's tuple matches one approved entry exactly.
+
+Edit `tuple_compatible` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Compare all keys.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+KEYS = ("driver", "fabric_manager", "firmware", "kernel")
+
+
+def tuple_compatible(node, matrix):
+    return any(all(node.get(k) == m.get(k) for k in KEYS) for m in matrix)
+```
+
+</details>
+
+## Step 5 — TODO 3: plan rollout waves with a breaker
+
+nodes is a list of node names. Split into waves of wave_size. unhealthy_by_wave maps wave index (0-based) -> number of nodes unhealthy after that wave. Process waves in order; after a wave, if unhealthy / wave size > max_unhealthy_fraction, pause: that wave is marked paused and later waves are not started. Return a list of dicts with wave, nodes, unhealthy and status (done, paused or not_started).
+
+Edit `rollout_waves` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Stop after the first paused wave.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def rollout_waves(nodes, wave_size, unhealthy_by_wave, max_unhealthy_fraction=0.05):
+    out = []
+    paused = False
+    for i in range(0, len(nodes), wave_size):
+        idx = i // wave_size
+        wave = nodes[i:i + wave_size]
+        if paused:
+            out.append({"wave": idx, "nodes": wave, "unhealthy": 0, "status": "not_started"})
+            continue
+        bad = unhealthy_by_wave.get(idx, 0)
+        status = "done"
+        if bad / len(wave) > max_unhealthy_fraction:
+            status = "paused"
+            paused = True
+        out.append({"wave": idx, "nodes": wave, "unhealthy": bad, "status": status})
+    return out
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A admits a node that skipped fabric burn-in. Drill B checks driver, fabric manager and kernel tuples. Drill C rolls out a driver in waves and pauses when a wave exceeds the unhealthy threshold.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: node passed single-node tests but skipped fabric burn-in
+=================================================================
+verdict: incomplete (burn-in too short; fabric test missing)
+If incomplete nodes are admitted, bad cables and infant-mortality GPUs show up as hung training jobs in week one.
+
+Drill B: version tuples
+=======================
+wave    driver   fabric manager  kernel  tuple       
+------  -------  --------------  ------  ------------
+wave-1  550.90   550.90          6.5.0   ok          
+wave-2  550.90   535.183         6.5.0   INCOMPATIBLE
+wave-3  535.183  535.183         6.8.0   INCOMPATIBLE
+A fabric manager that doesn't match the driver breaks CUDA initialization across the wave.
+
+Drill C: driver rollout across 20 nodes, wave size 4
+====================================================
+wave  nodes                               unhealthy  status     
+----  ----------------------------------  ---------  -----------
+0     node-00, node-01, node-02, node-03  0          done       
+1     node-04, node-05, node-06, node-07  0          done       
+2     node-08, node-09, node-10, node-11  2          paused     
+3     node-12, node-13, node-14, node-15  0          not_started
+4     node-16, node-17, node-18, node-19  0          not_started
+The breaker pauses the rollout at wave 2 so later waves aren't exposed to a bad release or bad signal.
+```
+
+Answer these in your notes:
+
+1. Why is a node that skipped the fabric test incomplete rather than accepted?
+2. Why must driver and fabric manager versions match?
+3. What does the rollout breaker protect against?
+
+## Step 7 — Optional: cordon and drain a kind node
+
+```bash
+kubectl --context kind-hyperscale-labs get nodes
+NODE=$(kubectl --context kind-hyperscale-labs get nodes -o jsonpath='{.items[-1].metadata.name}')
+kubectl --context kind-hyperscale-labs cordon "$NODE"
+kubectl --context kind-hyperscale-labs get nodes
+kubectl --context kind-hyperscale-labs drain "$NODE" --ignore-daemonsets --delete-emptydir-data
+kubectl --context kind-hyperscale-labs uncordon "$NODE"
+```
+
+**Expected:** the node shows SchedulingDisabled after cordon, and drain evicts its pods. A single-node kind cluster can't drain without disrupting everything; multi-node kind from Lab 0 works better. Output is illustrative.
+
+## Step 8 — Security hardening
+
+The security scenario reviews signed firmware and drivers, BMC credentials, lifecycle controller permissions and disk sanitization for RMA.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: fleet lifecycle
+=========================
+control               configuration                                    verdict
+--------------------  -----------------------------------------------  -------
+firmware and drivers  signed packages from trusted repository          ok     
+firmware and drivers  downloaded from unverified mirror                REVIEW 
+BMC                   unique credentials, isolated management network  ok     
+BMC                   default credentials                              REVIEW 
+lifecycle controller  scoped permissions, audited                      ok     
+RMA disks             sanitized before leaving                         ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario counts acceptance verdicts and reports out-of-service GPUs, repeat offenders and burn-in escapes.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+verdict     nodes
+----------  -----
+accept      1    
+reject      4    
+incomplete  1    
+out of service: 6 of 200 GPUs (3.00%)
+repeat offenders within 30 days of repair: 2 of 25 repaired nodes (8.00%)
+burn-in escapes within 14 days: 1 of 40 accepted nodes (2.50%)
+Example SLOs: out-of-service GPUs below 3%; burn-in escape rate below 2%.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-39" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: decide acceptance from test results"}, {"id": "3", "label": "TODO 2: check a software version tuple"}, {"id": "4", "label": "TODO 3: plan rollout waves with a breaker"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why include multi-node fabric tests in burn-in?</summary>
+
+Single-node tests miss bad cables and fabric problems that hang distributed jobs.
+
+</details>
+
+<details>
+<summary>2. What is a version tuple?</summary>
+
+The set of driver, fabric manager, firmware and kernel versions that are validated together.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 39 — AI/ML platform: GPU fleet lifecycle — node acceptance, burn-in, firmware/driver rollouts & RMA at 10K+ GPUs](/lessons/39-gpu-fleet-lifecycle-acceptance-burn-in-rma)
+- [Learn 39](/learn/39-gpu-fleet-lifecycle-acceptance-burn-in-rma)
+- [All lesson labs](/labs/lessons)
