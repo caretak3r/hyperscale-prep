@@ -1,0 +1,366 @@
+---
+title: "Lab 41 — Power and cooling: rack budgets, feed redundancy, thermal throttling and power caps"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 41 — Power and cooling: rack budgets, feed redundancy, thermal throttling and power caps
+
+Lesson: [Lesson 41 — AI/ML platform: power, cooling & facility constraints for GPU fleets — rack power budgets, liquid cooling failures, power capping & thermal throttling](/lessons/41-power-cooling-facility-constraints-gpu-fleets) · Learn: [Learn 41](/learn/41-power-cooling-facility-constraints-gpu-fleets) · Code: [labs/lessons/41-power-cooling-facility-constraints-gpu-fleets](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/41-power-cooling-facility-constraints-gpu-fleets) · About 60-90 minutes
+
+## Goal
+
+You'll check rack power against budgets and per-feed redundancy, estimate thermal headroom, and detect throttling from power caps and cooling failures. Then you'll read power and temperature from your RTX 3090 and see how a cooling failure or a stale power cap slows training.
+
+Lesson 41 covers power, cooling and facility constraints for GPU fleets: rack power budgets, liquid cooling failures, power capping and thermal throttling. Its failures include CDU pump failures, stale power limits, and racks loaded beyond what one feed can carry. This lab models those checks.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of rack power, thermal headroom and throttle reasons with synthetic data. It does not control facility power or cooling. The optional step reads your RTX 3090, which is one air-cooled GPU without redundant feeds or liquid cooling.
+
+```mermaid
+flowchart LR
+  F1["Feed A"] --> R["Rack PDU"]
+  F2["Feed B"] --> R
+  R --> N["GPU nodes"]
+  C["CDU / cooling loop"] --> N
+  N --> D["DCGM: power, GPU temp, memory temp, throttle reasons"]
+  D --> A["Alerts: budget, headroom, throttling"]
+```
+
+## Concepts you'll use
+
+**Rack power is a budget.** Each rack has a power budget, and with redundant feeds each feed must be able to carry the full rack load alone.
+
+**Thermal headroom predicts throttling.** As GPU or HBM temperature approaches the slowdown threshold, the GPU reduces clocks and step time grows.
+
+**Power caps can be stale.** A power limit set during an emergency or left after a driver change can keep a node slower than its peers.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 41 — AI/ML platform: power, cooling & facility constraints for GPU fleets — rack power budgets, liquid cooling failures, power capping & thermal throttling](/lessons/41-power-cooling-facility-constraints-gpu-fleets), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/41-power-cooling-facility-constraints-gpu-fleets
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_rack (test_exercises.Todo1.test_rack) ... ERROR
+test_headroom (test_exercises.Todo2.test_headroom) ... ERROR
+test_causes (test_exercises.Todo3.test_causes) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_rack (test_exercises.Todo1.test_rack) ... ok
+test_headroom (test_exercises.Todo2.test_headroom) ... ok
+test_causes (test_exercises.Todo3.test_causes) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: rack power
+====================
+rack  draw kW  budget kW  utilization  over budget  feed redundant
+----  -------  ---------  -----------  -----------  --------------
+r1    28       40         70.00%       no           yes           
+r2    36       40         90.00%       no           yes           
+r3    33       40         82.50%       no           no            
+r4    42       40         105.00%      yes          yes           
+
+Thermal headroom
+================
+state                   GPU C  memory C  GPU headroom  memory headroom  limiting  status 
+----------------------  -----  --------  ------------  ---------------  --------  -------
+idle                    40     42        50            53               gpu       ok     
+training                72     78        18            17               memory    ok     
+memory-bound inference  68     91        22            4                memory    warning
+```
+
+## Step 3 — TODO 1: check rack power budgets and feed redundancy
+
+rack has draw_kw, budget_kw, feed_a_capacity_kw and feed_b_capacity_kw. Return a dict with utilization (draw / budget), over_budget (draw > budget), and feed_redundant: True if each feed alone can carry the draw (feed_a_capacity_kw >= draw and feed_b_capacity_kw >= draw).
+
+Edit `rack_power` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Both feeds must individually cover the draw.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def rack_power(rack):
+    draw = rack["draw_kw"]
+    return {
+        "utilization": draw / rack["budget_kw"],
+        "over_budget": draw > rack["budget_kw"],
+        "feed_redundant": rack["feed_a_capacity_kw"] >= draw and rack["feed_b_capacity_kw"] >= draw,
+    }
+```
+
+</details>
+
+## Step 4 — TODO 2: compute thermal headroom and throttling risk
+
+Return a dict with gpu_headroom (slowdown_c - gpu_temp_c), memory_headroom (memory_slowdown_c - memory_temp_c), limiting (gpu or memory, whichever has less headroom; gpu on ties) and status: throttling if either headroom &lt;= 0, warning if the smaller headroom &lt; 5, otherwise ok.
+
+Edit `thermal_headroom` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Compare headrooms.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def thermal_headroom(gpu_temp_c, memory_temp_c, slowdown_c=90, memory_slowdown_c=95):
+    g = slowdown_c - gpu_temp_c
+    m = memory_slowdown_c - memory_temp_c
+    limiting = "gpu" if g <= m else "memory"
+    smallest = min(g, m)
+    status = "throttling" if smallest <= 0 else ("warning" if smallest < 5 else "ok")
+    return {"gpu_headroom": g, "memory_headroom": m, "limiting": limiting, "status": status}
+```
+
+</details>
+
+## Step 5 — TODO 3: identify throttling causes
+
+sample has clocks_throttle_reasons, a list that may contain hw_thermal_slowdown, sw_thermal_slowdown, sw_power_cap, hw_power_brake_slowdown, and power_limit_w. Return a sorted list of causes: thermal if any thermal slowdown reason is present; power cap if sw_power_cap is present; power brake if hw_power_brake_slowdown is present; stale power limit if power_limit_w &lt; expected_power_limit_w. Empty list if none.
+
+Edit `throttle_cause` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Check each reason.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def throttle_cause(sample, expected_power_limit_w):
+    r = set(sample.get("clocks_throttle_reasons", []))
+    causes = []
+    if r & {"hw_thermal_slowdown", "sw_thermal_slowdown"}:
+        causes.append("thermal")
+    if "sw_power_cap" in r:
+        causes.append("power cap")
+    if "hw_power_brake_slowdown" in r:
+        causes.append("power brake")
+    if sample.get("power_limit_w", expected_power_limit_w) < expected_power_limit_w:
+        causes.append("stale power limit")
+    return sorted(causes)
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A checks whether each feed can carry the rack alone during maintenance. Drill B simulates a CDU pump failure raising temperatures over time. Drill C finds a node slowed by a stale power cap.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: feed A maintenance
+===========================
+r3 draws 33 kW but feed A alone carries 30 kW: loses power if feed B fails during maintenance
+Per-feed capacity must cover the full rack draw.
+
+Drill B: CDU pump failure in one cooling domain
+===============================================
+minute  GPU C  memory C  GPU headroom  memory headroom  status    
+------  -----  --------  ------------  ---------------  ----------
+0       72     78        18            17               ok        
+5       80     86        10            9                ok        
+10      87     93        3             2                warning   
+15      91     97        -1            -2               throttling
+Many GPUs in the same cooling domain slow down together; correlate throttling with the cooling domain.
+
+Drill C: one node always slower
+===============================
+node    power limit W  throttle reasons     causes                      
+------  -------------  -------------------  ----------------------------
+node-a  400            -                    none                        
+node-b  250            sw_power_cap         power cap, stale power limit
+node-c  400            hw_thermal_slowdown  thermal                     
+A stale power limit from an earlier emergency keeps node-b capped.
+```
+
+Answer these in your notes:
+
+1. Which rack loses redundancy during feed maintenance?
+2. Why do many GPUs slow down together during a cooling failure?
+3. How can you tell a stale power limit from thermal throttling?
+
+## Step 7 — Optional: read power and temperature from your RTX 3090
+
+```bash
+nvidia-smi --query-gpu=power.draw,power.limit,power.default_limit,temperature.gpu,temperature.memory,clocks_throttle_reasons.active --format=csv
+nvidia-smi -q -d PERFORMANCE | grep -i -A8 'slowdown\|power'
+```
+
+**Expected:** current power draw, the power limit and default limit, GPU temperature, and active throttle reasons. Memory temperature may show N/A depending on the driver. A stale power limit would show power.limit below power.default_limit. Output is illustrative; the build machine has no GPU. Don't change power limits unless you understand the cooling of your machine.
+
+## Step 8 — Security hardening
+
+The security scenario reviews BMC and CDU controller isolation, audited power cap changes and metrics access.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: power and cooling controls
+====================================
+control                  configuration                                    verdict
+-----------------------  -----------------------------------------------  -------
+BMC and CDU controllers  isolated management network, unique credentials  ok     
+BMC and CDU controllers  reachable from tenant pods                       REVIEW 
+power cap changes        audited, approved                                ok     
+DCGM metrics             scraped by monitoring only                       ok     
+facility access          least privilege, logged                          ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports throttle time, thermal headroom and row power against budget.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+node    power violation s/h  thermal violation s/h
+------  -------------------  ---------------------
+node-a  0                    0                    
+node-b  1800                 0                    
+node-c  0                    600                  
+thermal headroom: GPU 18 C, memory 17 C
+row power vs budget: 139 / 160 kW (86.88%)
+Example SLOs: throttle time below 1% of GPU time; thermal headroom at least 5 C; rack power within budget.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-41" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: check rack power budgets and feed redundancy"}, {"id": "3", "label": "TODO 2: compute thermal headroom and throttling risk"}, {"id": "4", "label": "TODO 3: identify throttling causes"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why must each feed carry the full rack load?</summary>
+
+During maintenance or failure of one feed, the other must keep the rack powered.
+
+</details>
+
+<details>
+<summary>2. What is thermal headroom?</summary>
+
+The difference between current temperature and the slowdown threshold.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 41 — AI/ML platform: power, cooling & facility constraints for GPU fleets — rack power budgets, liquid cooling failures, power capping & thermal throttling](/lessons/41-power-cooling-facility-constraints-gpu-fleets)
+- [Learn 41](/learn/41-power-cooling-facility-constraints-gpu-fleets)
+- [All lesson labs](/labs/lessons)

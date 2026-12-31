@@ -1,0 +1,378 @@
+---
+title: "Lab 44 — Control-plane scaling: watch fan-out, API Priority and Fairness, and etcd capacity"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 44 — Control-plane scaling: watch fan-out, API Priority and Fairness, and etcd capacity
+
+Lesson: [Lesson 44 — AI/ML platform: GPU cluster control-plane scaling — API server, etcd and controller load from 10K+ GPU nodes, DaemonSet fan-out & watch storms](/lessons/44-gpu-cluster-control-plane-scaling) · Learn: [Learn 44](/learn/44-gpu-cluster-control-plane-scaling) · Code: [labs/lessons/44-gpu-cluster-control-plane-scaling](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/44-gpu-cluster-control-plane-scaling) · About 60-90 minutes
+
+## Goal
+
+You'll estimate watch fan-out and relist load after an API server restart, simulate API Priority and Fairness queues and rejections, and track etcd database size against its quota. Then you'll see how a relist storm or a runaway resource exhausts the control plane.
+
+Lesson 44 covers GPU cluster control-plane scaling: API server, etcd and controller load from large fleets, DaemonSet fan-out and watch storms. Its failures include relist storms after API server rollouts, lease renewals starved by LIST storms, and etcd database space exceeded. This lab models those loads. It builds on Lesson 2.
+
+This lab builds on the [Lesson 2 lab on the Kubernetes control plane](/labs/lessons/02-k8s-control-plane).
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of watch fan-out, a simplified APF model and etcd size estimates. It does not run a large API server or etcd cluster. Your kind cluster has one control-plane node and few watchers.
+
+```mermaid
+flowchart LR
+  W["Watchers: kubelets, DaemonSets, controllers"] --> A["API server: APF priority levels"]
+  A --> E["etcd: db size, quota, fsync latency"]
+  A --> M["Metrics: latency, rejections, watches"]
+  R["API server restart"] --> W
+```
+
+## Concepts you'll use
+
+**Watches multiply load.** Every node agent, controller and DaemonSet pod watches resources. A change to a widely watched object fans out to all watchers.
+
+**Relists after restart are expensive.** When an API server restarts, watchers reconnect and may relist, creating a burst of large reads.
+
+**Fairness protects critical traffic.** API Priority and Fairness isolates request classes so a LIST storm can't starve node heartbeats.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 44 — AI/ML platform: GPU cluster control-plane scaling — API server, etcd and controller load from 10K+ GPU nodes, DaemonSet fan-out & watch storms](/lessons/44-gpu-cluster-control-plane-scaling), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/44-gpu-cluster-control-plane-scaling
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_fanout (test_exercises.Todo1.test_fanout) ... ERROR
+test_counts (test_exercises.Todo2.test_counts) ... ERROR
+test_isolation (test_exercises.Todo2.test_isolation) ... ERROR
+test_etcd (test_exercises.Todo3.test_etcd) ... ERROR
+Ran 4 tests in 0.001s
+FAILED (errors=4)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_fanout (test_exercises.Todo1.test_fanout) ... ok
+test_counts (test_exercises.Todo2.test_counts) ... ok
+test_isolation (test_exercises.Todo2.test_isolation) ... ok
+test_etcd (test_exercises.Todo3.test_etcd) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.001s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: watch fan-out
+=======================
+watchers  watch events/min at 120 changes/min  full relist GB
+--------  -----------------------------------  --------------
+1000      120000                               14.31         
+10000     1200000                              143.1         
+50000     6000000                              715.3         
+
+etcd usage
+==========
+used 1.62 GB of 8 GB (20.31%); largest: pods; alarm: False
+```
+
+## Step 3 — TODO 1: estimate watch fan-out and relist load
+
+Return a dict with events_per_min (watchers * changes_per_min, since each change goes to every watcher), relist_mb (watchers * objects * object_kb / 1024, the data read if every watcher relists at once) and events_per_change (watchers).
+
+Edit `watch_fanout` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Multiply.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def watch_fanout(watchers, objects, object_kb, changes_per_min):
+    return {"events_per_min": watchers * changes_per_min, "relist_mb": watchers * objects * object_kb / 1024,
+            "events_per_change": watchers}
+```
+
+</details>
+
+## Step 4 — TODO 2: simulate API Priority and Fairness
+
+requests is a list of dicts with level and cost (concurrency units). levels maps level -> dict with share (fraction of total_concurrency reserved) and queue_limit. Each level has concurrency = share * total_concurrency. Process requests in order: a request is executed if its level's in-flight cost + cost &lt;= its concurrency, and total in-flight + cost &lt;= total_concurrency; otherwise it is queued if the level's queue has fewer than queue_limit requests; otherwise rejected. Each executing request occupies its capacity until 40 later requests have arrived. Before handling each request, age executing requests and release those that have waited 40 arrivals; then admit queued requests, in order per level, while they fit. Queued requests are admitted in order when capacity frees, before the new request. Return a dict level -> dict with executed, queued (requests that were queued at least once), rejected.
+
+Edit `apf_simulate` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Model time as request arrivals; release requests after 8 arrivals.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def apf_simulate(requests, levels, total_concurrency):
+    stats = {l: {"executed": 0, "queued": 0, "rejected": 0} for l in levels}
+    executing = []  # [level, cost, age]
+    queues = {l: [] for l in levels}
+
+    def fits(level, cost):
+        level_used = sum(c for l, c, _ in executing if l == level)
+        total_used = sum(c for _, c, _ in executing)
+        return level_used + cost <= levels[level]["share"] * total_concurrency and total_used + cost <= total_concurrency
+
+    def drain():
+        progress = True
+        while progress:
+            progress = False
+            for l in queues:
+                if queues[l] and fits(l, queues[l][0]):
+                    executing.append([l, queues[l].pop(0), 0])
+                    stats[l]["executed"] += 1
+                    progress = True
+
+    for req in requests:
+        for e in executing:
+            e[2] += 1
+        executing = [e for e in executing if e[2] < 40]
+        drain()
+        l, cost = req["level"], req["cost"]
+        if not queues[l] and fits(l, cost):
+            executing.append([l, cost, 0])
+            stats[l]["executed"] += 1
+        elif len(queues[l]) < levels[l]["queue_limit"]:
+            queues[l].append(cost)
+            stats[l]["queued"] += 1
+        else:
+            stats[l]["rejected"] += 1
+    return stats
+```
+
+</details>
+
+## Step 5 — TODO 3: track etcd database size against quota
+
+resources is a list of dicts with name, count and avg_kb. Return a dict with used_gb, utilization (used / quota), alarm (used > quota) and top (name of the largest contributor).
+
+Edit `etcd_capacity` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Sum count * avg_kb.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def etcd_capacity(resources, quota_gb=8):
+    sizes = {r["name"]: r["count"] * r["avg_kb"] / 1024 / 1024 for r in resources}
+    used = sum(sizes.values())
+    return {"used_gb": used, "utilization": used / quota_gb, "alarm": used > quota_gb, "top": max(sizes, key=sizes.get) if sizes else None}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A compares normal traffic with a LIST storm from batch clients. Drill B estimates relist data when many watchers reconnect. Drill C grows Events until etcd exceeds its quota.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: normal traffic
+=======================
+priority level   executed  queued  rejected
+---------------  --------  ------  --------
+leader-election  120       0       0       
+workload         600       0       0       
+batch            0         0       0       
+
+Drill A: LIST storm from batch clients
+======================================
+priority level   executed  queued  rejected
+---------------  --------  ------  --------
+leader-election  120       0       0       
+workload         600       0       0       
+batch            945       950     835     
+Reserved shares keep leader-election requests, such as node heartbeats, from being starved.
+
+Drill B: relist storm after API server restart
+==============================================
+watchers reconnecting  data read if all relist GB
+---------------------  --------------------------
+10000                  572.2                     
+50000                  2861                      
+100000                 5722                      
+Watch caches and paginated lists reduce relist cost; roll API servers one at a time.
+
+Drill C: runaway Events fill etcd
+=================================
+events   100000: used 1.62 GB (20.27%), largest pods, NOSPACE alarm: False
+events  1000000: used 3.34 GB (41.72%), largest events, NOSPACE alarm: False
+events  3000000: used 7.15 GB (89.41%), largest events, NOSPACE alarm: False
+```
+
+Answer these in your notes:
+
+1. Which priority level absorbed the rejections during the LIST storm?
+2. Why are relists after an API server restart expensive?
+3. What happens to writes when etcd raises a NOSPACE alarm?
+
+## Step 7 — Security hardening
+
+The security scenario reviews etcd encryption, LIST permissions, APF isolation, webhook failure policies and audit logs.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: control plane
+=======================
+control             configuration                                    verdict
+------------------  -----------------------------------------------  -------
+etcd                TLS, client certs, disk encryption               ok     
+etcd                plaintext peer traffic                           REVIEW 
+LIST permissions    scoped RBAC, no broad list for workloads         ok     
+APF                 separate priority levels for system and tenants  ok     
+admission webhooks  failurePolicy chosen deliberately, monitored     ok     
+audit logs          enabled and shipped                              ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports APF rejections and queueing per priority level and etcd utilization.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson (simulated)
+=====================================
+priority level   rejected  queued
+---------------  --------  ------
+leader-election  0         0     
+workload         0         0     
+batch            835       950   
+etcd utilization: 16.69%
+Example SLOs: API read latency p99 within 1 s; zero leader-election rejections; etcd utilization below 80%.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-44" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: estimate watch fan-out and relist load"}, {"id": "3", "label": "TODO 2: simulate API Priority and Fairness"}, {"id": "4", "label": "TODO 3: track etcd database size against quota"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What causes a relist storm?</summary>
+
+Many watchers reconnecting after an API server restart and relisting large resource sets.
+
+</details>
+
+<details>
+<summary>2. How does APF protect node heartbeats?</summary>
+
+It reserves concurrency for system priority levels so other traffic can't consume all capacity.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 44 — AI/ML platform: GPU cluster control-plane scaling — API server, etcd and controller load from 10K+ GPU nodes, DaemonSet fan-out & watch storms](/lessons/44-gpu-cluster-control-plane-scaling)
+- [Learn 44](/learn/44-gpu-cluster-control-plane-scaling)
+- [All lesson labs](/labs/lessons)

@@ -1,0 +1,370 @@
+---
+title: "Lab 43 — Bare-metal bootstrap: provisioning state machine, boot path and rack onboarding"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 43 — Bare-metal bootstrap: provisioning state machine, boot path and rack onboarding
+
+Lesson: [Lesson 43 — AI/ML platform: GPU node bootstrap & bare-metal provisioning at scale — PXE/iPXE, Redfish automation, cluster join & zero-touch onboarding of new racks](/lessons/43-gpu-node-bootstrap-bare-metal-provisioning) · Learn: [Learn 43](/learn/43-gpu-node-bootstrap-bare-metal-provisioning) · Code: [labs/lessons/43-gpu-node-bootstrap-bare-metal-provisioning](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/43-gpu-node-bootstrap-bare-metal-provisioning) · About 60-90 minutes
+
+## Goal
+
+You'll build a provisioning state machine for bare-metal GPU nodes from power-on through PXE boot, imaging, firmware and cluster join, detect failures such as boot loops and missing GPUs, and measure rack lead time and first-time-right rate. Then you'll see how simultaneous power-on overloads the boot path.
+
+Lesson 43 covers GPU node bootstrap and bare-metal provisioning at scale: PXE/iPXE, Redfish automation, cluster join and zero-touch onboarding. Its failures include TFTP timeouts during simultaneous power-on, booting from fabric NICs, BIOS settings that don't apply until reboot, and missing GPUs after join. This lab simulates provisioning.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of provisioning states, boot capacity and rack statistics with synthetic events. It does not run PXE, iPXE, Redfish, Ironic or real bare-metal nodes.
+
+```mermaid
+flowchart LR
+  P["Power on via Redfish"] --> D["DHCP + PXE/iPXE"]
+  D --> I["Image server: OS image"]
+  I --> C["Configure BIOS, firmware"]
+  C --> R["Reboot"]
+  R --> J["Join cluster"]
+  J --> V["Validate GPUs, driver, NICs"]
+```
+
+## Concepts you'll use
+
+**Provisioning is a state machine.** Each node moves through discovery, boot, imaging, configuration, reboot and join. Failures should leave the node in a known state with a reason.
+
+**The boot path has capacity limits.** DHCP, TFTP and image servers can be overloaded when many nodes power on at once.
+
+**Join is not readiness.** A node can join the cluster with missing GPUs or the wrong driver; validation after join catches it.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 43 — AI/ML platform: GPU node bootstrap & bare-metal provisioning at scale — PXE/iPXE, Redfish automation, cluster join & zero-touch onboarding of new racks](/lessons/43-gpu-node-bootstrap-bare-metal-provisioning), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/43-gpu-node-bootstrap-bare-metal-provisioning
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_boot_failures (test_exercises.Todo1.test_boot_failures) ... ERROR
+test_gpu_mismatch (test_exercises.Todo1.test_gpu_mismatch) ... ERROR
+test_ready (test_exercises.Todo1.test_ready) ... ERROR
+test_capacity (test_exercises.Todo2.test_capacity) ... ERROR
+test_stats (test_exercises.Todo3.test_stats) ... ERROR
+Ran 5 tests in 0.001s
+FAILED (errors=5)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_boot_failures (test_exercises.Todo1.test_boot_failures) ... ok
+test_gpu_mismatch (test_exercises.Todo1.test_gpu_mismatch) ... ok
+test_ready (test_exercises.Todo1.test_ready) ... ok
+test_capacity (test_exercises.Todo2.test_capacity) ... ok
+test_stats (test_exercises.Todo3.test_stats) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: provisioning one node
+===============================
+new -> discovering -> booting -> imaging -> configuring -> waiting_bmc -> rebooting -> validating -> ready
+state: ready; boot attempts: 0
+```
+
+## Step 3 — TODO 1: run the provisioning state machine
+
+node has events, a list of strings in order, such as powered_on, dhcp_ok, dhcp_timeout, boot_ok, boot_timeout, image_written, firmware_updated, bmc_back, joined, gpus_found, gpus_expected. Simulate: start in new. powered_on -> discovering. dhcp_ok -> booting; dhcp_timeout increments boot attempts and stays discovering, or goes to failed if attempts exceed max_boot_attempts. boot_ok -> imaging; boot_timeout same retry rule. image_written -> configuring. firmware_updated -> waiting_bmc; bmc_back -> rebooting. joined -> validating. In validating, gpus_found compared with gpus_expected: ready if equal, failed with reason gpu count mismatch otherwise. Ignore events that don't apply to the current state. Return a dict with state, history (list of states entered, starting with new), boot_attempts and reason (None unless failed: boot attempts exceeded or gpu count mismatch).
+
+Edit `provision` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Keep current state and transition on events.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def provision(node, max_boot_attempts=3):
+    state = "new"
+    history = ["new"]
+    attempts = 0
+    reason = None
+
+    def go(s):
+        nonlocal state
+        state = s
+        history.append(s)
+
+    for e in node.get("events", []):
+        if state in ("failed", "ready"):
+            break
+        if e == "powered_on" and state == "new":
+            go("discovering")
+        elif e == "dhcp_ok" and state == "discovering":
+            go("booting")
+        elif e == "boot_ok" and state == "booting":
+            go("imaging")
+        elif e in ("dhcp_timeout", "boot_timeout") and state in ("discovering", "booting"):
+            attempts += 1
+            if attempts > max_boot_attempts:
+                go("failed")
+                reason = "boot attempts exceeded"
+        elif e == "image_written" and state == "imaging":
+            go("configuring")
+        elif e == "firmware_updated" and state == "configuring":
+            go("waiting_bmc")
+        elif e == "bmc_back" and state == "waiting_bmc":
+            go("rebooting")
+        elif e == "joined" and state in ("configuring", "rebooting"):
+            go("validating")
+        elif e == "gpus_found" and state == "validating":
+            if node.get("gpus_found") == node.get("gpus_expected"):
+                go("ready")
+            else:
+                go("failed")
+                reason = "gpu count mismatch"
+    return {"state": state, "history": history, "boot_attempts": attempts, "reason": reason}
+```
+
+</details>
+
+## Step 4 — TODO 2: estimate boot success under load
+
+If batch_size is None, all nodes power on at once: failed = max(0, nodes_powering_on - server_capacity). If batch_size is given, nodes power on in batches of batch_size, and each batch fails max(0, batch_size - server_capacity) nodes. Return a dict with failed and success_rate.
+
+Edit `boot_capacity` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Batches limit concurrency.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def boot_capacity(nodes_powering_on, server_capacity, batch_size=None):
+    if batch_size is None:
+        failed = max(0, nodes_powering_on - server_capacity)
+    else:
+        full, rem = divmod(nodes_powering_on, batch_size)
+        failed = full * max(0, batch_size - server_capacity) + max(0, rem - server_capacity)
+    return {"failed": failed, "success_rate": 1 - failed / nodes_powering_on if nodes_powering_on else 1.0}
+```
+
+</details>
+
+## Step 5 — TODO 3: compute rack lead time and first-time-right
+
+nodes is a list of dicts with power_on_min, ready_min (None if never ready) and manual_intervention (bool). Lead time for a ready node = ready_min - power_on_min. Return a dict with p50 and p95 lead time over ready nodes (nearest-rank, using labkit.percentile), not_ready (count), and first_time_right (share of all nodes that became ready without manual intervention).
+
+Edit `rack_stats` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+labkit.percentile.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+import labkit
+
+
+def rack_stats(nodes):
+    leads = [n["ready_min"] - n["power_on_min"] for n in nodes if n.get("ready_min") is not None]
+    ftr = sum(1 for n in nodes if n.get("ready_min") is not None and not n.get("manual_intervention"))
+    return {"p50": labkit.percentile(leads, 50) if leads else None, "p95": labkit.percentile(leads, 95) if leads else None,
+            "not_ready": len(nodes) - len(leads), "first_time_right": ftr / len(nodes) if nodes else 0.0}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A retries boot timeouts and then exceeds the attempt limit. Drill B joins a node with 7 of 8 GPUs. Drill C powers on 128 nodes at once and in batches against a boot server capacity of 64.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: boot path timeouts
+===========================
+recovered after retries: ready; attempts 2; path: new -> discovering -> booting -> imaging -> configuring -> validating -> ready
+never booted: failed (boot attempts exceeded); attempts 4
+
+Drill B: node joins with a missing GPU
+======================================
+state: failed (gpu count mismatch)
+Joining the cluster is not readiness; validate GPU count, driver and NICs after join.
+
+Drill C: 128 nodes in 16 racks power on
+=======================================
+power-on plan  failed boots  success rate
+-------------  ------------  ------------
+all at once    64            50.00%      
+batches of 64  0             100.00%     
+batches of 32  0             100.00%     
+Boot server capacity is 64 concurrent nodes. Staggered power-on or HTTP boot avoids TFTP timeouts.
+```
+
+Answer these in your notes:
+
+1. When does a node fail from boot timeouts?
+2. Why validate GPUs after join?
+3. How does staggered power-on reduce boot failures?
+
+## Step 7 — Security hardening
+
+The security scenario reviews BMC credentials, signed boot images, provisioning network isolation and disk wiping.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: bare-metal provisioning
+=================================
+control               configuration                              verdict
+--------------------  -----------------------------------------  -------
+BMC                   unique credentials, isolated network, TLS  ok     
+BMC                   default credentials                        REVIEW 
+boot images           signed, verified (Secure Boot)             ok     
+provisioning network  isolated from tenant networks              ok     
+Redfish automation    scoped service account, audited            ok     
+disk                  wiped before reprovisioning                ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports rack lead time percentiles, first-time-right rate and boot success.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson (simulated)
+=====================================
+rack lead time p50: 40 min; p95: 58 min; not ready: 2
+first-time-right: 87.50%
+boot success with batches of 32: 100.00%
+Example SLOs: rack lead time p95 within the onboarding target; first-time-right at least 95%.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-43" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: run the provisioning state machine"}, {"id": "3", "label": "TODO 2: estimate boot success under load"}, {"id": "4", "label": "TODO 3: compute rack lead time and first-time-right"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why can simultaneous power-on break provisioning?</summary>
+
+DHCP, TFTP and image servers have limited capacity and time out under load.
+
+</details>
+
+<details>
+<summary>2. What does first-time-right measure?</summary>
+
+The share of nodes that join and become ready without manual intervention.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 43 — AI/ML platform: GPU node bootstrap & bare-metal provisioning at scale — PXE/iPXE, Redfish automation, cluster join & zero-touch onboarding of new racks](/lessons/43-gpu-node-bootstrap-bare-metal-provisioning)
+- [Learn 43](/learn/43-gpu-node-bootstrap-bare-metal-provisioning)
+- [All lesson labs](/labs/lessons)

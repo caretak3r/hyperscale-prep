@@ -1,0 +1,387 @@
+---
+title: "Lab 45 — Fleet Kubernetes upgrades: version skew, deprecated APIs and training-safe drains"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 45 — Fleet Kubernetes upgrades: version skew, deprecated APIs and training-safe drains
+
+Lesson: [Lesson 45 — AI/ML platform: fleet-wide Kubernetes upgrades for GPU clusters — version skew, control-plane and node-pool upgrade waves, API deprecations & training-job-safe drains](/lessons/45-fleet-kubernetes-upgrades-gpu-clusters) · Learn: [Learn 45](/learn/45-fleet-kubernetes-upgrades-gpu-clusters) · Code: [labs/lessons/45-fleet-kubernetes-upgrades-gpu-clusters](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/45-fleet-kubernetes-upgrades-gpu-clusters) · About 60-90 minutes
+
+## Goal
+
+You'll check version skew between control plane and kubelets, find manifests that use APIs removed in the target version, and plan node drains that don't restart large training gangs from old checkpoints. Then you'll see how a PDB with zero allowed disruptions blocks drains.
+
+Lesson 45 covers fleet-wide Kubernetes upgrades for GPU clusters: version skew, control-plane and node-pool upgrade waves, API deprecations and training-job-safe drains. Its failures include removed APIs breaking deploys, drains hanging on PDBs, and large jobs restarting from old checkpoints after per-node drains. This lab models upgrade checks.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of skew checks, API removal checks and drain plans with in-memory data. It does not upgrade a real cluster.
+
+```mermaid
+flowchart LR
+  P["Pre-upgrade checks: skew, deprecated APIs, CRDs"] --> C["Control-plane upgrade"]
+  C --> N["Node pool waves"]
+  N --> D["Drain: PDB, gang checkpoint and yield"]
+  D --> H["Ring health: API latency, TTFT, goodput"]
+```
+
+## Concepts you'll use
+
+**Version skew has limits.** Kubelets can be older than the API server only within a supported skew, and control planes upgrade before nodes.
+
+**Removed APIs break clients.** Manifests, Helm metadata and operators that use removed API versions fail after upgrade.
+
+**Drains must respect gangs.** Evicting one rank of a gang stops the whole job; coordinate checkpoint and yield before draining.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 45 — AI/ML platform: fleet-wide Kubernetes upgrades for GPU clusters — version skew, control-plane and node-pool upgrade waves, API deprecations & training-job-safe drains](/lessons/45-fleet-kubernetes-upgrades-gpu-clusters), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/45-fleet-kubernetes-upgrades-gpu-clusters
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_skew (test_exercises.Todo1.test_skew) ... ERROR
+test_apis (test_exercises.Todo2.test_apis) ... ERROR
+test_drains (test_exercises.Todo3.test_drains) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_skew (test_exercises.Todo1.test_skew) ... ok
+test_apis (test_exercises.Todo2.test_apis) ... ok
+test_drains (test_exercises.Todo3.test_drains) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: kubelet skew against API server 1.32
+==============================================
+kubelet  status
+-------  ------
+1.32.1   ok    
+1.31.4   ok    
+1.30.2   ok    
+
+Deprecated APIs for target 1.32
+===============================
+blocked: ['helm-release-secret', 'ingress-old', 'legacy-pdb']; warning: ['future-crd-consumer']; ok: 2
+```
+
+## Step 3 — TODO 1: check version skew
+
+Versions are strings like 1.31.2. Return a dict node version -> status for each kubelet version in kubelets (a list): ok if kubelet minor &lt;= apiserver minor and apiserver minor - kubelet minor &lt;= max_minor_skew; too_old if the difference exceeds max_minor_skew; newer_than_apiserver if kubelet minor > apiserver minor. Also include control_plane_minor.
+
+Edit `skew_check` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Parse minor versions.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def _minor(v):
+    return int(v.split(".")[1])
+
+
+def skew_check(apiserver, kubelets, max_minor_skew=3):
+    a = _minor(apiserver)
+    out = {"control_plane_minor": a}
+    for k in kubelets:
+        m = _minor(k)
+        if m > a:
+            out[k] = "newer_than_apiserver"
+        elif a - m > max_minor_skew:
+            out[k] = "too_old"
+        else:
+            out[k] = "ok"
+    return out
+```
+
+</details>
+
+## Step 4 — TODO 2: find manifests using removed APIs
+
+manifests is a list of dicts with name, api_version and removed_in_minor (None if not deprecated). Return a dict with blocked (sorted names whose removed_in_minor is not None and &lt;= target_minor), warning (sorted names deprecated but removed later) and ok (count of others).
+
+Edit `deprecated_apis` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Compare removed_in_minor with target.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def deprecated_apis(manifests, target_minor):
+    blocked, warning, ok = [], [], 0
+    for m in manifests:
+        r = m.get("removed_in_minor")
+        if r is None:
+            ok += 1
+        elif r <= target_minor:
+            blocked.append(m["name"])
+        else:
+            warning.append(m["name"])
+    return {"blocked": sorted(blocked), "warning": sorted(warning), "ok": ok}
+```
+
+</details>
+
+## Step 5 — TODO 3: plan drains around PDBs and gangs
+
+nodes is a list of dicts with name, pdb_allowed_disruptions, gang (None or gang name), gang_size and job_minutes_since_checkpoint. For each node: if pdb_allowed_disruptions == 0, action blocked_by_pdb. Else if gang and gang_size >= 64 and job_minutes_since_checkpoint > checkpoint_interval_min / 2, action checkpoint_and_yield_gang. Else if gang, action drain_with_gang_restart. Else action drain. Return a list of dicts with name and action in order.
+
+Edit `drain_plan` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Check PDB first.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def drain_plan(nodes, checkpoint_interval_min):
+    out = []
+    for n in nodes:
+        if n.get("pdb_allowed_disruptions", 1) == 0:
+            action = "blocked_by_pdb"
+        elif n.get("gang") and n.get("gang_size", 0) >= 64 and n.get("job_minutes_since_checkpoint", 0) > checkpoint_interval_min / 2:
+            action = "checkpoint_and_yield_gang"
+        elif n.get("gang"):
+            action = "drain_with_gang_restart"
+        else:
+            action = "drain"
+        out.append({"name": n["name"], "action": action})
+    return out
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A finds kubelets too old or newer than the API server. Drill B finds manifests using APIs removed in the target version. Drill C plans drains around PDBs and large gangs.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: node pools lagging several minors
+==========================================
+kubelet  status              
+-------  --------------------
+1.33.0   ok                  
+1.31.0   ok                  
+1.29.5   too_old             
+1.34.0   newer_than_apiserver
+Upgrade lagging node pools before the control plane moves further ahead.
+
+Drill B: upgrade to 1.32 with old manifests
+===========================================
+manifest             apiVersion                 removed in minor
+-------------------  -------------------------  ----------------
+inference-deploy     apps/v1                    -               
+legacy-pdb           policy/v1beta1             25              
+helm-release-secret  autoscaling/v2beta1        26              
+ingress-old          networking.k8s.io/v1beta1  22              
+future-crd-consumer  example.io/v1beta1         40              
+gpu-operator         apps/v1                    -               
+blocked: ['helm-release-secret', 'ingress-old', 'legacy-pdb']
+These fail with 'no matches for kind' after the upgrade.
+
+Drill C: node drains
+====================
+node    PDB allowed  gang           gang size  min since checkpoint  action                   
+------  -----------  -------------  ---------  --------------------  -------------------------
+gpu-01  1            -              -          -                     drain                    
+gpu-02  0            -              -          -                     blocked_by_pdb           
+gpu-03  1            pretrain-2048  256        25                    checkpoint_and_yield_gang
+gpu-04  1            pretrain-2048  256        5                     drain_with_gang_restart  
+gpu-05  1            finetune       8          20                    drain_with_gang_restart  
+Checkpoint and yield large gangs before draining, so they don't restart from an old checkpoint.
+```
+
+Answer these in your notes:
+
+1. Which kubelets violate skew?
+2. Which manifests would fail after upgrading to 1.32?
+3. Why checkpoint and yield a large gang before draining?
+
+## Step 7 — Optional: check versions and drains on kind
+
+```bash
+kubectl --context kind-hyperscale-labs version
+kubectl --context kind-hyperscale-labs get nodes -o wide
+kubectl --context kind-hyperscale-labs get pdb -A
+```
+
+**Expected:** client and server versions, kubelet versions on each node, and any PodDisruptionBudgets. Output is illustrative.
+
+## Step 8 — Security hardening
+
+The security scenario reviews signed upgrade artifacts, controller RBAC, admission policy testing and rollback.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: upgrades
+==================
+control             configuration               verdict
+------------------  --------------------------  -------
+upgrade artifacts   signed, verified            ok     
+upgrade controller  scoped RBAC                 ok     
+upgrade controller  cluster-admin shared        REVIEW 
+admission policies  tested against new version  ok     
+rollback            tested, documented          ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario counts removed-API manifests, shows kubelet version spread and compares ring health.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+manifests using APIs removed in target: 3
+kubelet version  nodes
+---------------  -----
+1.32.1           40   
+1.31.4           8    
+1.29.5           2    
+ring           API availability  training goodput
+-------------  ----------------  ----------------
+upgraded ring  99.96%            0.95            
+previous ring  99.95%            0.95            
+Example SLOs: zero callers of removed APIs before upgrade; kubelets within supported skew; ring SLIs within 1% of baseline.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-45" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: check version skew"}, {"id": "3", "label": "TODO 2: find manifests using removed APIs"}, {"id": "4", "label": "TODO 3: plan drains around PDBs and gangs"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why upgrade the control plane before nodes?</summary>
+
+Kubelets may be older than the API server within skew limits but not newer.
+
+</details>
+
+<details>
+<summary>2. Why can a PDB block drains?</summary>
+
+If it allows zero disruptions, eviction is refused.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 45 — AI/ML platform: fleet-wide Kubernetes upgrades for GPU clusters — version skew, control-plane and node-pool upgrade waves, API deprecations & training-job-safe drains](/lessons/45-fleet-kubernetes-upgrades-gpu-clusters)
+- [Learn 45](/learn/45-fleet-kubernetes-upgrades-gpu-clusters)
+- [All lesson labs](/labs/lessons)
