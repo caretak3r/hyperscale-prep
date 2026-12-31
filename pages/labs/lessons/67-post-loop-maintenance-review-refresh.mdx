@@ -1,0 +1,372 @@
+---
+title: "Lab 67 — Post-loop maintenance drill: spaced repetition, weakest-round re-runs and fact freshness"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 67 — Post-loop maintenance drill: spaced repetition, weakest-round re-runs and fact freshness
+
+Lesson: [Lesson 67 — Post-loop maintenance: spaced-repetition review of the deck, re-running the weakest round, and a quarterly refresh of fast-moving facts](/lessons/67-post-loop-maintenance-review-refresh) · Learn: [Learn 67](/learn/67-post-loop-maintenance-review-refresh) · Code: [labs/lessons/67-post-loop-maintenance-review-refresh](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/67-post-loop-maintenance-review-refresh) · About 60-75 minutes
+
+## Goal
+
+You'll build a small spaced-repetition scheduler for your flashcard deck, plan re-runs of your weakest round, and audit facts for freshness. Then you'll break the routine with leeches, missed re-runs and stale facts, and see what the checks report.
+
+Lesson 67 covers post-loop maintenance: spaced-repetition review of the deck, re-running the weakest round, and a quarterly refresh of fast-moving facts. This lab implements those three loops in Python so you can run them on your own deck.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **hands-on drill** with a simplified spaced-repetition scheduler. It does not implement Anki's FSRS algorithm; intervals are simple multipliers so you can see the scheduling logic.
+
+```mermaid
+flowchart LR
+  D["Flashcard deck"] --> SR["Daily review: due cards"]
+  SR --> L["Leeches: forgotten many times"]
+  W["Weakest round"] --> RR["Re-run at 48 h and +7 days"]
+  F["Fact list with verified dates"] --> A["Freshness audit"]
+```
+
+## Concepts you'll use
+
+**Spaced repetition schedules reviews.** Cards you recall move to longer intervals; cards you forget return soon and may become leeches.
+
+**Weak rounds need measured re-runs.** Re-run the weakest round and require a passing score twice, days apart.
+
+**Facts go stale.** Versions, CVEs and GPU facts change. Track when each fact was verified and flag stale ones.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 67 — Post-loop maintenance: spaced-repetition review of the deck, re-running the weakest round, and a quarterly refresh of fast-moving facts](/lessons/67-post-loop-maintenance-review-refresh), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/67-post-loop-maintenance-review-refresh
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_schedule (test_exercises.Todo1.test_schedule) ... ERROR
+test_rerun (test_exercises.Todo2.test_rerun) ... ERROR
+test_facts (test_exercises.Todo3.test_facts) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_schedule (test_exercises.Todo1.test_schedule) ... ok
+test_rerun (test_exercises.Todo2.test_rerun) ... ok
+test_facts (test_exercises.Todo3.test_facts) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: review on day 0
+=========================
+card           grade  interval  ease  lapses  next due
+-------------  -----  --------  ----  ------  --------
+ttft-slo       good   8         2.5   0       8       
+xid-79         again  1         2.1   4       1       
+kueue-cohorts  easy   6         2.65  0       6       
+apf-priority   hard   6         2.5   1       6       
+nccl-rings     -      4         2.5   0       3       
+reviewed: apf-priority, kueue-cohorts, ttft-slo, xid-79; leeches: xid-79
+```
+
+## Step 3 — TODO 1: schedule spaced-repetition reviews
+
+cards is a list of dicts with id, due (day number), interval (days), ease (float) and lapses (int). Simulate reviews due on or before today: for each due card, look up its grade in card.get('grade', 'good'). If grade is 'again': interval = 1, lapses += 1, ease = max(1.3, ease - 0.2). If 'hard': interval = max(1, round(interval * 1.2)). If 'good': interval = max(1, round(interval * ease)). If 'easy': interval = max(1, round(interval * ease * 1.3)), ease += 0.15. Then due = today + interval. Cards not due are unchanged. Return dict with cards (list in original order, updated copies), reviewed (sorted ids reviewed), leeches (sorted ids with lapses >= 4) and next_due (dict id -> due).
+
+Edit `schedule_reviews` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Copy cards before changing.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def schedule_reviews(cards, today):
+    out, reviewed = [], []
+    for c in cards:
+        c = dict(c)
+        if c.get("due", 0) <= today:
+            g = c.get("grade", "good")
+            interval = c.get("interval", 1)
+            ease = c.get("ease", 2.5)
+            if g == "again":
+                interval = 1
+                c["lapses"] = c.get("lapses", 0) + 1
+                ease = max(1.3, ease - 0.2)
+            elif g == "hard":
+                interval = max(1, round(interval * 1.2))
+            elif g == "easy":
+                interval = max(1, round(interval * ease * 1.3))
+                ease += 0.15
+            else:
+                interval = max(1, round(interval * ease))
+            c["interval"] = interval
+            c["ease"] = round(ease, 2)
+            c["due"] = today + interval
+            reviewed.append(c["id"])
+        out.append(c)
+    leeches = sorted(c["id"] for c in out if c.get("lapses", 0) >= 4)
+    return {"cards": out, "reviewed": sorted(reviewed), "leeches": leeches, "next_due": {c["id"]: c["due"] for c in out}}
+```
+
+</details>
+
+## Step 4 — TODO 2: check weakest-round re-runs
+
+reruns is a list of dicts with day (day number), score and gate. A re-run passes if score >= pass_score and gate >= gate_min. The exit gate needs two passing re-runs at least 5 days apart. Return dict with passes (sorted days of passing re-runs), exit (bool) and reason ('two passes at least 5 days apart', 'passes too close together', or 'fewer than two passes').
+
+Edit `rerun_status` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Check pairs of passing days.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def rerun_status(reruns, pass_score=70, gate_min=3):
+    passes = sorted(r["day"] for r in reruns if r.get("score", 0) >= pass_score and r.get("gate", 0) >= gate_min)
+    if len(passes) < 2:
+        return {"passes": passes, "exit": False, "reason": "fewer than two passes"}
+    if passes[-1] - passes[0] >= 5:
+        return {"passes": passes, "exit": True, "reason": "two passes at least 5 days apart"}
+    return {"passes": passes, "exit": False, "reason": "passes too close together"}
+```
+
+</details>
+
+## Step 5 — TODO 3: audit facts for freshness
+
+facts is a list of dicts with id, verified_day (day number or None) and source (string or None). Return dict with stale (sorted ids verified more than max_age_days before today), unverified (sorted ids with verified_day None), unsourced (sorted ids with no source), fresh (sorted ids none of those) and ok (bool, true if stale, unverified and unsourced are all empty).
+
+Edit `fact_audit` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+A fact can be in several lists.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def fact_audit(facts, today, max_age_days=90):
+    stale, unver, unsourced, fresh = [], [], [], []
+    for f in facts:
+        bad = False
+        if f.get("verified_day") is None:
+            unver.append(f["id"])
+            bad = True
+        elif today - f["verified_day"] > max_age_days:
+            stale.append(f["id"])
+            bad = True
+        if not f.get("source"):
+            unsourced.append(f["id"])
+            bad = True
+        if not bad:
+            fresh.append(f["id"])
+    return {"stale": sorted(stale), "unverified": sorted(unver), "unsourced": sorted(unsourced), "fresh": sorted(fresh),
+            "ok": not (stale or unver or unsourced)}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A forgets the same card repeatedly until it becomes a leech. Drill B checks re-run exit gates. Drill C audits facts for staleness, missing verification and missing sources.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: a card forgotten again on four consecutive days
+========================================================
+review day  interval  ease  lapses  next due  leeches
+----------  --------  ----  ------  --------  -------
+0           1         2.1   4       1         xid-79 
+1           1         1.9   5       2         xid-79 
+2           1         1.7   6       3         xid-79 
+3           1         1.5   7       4         xid-79 
+A leech needs rewriting or splitting, not more repetition.
+
+Drill B: weakest-round re-runs
+==============================
+case                       passing days  exit gate met  reason                          
+-------------------------  ------------  -------------  --------------------------------
+two passes a week apart    2, 9          yes            two passes at least 5 days apart
+two passes two days apart  2, 4          no             passes too close together       
+score passes, gate fails   2             no             fewer than two passes           
+
+Drill C: quarterly fact audit on day 200
+========================================
+category    facts                                                  
+----------  -------------------------------------------------------
+stale       kubernetes 1.35 EOL date                               
+unverified  GPU driver CVE fixed version                           
+unsourced   HPA tolerance GA version                               
+fresh       ingress-nginx retirement date, kubernetes current minor
+audit ok    no
+```
+
+Answer these in your notes:
+
+1. When did the card become a leech?
+2. Why must the two passing re-runs be days apart?
+3. Which facts failed the audit, and why?
+
+## Step 7 — Security hardening
+
+The security scenario reviews sources, CVE triage and errata.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: keeping facts trustworthy
+===================================
+practice    detail                                                 verdict
+----------  -----------------------------------------------------  -------
+sources     official release data, CVE records, vendor advisories  ok     
+sources     unsourced notes copied between decks                   REVIEW 
+CVE triage  KEV due dates and patch SLO per tier                   ok     
+errata      committed with sources                                 ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario lists the maintenance exit gates from the lesson.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: maintenance signals
+========================
+daily review: due queue 0 at end of session; new leeches 0
+weakest round: re-run score 74 then 81, gates 3 and 3
+fact audit: exit 0 required before a loop
+Exit gates from the lesson: due queue at zero; re-run round at 70 or above and gate at 3 or above twice; audit exits 0.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-67" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: schedule spaced-repetition reviews"}, {"id": "3", "label": "TODO 2: check weakest-round re-runs"}, {"id": "4", "label": "TODO 3: audit facts for freshness"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What is a leech?</summary>
+
+A card you keep forgetting; rewrite or split it instead of repeating it.
+
+</details>
+
+<details>
+<summary>2. Why refresh facts quarterly?</summary>
+
+Versions, CVEs and GPU facts change, and a confident wrong fact costs credibility.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 67 — Post-loop maintenance: spaced-repetition review of the deck, re-running the weakest round, and a quarterly refresh of fast-moving facts](/lessons/67-post-loop-maintenance-review-refresh)
+- [Learn 67](/learn/67-post-loop-maintenance-review-refresh)
+- [All lesson labs](/labs/lessons)

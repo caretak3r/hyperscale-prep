@@ -1,0 +1,382 @@
+---
+title: "Lab 68 — Kubernetes 1.36-1.38 for GPU platforms: locked feature gates, version skew and fleet upgrade waves"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 68 — Kubernetes 1.36-1.38 for GPU platforms: locked feature gates, version skew and fleet upgrade waves
+
+Lesson: [Lesson 68 — Kubernetes 1.36–1.38 for GPU and AI platforms: what the audit flagged, and how to roll it across 120 clusters](/lessons/68-k8s-136-138-gpu-ai-platforms) · Learn: [Learn 68](/learn/68-k8s-136-138-gpu-ai-platforms) · Code: [labs/lessons/68-k8s-136-138-gpu-ai-platforms](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/68-k8s-136-138-gpu-ai-platforms) · About 60-90 minutes
+
+## Goal
+
+You'll check feature gates for locked GA features that stop components from starting, check version skew across control plane and kubelets, and plan upgrade waves for 120 clusters that finish before a version goes end of life. Then you'll break upgrades with a forgotten flag and a wave plan that misses the deadline, and optionally inspect feature gates on your kind cluster.
+
+Lesson 68 covers Kubernetes 1.36-1.38 for GPU and AI platforms: ImageVolume and MutatingAdmissionPolicy GA in 1.36, HPA tolerance GA and locked in 1.37, DRA follow-ups, checkpoint/restore, ingress-nginx retirement and fleet upgrade math. This lab models the upgrade risks: locked gates, skew and waves.
+
+This lab builds on the [Lesson 45 lab](/labs/lessons/45-fleet-kubernetes-upgrades-gpu-clusters) on fleet Kubernetes upgrades.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of feature-gate, skew and wave checks with tables of components. It does not upgrade a real cluster. The optional step inspects your kind cluster's version.
+
+```mermaid
+flowchart LR
+  F["Feature gates per component"] --> L["Locked GA check"]
+  V["Component versions"] --> S["Skew check"]
+  L --> W["Upgrade waves: 1, 2, 5, 10, 25, rest"]
+  S --> W
+  W --> E["Finish before EOL"]
+```
+
+## Concepts you'll use
+
+**Locked GA gates reject explicit flags.** When a feature is GA and locked, a component started with that gate set to false refuses to start.
+
+**Skew rules limit version differences.** Kubelets can be behind the API server only within the supported skew.
+
+**Fleet upgrades must fit the support window.** Waves with bake time must finish before a minor version goes end of life.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 68 — Kubernetes 1.36–1.38 for GPU and AI platforms: what the audit flagged, and how to roll it across 120 clusters](/lessons/68-k8s-136-138-gpu-ai-platforms), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/68-k8s-136-138-gpu-ai-platforms
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_locked (test_exercises.Todo1.test_locked) ... ERROR
+test_skew (test_exercises.Todo2.test_skew) ... ERROR
+test_waves (test_exercises.Todo3.test_waves) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_locked (test_exercises.Todo1.test_locked) ... ok
+test_skew (test_exercises.Todo2.test_skew) ... ok
+test_waves (test_exercises.Todo3.test_waves) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: components on 1.37 without explicit locked flags
+==========================================================
+failing: none
+skew violations: none
+```
+
+## Step 3 — TODO 1: find components that fail on locked gates
+
+components is a list of dicts with name, version (minor int, e.g. 37) and flags (dict gate -> bool as set on the command line). gates maps gate name -> dict with locked_from (minor int when it became GA and locked) and default (bool). A component fails if it sets a gate explicitly to a value different from default and its version >= locked_from. Return dict with failing (sorted component names), reasons (dict name -> sorted list of 'gate &lt;name> locked since 1.&lt;minor>') and ok (sorted names not failing).
+
+Edit `locked_gates` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Only explicit flags matter.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def locked_gates(components, gates):
+    failing, reasons = [], {}
+    for c in components:
+        rs = []
+        for g, v in c.get("flags", {}).items():
+            info = gates.get(g)
+            if info and c.get("version", 0) >= info["locked_from"] and v != info["default"]:
+                rs.append("gate %s locked since 1.%d" % (g, info["locked_from"]))
+        if rs:
+            failing.append(c["name"])
+            reasons[c["name"]] = sorted(rs)
+    ok = sorted(c["name"] for c in components if c["name"] not in reasons)
+    return {"failing": sorted(failing), "reasons": reasons, "ok": ok}
+```
+
+</details>
+
+## Step 4 — TODO 2: check version skew
+
+components is a list of dicts with name, kind ('kubelet', 'controller-manager', 'scheduler', 'kubectl') and minor. Rules: kubelet minor must be &lt;= apiserver and >= apiserver - kubelet_skew; controller-manager and scheduler must be &lt;= apiserver and >= apiserver - 1; kubectl may be within 1 of apiserver in either direction. Return dict with violations (sorted names) and details (dict name -> reason: 'newer than apiserver', 'too far behind' or 'outside kubectl skew').
+
+Edit `skew_check` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Branch on kind.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def skew_check(apiserver_minor, components, kubelet_skew=3):
+    violations, details = [], {}
+    for c in components:
+        m, k = c["minor"], c["kind"]
+        reason = None
+        if k == "kubectl":
+            if abs(m - apiserver_minor) > 1:
+                reason = "outside kubectl skew"
+        elif k == "kubelet":
+            if m > apiserver_minor:
+                reason = "newer than apiserver"
+            elif m < apiserver_minor - kubelet_skew:
+                reason = "too far behind"
+        else:
+            if m > apiserver_minor:
+                reason = "newer than apiserver"
+            elif m < apiserver_minor - 1:
+                reason = "too far behind"
+        if reason:
+            violations.append(c["name"])
+            details[c["name"]] = reason
+    return {"violations": sorted(violations), "details": details}
+```
+
+</details>
+
+## Step 5 — TODO 3: plan upgrade waves against the support window
+
+waves is a list of cluster counts per wave, or 'rest' for the remaining clusters. Compute the clusters per wave (rest = clusters - sum of earlier waves). Each wave takes days_per_wave plus bake_days, except the last wave which takes only days_per_wave. Return dict with plan (list of dicts with wave number starting at 1, clusters, finish_day), total_days, fits (bool, total_days &lt;= days_to_eol) and margin_days (days_to_eol - total_days).
+
+Edit `plan_waves` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Track cumulative days.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def plan_waves(clusters, waves, days_per_wave, bake_days, days_to_eol):
+    counts, used = [], 0
+    for w in waves:
+        n = clusters - used if w == "rest" else w
+        counts.append(n)
+        used += n
+    plan, day = [], 0
+    for i, n in enumerate(counts, 1):
+        day += days_per_wave
+        if i < len(counts):
+            day += bake_days
+        plan.append({"wave": i, "clusters": n, "finish_day": day})
+    return {"plan": plan, "total_days": day, "fits": day <= days_to_eol, "margin_days": days_to_eol - day}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A checks components with forgotten feature-gate flags across versions. Drill B checks skew for kubelets, scheduler, controller manager and kubectl. Drill C compares wave plans against a 60-day window.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: forgotten feature-gate flags after upgrade
+===================================================
+component           version  flags                           result                                         
+------------------  -------  ------------------------------  -----------------------------------------------
+kcm-inf-03          1.37     HPAConfigurableTolerance=False  gate HPAConfigurableTolerance locked since 1.37
+kubelet-inf-03      1.37     HPAConfigurableTolerance=False  gate HPAConfigurableTolerance locked since 1.37
+apiserver-train-02  1.36     ImageVolume=False               gate ImageVolume locked since 1.36             
+kcm-train-02        1.36     HPAConfigurableTolerance=False  starts                                         
+kubelet-agent-01    1.37     ImageVolume=True                starts                                         
+kcm-train-02 still runs on 1.36, where HPAConfigurableTolerance is not locked yet; it will fail on the upgrade to 1.37.
+
+Drill B: version skew with apiserver 1.37
+=========================================
+component       kind                version  skew                
+--------------  ------------------  -------  --------------------
+kubelet-a       kubelet             1.37     ok                  
+kubelet-b       kubelet             1.34     ok                  
+kubelet-c       kubelet             1.33     too far behind      
+kubelet-d       kubelet             1.38     newer than apiserver
+scheduler-a     scheduler           1.36     ok                  
+kcm-a           controller-manager  1.35     too far behind      
+kubectl-laptop  kubectl             1.35     outside kubectl skew
+
+Drill C: upgrade waves for 120 clusters
+=======================================
+plan                                            waves  total days  margin to EOL (days)  fits 60 days
+----------------------------------------------  -----  ----------  --------------------  ------------
+1, 2, 5, 10, 25, rest; 2 days per wave, 3 bake  6      27          33                    yes         
+2, 6, 16, 36, 60; 2 days per wave, 3 bake       5      22          38                    yes         
+1, 2, 5, 10, 25, rest; 5 days per wave, 7 bake  6      65          -5                    no          
+one cluster at a time                           120    120         -60                   no
+```
+
+Answer these in your notes:
+
+1. Which components fail to start, and why does kcm-train-02 still start?
+2. Which kubelets violate skew?
+3. Which wave plans miss the support window?
+
+## Step 7 — Optional: inspect your kind cluster version
+
+```bash
+kubectl --context kind-hyperscale-labs version
+kubectl --context kind-hyperscale-labs get nodes -o wide
+```
+
+**Expected (illustrative, depends on your kind version):** the server version and each node's kubelet version. Compare them with the skew rules from Drill B. kind clusters are usually small and on one version, so you may not see skew.
+
+## Step 8 — Security hardening
+
+The security scenario reviews admission policy permissions, image volumes, checkpoint archives and ingress-nginx retirement.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: 1.36-1.37 features
+============================
+area                     control                                                         verdict
+-----------------------  --------------------------------------------------------------  -------
+MutatingAdmissionPolicy  restrict who can write admissionregistration.k8s.io objects     ok     
+image volumes            digest-pinned references, signature verification reads volumes  ok     
+checkpoint archives      treat as sensitive memory dumps, encrypt and restrict           ok     
+checkpoint restore       restore only trusted checkpoints                                ok     
+ingress-nginx            retired, migrate to Gateway API                                 ok     
+ingress-nginx            still serving inference traffic                                 REVIEW
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports image volume mount errors and MutatingAdmissionPolicy checks.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+image volume mounts: 3 errors of 4,000 requested (0.07%)
+MutatingAdmissionPolicy checks: 2 errors of 120,000; p99 check duration 1.8 ms
+clusters upgraded before EOL: plan from Drill C
+Cold start shifts from model download to image pull, so track pull time too.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-68" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: find components that fail on locked gates"}, {"id": "3", "label": "TODO 2: check version skew"}, {"id": "4", "label": "TODO 3: plan upgrade waves against the support window"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What happens when a locked GA gate is set to false?</summary>
+
+The component refuses to start.
+
+</details>
+
+<details>
+<summary>2. Why can kubelets lag the API server?</summary>
+
+The version skew policy allows kubelets to be up to three minor versions behind.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 68 — Kubernetes 1.36–1.38 for GPU and AI platforms: what the audit flagged, and how to roll it across 120 clusters](/lessons/68-k8s-136-138-gpu-ai-platforms)
+- [Learn 68](/learn/68-k8s-136-138-gpu-ai-platforms)
+- [All lesson labs](/labs/lessons)
