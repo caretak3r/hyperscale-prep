@@ -1,0 +1,333 @@
+---
+title: "Lab 50 — SLOs and alerting: error budgets, multi-window burn rates and alert grouping"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 50 — SLOs and alerting: error budgets, multi-window burn rates and alert grouping
+
+Lesson: [Lesson 50 — AI/ML platform: SLOs, error budgets & alerting design at fleet scale — multi-window burn-rate alerts for inference endpoints, alert routing across 100+ clusters, paging hygiene and GPU-fleet health signals that actually page](/lessons/50-slo-error-budget-alerting-fleet-scale) · Learn: [Learn 50](/learn/50-slo-error-budget-alerting-fleet-scale) · Code: [labs/lessons/50-slo-error-budget-alerting-fleet-scale](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/50-slo-error-budget-alerting-fleet-scale) · About 60-90 minutes
+
+## Goal
+
+You'll compute error budgets and burn rates, build multi-window burn-rate alerts, and group alerts so a regional blip produces a few pages instead of hundreds. Then you'll see how missing metrics and single long windows cause missed or late alerts.
+
+Lesson 50 covers SLOs, error budgets and alerting design at fleet scale: multi-window burn-rate alerts, alert routing, paging hygiene and GPU fleet health signals. Its failures include alert storms from grouping by pod, muted unrelated alerts, missing metrics hiding outages, and alerts that fire long after recovery. This lab builds those checks.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of error budgets, burn-rate rules and grouping with synthetic values. It does not run Prometheus alerting rules or Alertmanager.
+
+```mermaid
+flowchart LR
+  M["SLIs: availability, TTFT"] --> B["Burn rate: long and short windows"]
+  B --> A["Alert if both windows exceed threshold"]
+  A --> G["Alertmanager: group by service and region"]
+  G --> P["Page"]
+  X["absent_over_time / probes"] --> P
+```
+
+## Concepts you'll use
+
+**Error budget is allowed failure.** For a 99.9% SLO, 0.1% of events may fail. Burn rate is how fast the budget is consumed relative to the SLO window.
+
+**Multi-window alerts balance speed and reset.** A long window detects sustained burn; a short window confirms it's still happening so the alert resets quickly after recovery.
+
+**Missing data must alert.** If metrics stop, ratios become undefined and alerts may not fire. Use absent checks and probes.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 50 — AI/ML platform: SLOs, error budgets & alerting design at fleet scale — multi-window burn-rate alerts for inference endpoints, alert routing across 100+ clusters, paging hygiene and GPU-fleet health signals that actually page](/lessons/50-slo-error-budget-alerting-fleet-scale), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/50-slo-error-budget-alerting-fleet-scale
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_budget (test_exercises.Todo1.test_budget) ... ERROR
+test_alert (test_exercises.Todo2.test_alert) ... ERROR
+test_group (test_exercises.Todo3.test_group) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_budget (test_exercises.Todo1.test_budget) ... ok
+test_alert (test_exercises.Todo2.test_alert) ... ok
+test_group (test_exercises.Todo3.test_group) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: 99.9% SLO over 1,000,000 requests
+===========================================
+failed  budget events  consumed  remaining  burn rate
+------  -------------  --------  ---------  ---------
+200     1000           20.00%    80.00%     0.2      
+500     1000           50.00%    50.00%     0.5      
+1000    1000           100.00%   0.00%      1        
+3000    1000           300.00%   -200.00%   3
+```
+
+## Step 3 — TODO 1: compute error budget and burn rate
+
+Return a dict with budget_events (total_events * (1 - slo)), consumed_fraction (failed_events / budget_events, inf if budget is 0), remaining_fraction (1 - consumed_fraction) and burn_rate (observed failure ratio / (1 - slo), 0 if no events).
+
+Edit `error_budget` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Failure ratio = failed / total.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def error_budget(slo, total_events, failed_events):
+    budget = total_events * (1 - slo)
+    consumed = failed_events / budget if budget else float("inf")
+    ratio = failed_events / total_events if total_events else 0.0
+    return {"budget_events": budget, "consumed_fraction": consumed, "remaining_fraction": 1 - consumed,
+            "burn_rate": ratio / (1 - slo) if slo < 1 else 0.0}
+```
+
+</details>
+
+## Step 4 — TODO 2: evaluate multi-window burn-rate alerts
+
+windows maps window name -> burn rate, or None if no data. rules is a list of dicts with name, long, short and threshold. A rule fires if both windows[long] and windows[short] are not None and both exceed threshold. Also fire a rule named missing_data if any window used by rules is None. Return a sorted list of firing rule names.
+
+Edit `multiwindow_alert` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Check missing data.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def multiwindow_alert(windows, rules):
+    firing = []
+    missing = False
+    for r in rules:
+        vals = [windows.get(r["long"]), windows.get(r["short"])]
+        if any(v is None for v in vals):
+            missing = True
+            continue
+        if all(v > r["threshold"] for v in vals):
+            firing.append(r["name"])
+    if missing:
+        firing.append("missing_data")
+    return sorted(firing)
+```
+
+</details>
+
+## Step 5 — TODO 3: count pages after grouping
+
+alerts is a list of dicts of labels. Return the number of distinct tuples of label values for the labels in group_by. Missing labels count as empty string.
+
+Edit `group_pages` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Use a set.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def group_pages(alerts, group_by):
+    return len({tuple(a.get(k, "") for k in group_by) for a in alerts})
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A evaluates burn-rate windows for healthy service, fast burn, recovery, slow burn and missing metrics. Drill B compares grouping choices for 300 alerts from a regional blip.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: burn-rate windows
+==========================
+case                  firing                
+--------------------  ----------------------
+healthy               none                  
+fast burn now         page_fast, ticket_slow
+recovered 10 min ago  ticket_slow           
+slow sustained burn   ticket_slow           
+metrics missing       missing_data          
+The short window clears the fast-burn alert after recovery, and missing data fires its own alert.
+
+Drill B: regional blip, 300 alerts
+==================================
+grouping                             notifications
+-----------------------------------  -------------
+group by alertname, cluster, pod     300          
+group by alertname, cluster          40           
+group by alertname, service, region  2
+```
+
+Answer these in your notes:
+
+1. Why does the fast-burn alert clear after recovery?
+2. Why is a missing-data alert needed?
+3. Which grouping produced the fewest notifications?
+
+## Step 7 — Security hardening
+
+The security scenario reviews alert receivers, silences, labels and paging credentials.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: alerting
+==================
+control             configuration             verdict
+------------------  ------------------------  -------
+alert routes        authenticated receivers   ok     
+silences            audited, expiring         ok     
+silences            permanent broad silences  REVIEW 
+alert labels        no sensitive data         ok     
+paging credentials  rotated, scoped           ok
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports remaining error budget, burn rate and page actionability.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+error budget remaining: 36.00%; burn rate 0.64
+pages this week: 40; actionable: 26 (65.00%)
+Example SLOs: 99.9% availability; page on fast burn (14.4x over 1 h and 5 m); actionable pages at least 50%.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-50" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: compute error budget and burn rate"}, {"id": "3", "label": "TODO 2: evaluate multi-window burn-rate alerts"}, {"id": "4", "label": "TODO 3: count pages after grouping"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What is burn rate?</summary>
+
+The rate of budget consumption relative to the rate that would exhaust the budget exactly over the SLO window.
+
+</details>
+
+<details>
+<summary>2. Why use a short window with a long window?</summary>
+
+The short window confirms the burn is ongoing, so the alert resolves soon after recovery.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 50 — AI/ML platform: SLOs, error budgets & alerting design at fleet scale — multi-window burn-rate alerts for inference endpoints, alert routing across 100+ clusters, paging hygiene and GPU-fleet health signals that actually page](/lessons/50-slo-error-budget-alerting-fleet-scale)
+- [Learn 50](/learn/50-slo-error-budget-alerting-fleet-scale)
+- [All lesson labs](/labs/lessons)

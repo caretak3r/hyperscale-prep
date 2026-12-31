@@ -1,0 +1,353 @@
+---
+title: "Lab 49 — Observability pipelines: cardinality budgets, sharding and remote-write health"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 49 — Observability pipelines: cardinality budgets, sharding and remote-write health
+
+Lesson: [Lesson 49 — AI/ML platform: fleet observability pipelines at scale — metrics, logs & traces from 10K+ GPU nodes, Prometheus sharding vs Thanos/Mimir, cardinality budgets for DCGM & inference metrics, and telemetry cost control](/lessons/49-fleet-observability-pipelines-scale) · Learn: [Learn 49](/learn/49-fleet-observability-pipelines-scale) · Code: [labs/lessons/49-fleet-observability-pipelines-scale](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/49-fleet-observability-pipelines-scale) · About 60-90 minutes
+
+## Goal
+
+You'll compute metric cardinality from label combinations, find labels that blow up series counts, plan Prometheus shards, and check remote-write freshness and HA deduplication. Then you'll see how per-pod labels on histograms multiply series after a rollout.
+
+Lesson 49 covers fleet observability pipelines at scale: Prometheus sharding, Thanos or Mimir, cardinality budgets for DCGM and inference metrics, and telemetry cost control. Its failures include per-pod labels on histograms, shards running out of memory, remote-write lag and double counting from HA replicas. This lab models those.
+
+This lab can use the monitoring stack from [Lab 0: environment setup](/labs/00-env).
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of cardinality, sharding and remote-write health with synthetic numbers. It does not run Prometheus, Thanos or Mimir at fleet scale.
+
+```mermaid
+flowchart LR
+  T["Targets: DCGM, inference, kube"] --> P1["Prometheus shard 1"]
+  T --> P2["Prometheus shard 2"]
+  P1 --> R["Remote write"]
+  P2 --> R
+  R --> G["Global store: Thanos / Mimir, HA dedup"]
+```
+
+## Concepts you'll use
+
+**Cardinality multiplies across labels.** Each distinct combination of label values is a series. Histograms multiply by bucket count.
+
+**Sharding splits series.** Hashmod sharding divides series across Prometheus instances so each fits in memory.
+
+**Remote write must keep up.** If remote write falls behind, global queries show gaps; HA replicas need deduplication.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 49 — AI/ML platform: fleet observability pipelines at scale — metrics, logs & traces from 10K+ GPU nodes, Prometheus sharding vs Thanos/Mimir, cardinality budgets for DCGM & inference metrics, and telemetry cost control](/lessons/49-fleet-observability-pipelines-scale), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/49-fleet-observability-pipelines-scale
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_cardinality (test_exercises.Todo1.test_cardinality) ... ERROR
+test_impact (test_exercises.Todo2.test_impact) ... ERROR
+test_pipeline (test_exercises.Todo3.test_pipeline) ... ERROR
+Ran 3 tests in 0.001s
+FAILED (errors=3)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_cardinality (test_exercises.Todo1.test_cardinality) ... ok
+test_impact (test_exercises.Todo2.test_impact) ... ok
+test_pipeline (test_exercises.Todo3.test_pipeline) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: series counts
+=======================
+metric                       labels                         series
+---------------------------  -----------------------------  ------
+DCGM gauge per GPU           gpu=8 x node=2000 x cell=10    160000
+inference latency histogram  model=20 x cell=10 x status=5  15000
+```
+
+## Step 3 — TODO 1: estimate series count for a metric
+
+metric has label_values, a dict label -> number of distinct values, buckets (histogram buckets, default 1), and type (counter, gauge or histogram). Series = product of label value counts, times (buckets + 3) for histograms to include +Inf, _sum and _count, otherwise times 1. Return the integer series count.
+
+Edit `cardinality` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Multiply.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def cardinality(metric):
+    n = 1
+    for v in metric.get("label_values", {}).values():
+        n *= v
+    if metric.get("type") == "histogram":
+        n *= metric.get("buckets", 10) + 3
+    return n
+```
+
+</details>
+
+## Step 4 — TODO 2: rank labels by cardinality impact
+
+Compute cardinality(metric). For each label, compute the series count if that label were removed (divided by its value count). Return a dict with series, over_budget (series > budget), and impact: list of (label, series_without_label) sorted by series_without_label ascending, then label.
+
+Edit `label_impact` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Removing the label with most values helps most.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def label_impact(metric, budget):
+    series = cardinality(metric)
+    impact = []
+    for label, v in metric.get("label_values", {}).items():
+        impact.append((label, series // v if v else series))
+    impact.sort(key=lambda x: (x[1], x[0]))
+    return {"series": series, "over_budget": series > budget, "impact": impact}
+```
+
+</details>
+
+## Step 5 — TODO 3: plan shards and check remote write
+
+shards = ceil(total_series / per_shard_limit), at least 1. remote has lag_s, failed_samples, sent_samples and ha_replicas_deduplicated (bool). Return a dict with shards, lag_ok (lag_s &lt;= 60), failure_ratio (failed / sent, 0 if none sent), and double_counting (True if not ha_replicas_deduplicated).
+
+Edit `pipeline_health` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+math.ceil.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+import math
+
+
+def pipeline_health(total_series, per_shard_limit, remote):
+    sent = remote.get("sent_samples", 0)
+    return {
+        "shards": max(1, math.ceil(total_series / per_shard_limit)),
+        "lag_ok": remote.get("lag_s", 0) <= 60,
+        "failure_ratio": remote.get("failed_samples", 0) / sent if sent else 0.0,
+        "double_counting": not remote.get("ha_replicas_deduplicated", True),
+    }
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A adds a pod label to an inference histogram and doubles pods during a rollout. Drill B plans shards. Drill C checks remote-write lag, failures and HA deduplication.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: adding a pod label to the inference histogram
+======================================================
+case                                  series    over 2M budget  largest reductions if dropped
+------------------------------------  --------  --------------  -----------------------------
+no pod label                          15000     no              model->750, cell->1500       
+pod label, 3,000 pods                 45000000  yes             pod->15000, model->2250000   
+pod label during rollout, 6,000 pods  90000000  yes             pod->15000, model->4500000   
+During a rollout, old and new pods both exist, doubling the pod label values.
+
+Drill B: sharding
+=================
+total series 49800000; shards needed at 2M series per shard: 25
+
+Drill C: remote write and HA replicas
+=====================================
+case                          lag s  lag ok  failed samples  double counting
+----------------------------  -----  ------  --------------  ---------------
+healthy                       8      yes     0.00%           no             
+remote slow                   240    no      0.00%           no             
+rate limited                  90     no      4.00%           no             
+HA replicas not deduplicated  8      yes     0.00%           yes
+```
+
+Answer these in your notes:
+
+1. How many series did the pod label add?
+2. Why does a rollout temporarily increase cardinality?
+3. What happens to global graphs when HA replicas aren't deduplicated?
+
+## Step 7 — Optional: inspect series counts on kind
+
+If Lab 0's monitoring stack is installed:
+
+```bash
+kubectl --context kind-hyperscale-labs -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090 &
+sleep 2
+curl -s localhost:9090/api/v1/status/tsdb | head -c 1500
+kill %1
+```
+
+**Expected:** head series count and the metrics and labels with the most series. Output is illustrative.
+
+## Step 8 — Security hardening
+
+The security scenario reviews sensitive metric labels, remote-write authentication, storage encryption and dashboard access.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: observability pipeline
+================================
+control         configuration                   verdict
+--------------  ------------------------------  -------
+metric labels   no prompts, tokens or user IDs  ok     
+metric labels   request IDs or user emails      REVIEW 
+remote write    TLS, authenticated tenants      ok     
+object storage  encrypted, private              ok     
+dashboards      SSO, role-based access          ok
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario reports remote-write lag, failed samples, shard count and cardinality against budget.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+remote-write lag ok: True; failed sample ratio 0.02%; shards 2
+inference histogram with pod label: 45000000 series, over budget: True
+Example SLOs: remote-write lag below 60 s; failed samples below 0.1%; head series within budget.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-49" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: estimate series count for a metric"}, {"id": "3", "label": "TODO 2: rank labels by cardinality impact"}, {"id": "4", "label": "TODO 3: plan shards and check remote write"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. What drives cardinality growth?</summary>
+
+High-cardinality labels such as pod names, especially on histograms with many buckets.
+
+</details>
+
+<details>
+<summary>2. Why shard Prometheus?</summary>
+
+To keep each instance's series count and memory within limits.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 49 — AI/ML platform: fleet observability pipelines at scale — metrics, logs & traces from 10K+ GPU nodes, Prometheus sharding vs Thanos/Mimir, cardinality budgets for DCGM & inference metrics, and telemetry cost control](/lessons/49-fleet-observability-pipelines-scale)
+- [Learn 49](/learn/49-fleet-observability-pipelines-scale)
+- [All lesson labs](/labs/lessons)
