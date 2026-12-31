@@ -1,0 +1,394 @@
+---
+title: "Lab 17 — Systems design tradeoffs: scoring options against SLOs, blast radius and cost"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 17 — Systems design tradeoffs: scoring options against SLOs, blast radius and cost
+
+Lesson: [Lesson 17 — Systems design tradeoffs for rapidly evolving platforms](/lessons/17-systems-design-tradeoffs) · Learn: [Learn 17](/learn/17-systems-design-tradeoffs) · Code: [labs/lessons/17-systems-design-tradeoffs](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/17-systems-design-tradeoffs) · About 60-75 minutes
+
+## Goal
+
+You'll build a small decision tool that scores architecture options against weighted criteria, computes error budgets and availability for cells versus a shared control plane, and runs a canary gate that checks success rate, latency and burn. Then you'll write up a tradeoff decision the way you would in an interview.
+
+Lesson 17 is about making and defending tradeoffs for evolving platforms, with the SLO as the tie-breaker. It contrasts cells with a shared control plane and consistency with availability. This lab turns those tradeoffs into numbers you can compute and defend.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **calculation exercise** in Python. Scores, weights and the fleet availability model are simplified and illustrative; the fleet model assumes a fixed share of failures is common to all cells and divides the rest across cells. It does not measure a real system.
+
+```mermaid
+flowchart LR
+  O["Options: cells, shared control plane, hybrid"] --> S["Weighted scoring: SLO, blast radius, cost, operability"]
+  S --> D["Decision with stated assumptions"]
+  D --> C["Canary gate: success, latency, burn"]
+  C --> R["Roll out in waves or halt"]
+```
+
+## Concepts you'll use
+
+**Make criteria explicit.** A tradeoff answer is stronger when you name the criteria, weight them, and show how each option scores.
+
+**Error budgets.** An SLO of 99.9% over 28 days allows about 40 minutes of downtime. Budget consumption tells you whether you can take risk.
+
+**Canary gates.** A canary passes only if success rate, latency and error-budget burn all stay within limits.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 17 — Systems design tradeoffs for rapidly evolving platforms](/lessons/17-systems-design-tradeoffs), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/17-systems-design-tradeoffs
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_missing_counts_zero (test_exercises.Todo1.test_missing_counts_zero) ... ERROR
+test_ranking (test_exercises.Todo1.test_ranking) ... ERROR
+test_budget (test_exercises.Todo2.test_budget) ... ERROR
+test_cells_help (test_exercises.Todo2.test_cells_help) ... ERROR
+test_latency_hidden (test_exercises.Todo3.test_latency_hidden) ... ERROR
+test_pass (test_exercises.Todo3.test_pass) ... ERROR
+test_success (test_exercises.Todo3.test_success) ... ERROR
+Ran 7 tests in 0.002s
+FAILED (errors=7)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_missing_counts_zero (test_exercises.Todo1.test_missing_counts_zero) ... ok
+test_ranking (test_exercises.Todo1.test_ranking) ... ok
+test_budget (test_exercises.Todo2.test_budget) ... ok
+test_cells_help (test_exercises.Todo2.test_cells_help) ... ok
+test_latency_hidden (test_exercises.Todo3.test_latency_hidden) ... ok
+test_pass (test_exercises.Todo3.test_pass) ... ok
+test_success (test_exercises.Todo3.test_success) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Criteria and weights
+====================
+criterion      weight
+-------------  ------
+slo            3     
+blast_radius   3     
+cost           1     
+operability    2     
+change_safety  3     
+option                                slo  blast_radius  cost  operability  change_safety
+------------------------------------  ---  ------------  ----  -----------  -------------
+cells (many small clusters)           9    9             5     6            9            
+shared control plane                  7    3             9     8            4            
+hybrid: regional cells + fleet plane  9    8             6     7            8            
+
+Baseline: ranking
+=================
+option                                weighted score
+------------------------------------  --------------
+cells (many small clusters)           8.167         
+hybrid: regional cells + fleet plane  7.917         
+shared control plane                  5.583
+```
+
+## Step 3 — TODO 1: score options with weighted criteria
+
+options maps option names to dicts of criterion to score (0-10). weights maps criterion to weight. Return a list of tuples (option, weighted_score) sorted by weighted_score descending, then option name. weighted_score is the sum of score * weight over criteria, divided by the sum of weights. Missing criteria count as 0.
+
+Edit `score_options` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Normalize by total weight so scores stay on a 0-10 scale.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def score_options(options, weights):
+    total = sum(weights.values()) or 1
+    ranked = []
+    for name, scores in options.items():
+        s = sum(scores.get(c, 0) * w for c, w in weights.items()) / total
+        ranked.append((name, round(s, 4)))
+    return sorted(ranked, key=lambda x: (-x[1], x[0]))
+```
+
+</details>
+
+## Step 4 — TODO 2: compute error budget and availability
+
+Return a dict with budget_minutes (allowed downtime in the window: (1 - slo) * window_days * 24 * 60), consumed (downtime_minutes / budget_minutes), and remaining (1 - consumed). Also estimate fleet availability for a design with the given number of cells using this simple model: fleet_unavailability = (1 - availability) * (shared_failure_fraction + (1 - shared_failure_fraction) / cells), where availability = 1 - downtime_minutes / (window_days * 24 * 60). Return fleet_availability too.
+
+Edit `error_budget` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Compute single-unit availability first, then scale unavailability by the shared fraction and 1/cells.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def error_budget(slo, window_days, downtime_minutes, cells=1, shared_failure_fraction=0.0):
+    window_minutes = window_days * 24 * 60
+    budget = (1 - slo) * window_minutes
+    availability = 1 - downtime_minutes / window_minutes
+    fleet_unavail = (1 - availability) * (shared_failure_fraction + (1 - shared_failure_fraction) / cells)
+    return {
+        "budget_minutes": budget,
+        "consumed": downtime_minutes / budget if budget else float("inf"),
+        "remaining": 1 - downtime_minutes / budget if budget else float("-inf"),
+        "fleet_availability": 1 - fleet_unavail,
+    }
+```
+
+</details>
+
+## Step 5 — TODO 3: gate a canary on success, latency and burn
+
+canary and baseline are dicts with success_rate and p99_ms. limits has max_success_drop (absolute), max_p99_ratio and max_burn. burn is (1 - canary success_rate) / (1 - baseline success_rate), or 1 if baseline success_rate is 1 and canary is also 1. Return a dict with promote (True if all checks pass) and reasons (sorted list among: success drop, latency regression, burn too high).
+
+Edit `canary_gate` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+success drop = baseline success_rate - canary success_rate. p99 ratio = canary p99 / baseline p99.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def canary_gate(canary, baseline, limits):
+    reasons = []
+    if baseline["success_rate"] - canary["success_rate"] > limits["max_success_drop"]:
+        reasons.append("success drop")
+    if canary["p99_ms"] / baseline["p99_ms"] > limits["max_p99_ratio"]:
+        reasons.append("latency regression")
+    base_err = 1 - baseline["success_rate"]
+    can_err = 1 - canary["success_rate"]
+    burn = can_err / base_err if base_err > 0 else (1.0 if can_err == 0 else float("inf"))
+    if burn > limits["max_burn"]:
+        reasons.append("burn too high")
+    return {"promote": not reasons, "reasons": sorted(reasons)}
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A changes the weights toward cost and operability and shows the ranking change. Drill B computes error budgets and fleet availability for one cluster and for ten cells with independent or shared failures. Drill C runs three canaries, including one whose success rate is fine but whose p99 latency regressed.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: cost and operability weighted heavily
+==============================================
+option                                weighted score
+------------------------------------  --------------
+shared control plane                  7.545         
+hybrid: regional cells + fleet plane  6.909         
+cells (many small clusters)           6.364         
+The ranking changes with the weights. State your weights and assumptions when you defend a design.
+
+Drill B: error budget and cells
+===============================
+design                                   budget minutes (28 d)  budget consumed  fleet availability
+---------------------------------------  ---------------------  ---------------  ------------------
+1 cluster                                40.32                  74.40%           0.9993            
+10 cells, independent failures           40.32                  74.40%           0.9999            
+10 cells, shared control plane failures  40.32                  74.40%           0.9994            
+10 cells, 60 min downtime                40.32                  148.81%          0.9999            
+
+Drill C: canary gates
+=====================
+canary                    success  p99 ms  promote  reasons                    
+------------------------  -------  ------  -------  ---------------------------
+healthy canary            0.9994   205     yes      -                          
+success fine, p99 burned  0.9993   380     no       latency regression         
+success dropped           0.996    210     no       burn too high, success drop
+
+A canary that passes on success rate alone can still burn p99 latency.
+```
+
+Answer these in your notes:
+
+1. Which option wins when cost is weighted heavily, and why?
+2. Why do shared control plane failures reduce the benefit of cells?
+3. Why should a canary gate check latency as well as success rate?
+
+## Step 7 — Write the tradeoff answer
+
+Spend 10 minutes writing a tradeoff answer as you would say it in an interview, using your numbers:
+
+1. State the decision, for example cells versus a shared control plane.
+2. Name the criteria and weights, and why.
+3. Give the ranking from the baseline scenario and how it changes when weights change.
+4. Use the error budget and fleet availability numbers to support the choice.
+5. Say what would change your mind.
+
+Save it under [My runs](/labs/runs).
+
+## Step 8 — Security hardening
+
+The security scenario reweights blast radius as a security criterion and explains why a shared control plane widens the impact of one compromise.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: blast radius in the tradeoff
+======================================
+
+Ranking with blast radius weighted for security
+===============================================
+option                                weighted score
+------------------------------------  --------------
+cells (many small clusters)           8.333         
+hybrid: regional cells + fleet plane  7.933         
+shared control plane                  5.067         
+
+A shared control plane means one compromised controller, policy or credential can reach every tenant.
+Cells limit blast radius for security as well as availability, at the cost of more control planes to patch.
+```
+
+## Step 9 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario prints the error budget in minutes for SLOs from 99% to 99.99% over 28 days, showing how each extra nine shrinks the budget.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: using SLOs in a tradeoff
+=============================
+SLO (28 days)  error budget minutes
+-------------  --------------------
+99.00%         403.2               
+99.90%         40.32               
+99.95%         20.16               
+99.99%         4.032               
+
+Each extra nine cuts the budget by about 10x and usually costs more redundancy.
+Pick the SLO from what users need, then choose the design that meets it with the least cost and risk.
+```
+
+## Step 10 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-17" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: score options with weighted criteria"}, {"id": "3", "label": "TODO 2: compute error budget and availability"}, {"id": "4", "label": "TODO 3: gate a canary on success, latency and burn"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why state weights in a tradeoff answer?</summary>
+
+The best option depends on what matters most; explicit weights make the reasoning reviewable.
+
+</details>
+
+<details>
+<summary>2. Why is the SLO the tie-breaker?</summary>
+
+It connects design choices to user experience and gives an objective measure for comparing options.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 17 — Systems design tradeoffs for rapidly evolving platforms](/lessons/17-systems-design-tradeoffs)
+- [Learn 17](/learn/17-systems-design-tradeoffs)
+- [All lesson labs](/labs/lessons)

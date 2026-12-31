@@ -1,0 +1,356 @@
+---
+title: "Lab 16 — Workflow orchestration: idempotent activities, retries with deadlines and promotion gates"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 16 — Workflow orchestration: idempotent activities, retries with deadlines and promotion gates
+
+Lesson: [Lesson 16 — Workflow orchestration: Temporal & Argo Workflows](/lessons/16-temporal-argo-workflows) · Learn: [Learn 16](/learn/16-temporal-argo-workflows) · Code: [labs/lessons/16-temporal-argo-workflows](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/16-temporal-argo-workflows) · About 60-90 minutes
+
+## Goal
+
+You'll build a small durable workflow engine that records step results, retries failed activities with backoff and a deadline, makes activities idempotent, and gates model promotion on validation. Then you'll measure workflow outcomes and schedule-to-start latency.
+
+Lesson 16 covers Temporal and Argo Workflows. Its failures include retry storms that burn GPU quota, zombie workflows that run forever, and half-promoted models when promotion runs after a failed validation. This lab implements the controls that prevent those.
+
+## What this lab simulates, and what it doesn't
+
+This lab is a **simulation** of durable workflow behavior in plain Python. Time is simulated, and there is no Temporal server, Argo controller, history store or worker fleet. It does not reproduce Temporal's deterministic replay, versioning or Continue-As-New.
+
+```mermaid
+flowchart LR
+  W["Workflow: validate then promote"] --> H["History: recorded step results"]
+  W --> A1["Activity: validate model"]
+  W --> G["Gate: promote only if validate succeeded"]
+  G --> A2["Activity: promote model (idempotent)"]
+  A1 --> R["Retry policy: backoff, max attempts, deadline"]
+```
+
+## Concepts you'll use
+
+**Durable execution.** A workflow engine records each step's result in history. After a crash, it replays history and skips steps that already completed.
+
+**Retries need limits.** Retries help with transient errors, but without a maximum attempts and a deadline they can run forever or storm a dependency.
+
+**Idempotent activities.** An activity may run more than once, for example after a timeout where the first attempt actually succeeded. Idempotency keys make repeats safe.
+
+## Prerequisites
+
+- Python 3.11 or newer. The lab uses only the standard library, so there is nothing to install.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Read [Lesson 16 — Workflow orchestration: Temporal & Argo Workflows](/lessons/16-temporal-argo-workflows), especially its Failures & fixes, Security & hardening, and SRE sections.
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/16-temporal-argo-workflows
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet:
+
+```text
+test_deadline (test_exercises.Todo1.test_deadline) ... ERROR
+test_max_attempts (test_exercises.Todo1.test_max_attempts) ... ERROR
+test_success_after_failures (test_exercises.Todo1.test_success_after_failures) ... ERROR
+test_once (test_exercises.Todo2.test_once) ... ERROR
+test_gate (test_exercises.Todo3.test_gate) ... ERROR
+Ran 5 tests in 0.001s
+FAILED (errors=5)
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_deadline (test_exercises.Todo1.test_deadline) ... ok
+test_max_attempts (test_exercises.Todo1.test_max_attempts) ... ok
+test_success_after_failures (test_exercises.Todo1.test_success_after_failures) ... ok
+test_once (test_exercises.Todo2.test_once) ... ok
+test_gate (test_exercises.Todo3.test_gate) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.000s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation, which is useful to see the finished behavior before you start.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+```
+
+The baseline shows the healthy system, so you know what normal looks like before you break anything.
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: retries with backoff
+==============================
+activity       ok   attempts  simulated seconds
+-------------  ---  --------  -----------------
+fetch-weights  yes  2         3                
+validate       yes  3         6                
+notify         yes  1         1                
+
+Backoff doubles the wait after each failure: 1 s, 2 s, 4 s.
+```
+
+## Step 3 — TODO 1: retry an activity with backoff and a deadline
+
+Call activity(attempt) with attempt starting at 1. If it returns normally, return a dict with ok True, result, attempts and elapsed. If it raises Exception, wait initial_interval * backoff ** (attempt - 1) seconds (simulated: add to elapsed, don't sleep), then retry, unless attempts reached max_attempts or the next wait would push elapsed past deadline. Return ok False, result None, attempts, elapsed and reason ('max_attempts' or 'deadline'). Each attempt itself takes 1 second of simulated time.
+
+Edit `run_with_retries` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo1` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Add 1 second per attempt. Before retrying, check max attempts, then whether elapsed + wait > deadline.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def run_with_retries(activity, max_attempts=5, initial_interval=1.0, backoff=2.0, deadline=60.0):
+    elapsed, attempt = 0.0, 0
+    while True:
+        attempt += 1
+        elapsed += 1.0
+        try:
+            result = activity(attempt)
+            return {"ok": True, "result": result, "attempts": attempt, "elapsed": elapsed}
+        except Exception:
+            pass
+        if attempt >= max_attempts:
+            return {"ok": False, "result": None, "attempts": attempt, "elapsed": elapsed, "reason": "max_attempts"}
+        wait = initial_interval * backoff ** (attempt - 1)
+        if elapsed + wait > deadline:
+            return {"ok": False, "result": None, "attempts": attempt, "elapsed": elapsed, "reason": "deadline"}
+        elapsed += wait
+```
+
+</details>
+
+## Step 4 — TODO 2: make a side effect idempotent
+
+store is a dict with applied (mapping idempotency key to result) and log (a list). If key is already in applied, return the stored result without calling effect. Otherwise call effect(), store its result under key, append key to log, and return the result.
+
+Edit `idempotent_apply` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo2` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Check membership before calling effect.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def idempotent_apply(store, key, effect):
+    if key in store["applied"]:
+        return store["applied"][key]
+    result = effect()
+    store["applied"][key] = result
+    store["log"].append(key)
+    return result
+```
+
+</details>
+
+## Step 5 — TODO 3: promote only after validation succeeds
+
+history is a list of dicts with step and status (Succeeded, Failed or Skipped), in order. Return PROMOTE only if there is a validate step with status Succeeded and no later validate step failed. Return BLOCK if validation failed or never ran. If a promote step already Succeeded, return ALREADY_PROMOTED.
+
+Edit `promotion_gate` in `exercises.py`, then run:
+
+```bash
+make test
+```
+
+The `Todo3` tests should pass. The later TODOs keep failing until you implement them.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Look for an existing successful promote first. Then use the last validate result.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def promotion_gate(history):
+    if any(h["step"] == "promote" and h["status"] == "Succeeded" for h in history):
+        return "ALREADY_PROMOTED"
+    validates = [h for h in history if h["step"] == "validate"]
+    if validates and validates[-1]["status"] == "Succeeded":
+        return "PROMOTE"
+    return "BLOCK"
+```
+
+</details>
+
+## Step 6 — Break it: failure drill
+
+Drill A runs an activity that always fails under three retry policies and shows what stops it. Drill B calls a promotion three times with the same idempotency key. Drill C checks the promotion gate for passed, failed, missing and already completed validation.
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: dependency down, retries without and with limits
+=========================================================
+retry policy                         attempts  simulated seconds  stopped by  
+-----------------------------------  --------  -----------------  ------------
+max 5 attempts, deadline 60 s        5         20                 max_attempts
+max 100 attempts, deadline 30 s      5         20                 deadline    
+max 100 attempts, deadline 100000 s  17        6.555e+04          deadline    
+Without tight limits a failing activity keeps retrying and can burn GPU quota or hammer a dependency.
+
+Drill B: activity retried after a timeout, although the first attempt succeeded
+===============================================================================
+promote called 3 times; promotions applied: 1; log: ['promote-model-v2']
+
+Drill C: promotion gate
+=======================
+history               gate decision   
+--------------------  ----------------
+validation passed     PROMOTE         
+validation failed     BLOCK           
+validation never ran  BLOCK           
+already promoted      ALREADY_PROMOTED
+```
+
+Answer these in your notes:
+
+1. In Drill A, which limit stopped each policy?
+2. In Drill B, how many promotions happened, and why?
+3. In Drill C, what happens if validation never ran?
+
+## Step 7 — Security hardening
+
+The security scenario looks for plaintext secrets in workflow payloads and notes mTLS, per-namespace authorization and scoped activity roles.
+
+```bash
+make security
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: what goes into workflow payloads
+==========================================
+where             value                                      verdict
+----------------  -----------------------------------------  -------
+activity arg      secret_ref: vault://models/registry-token  ok     
+activity arg      token=hf_EXAMPLE_PLAINTEXT_VALUE           REVIEW 
+visibility field  model=v2 tenant=team-a                     ok     
+
+History and visibility stores keep payloads. Pass secret references, not values, and encrypt payloads with a codec.
+Use mTLS between clients, workers and frontend, authorize per namespace, and give activity workers scoped roles.
+```
+
+## Step 8 — SRE check: SLIs, SLOs and error budget
+
+The SRE scenario runs 300 simulated workflows, reports completed and failed outcomes, and prints schedule-to-start latency per task queue.
+
+```bash
+make sre
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: SLIs from the lesson
+=========================
+workflows: 300; completed 297 (99.00%); failed 3
+task queue  activities  schedule-to-start p50 s  p99 s
+----------  ----------  -----------------------  -----
+gpu-queue   100         3.833                    31.5 
+cpu-queue   200         0.3654                   1.832
+
+A growing schedule-to-start latency means workers aren't polling fast enough for that queue.
+Example SLOs: workflow success 99%; schedule-to-start p99 under 5 s. Values here are simulated.
+```
+
+## Step 9 — Clean up
+
+```bash
+make clean
+```
+
+Your edits to `exercises.py` stay in place; `make clean` only removes caches and scenario output.
+
+## Checklist
+
+<Checklist lab="lesson-16" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: retry an activity with backoff and a deadline"}, {"id": "3", "label": "TODO 2: make a side effect idempotent"}, {"id": "4", "label": "TODO 3: promote only after validation succeeds"}, {"id": "5", "label": "Ran the failure drill and explained what happened"}, {"id": "6", "label": "Completed the security-hardening step"}, {"id": "7", "label": "Recorded the SRE/SLI check"}, {"id": "8", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why must activities be idempotent?</summary>
+
+They can run more than once, for example when a timeout hides a successful first attempt.
+
+</details>
+
+<details>
+<summary>2. Why add deadlines to retries?</summary>
+
+Without them, failing activities can retry for a very long time, consuming resources and load.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 16 — Workflow orchestration: Temporal & Argo Workflows](/lessons/16-temporal-argo-workflows)
+- [Learn 16](/learn/16-temporal-argo-workflows)
+- [All lesson labs](/labs/lessons)
