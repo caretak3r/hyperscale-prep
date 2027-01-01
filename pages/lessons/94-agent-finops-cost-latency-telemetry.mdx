@@ -1,0 +1,780 @@
+# Lesson 94 — End-to-end agent FinOps & cost/latency telemetry at fleet scale
+
+> **Study aids:** watch the narrated walkthrough and take the quiz on [Learn 94](/learn/94-agent-finops-cost-latency-telemetry).
+
+*Track: AI/ML platform (advanced — OpenTelemetry GenAI traces across Temporal, vLLM/SGLang and MCP gateways, GPU attribution, training and SOC unit economics, tenant chargeback)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 3: Profiling and benchmarking; Section 4: Inference engines, KV cache systems; Section 5: Distributed inference). Those sections explain where accelerator time goes; this lesson turns that time into latency budgets and costs that finance and tenants can audit. It extends [L26](/lessons/26-gpu-cost-attribution-reclaim-spot) from GPU pools to agent outcomes and builds on the pipelines in [L49](/lessons/49-fleet-observability-pipelines-scale) and [L56](/lessons/56-agent-observability-evaluation).*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI platform interviewer asks *"You run a SOC-triage agent for 2,000 tenants across 100+ clusters. Finance says the GPU bill went up, product says the agent got slower, and one customer disputes its chargeback. How do you explain all three?"*, they are testing four architectural instincts:
+
+- **Separating diagnostic traces from the billing record:** Traces are sampled and sometimes dropped. A chargeback system needs an unsampled, deduplicated usage ledger that reconciles to the cloud bill. The two share correlation IDs, but only the ledger sets the bill.
+- **Following one case across durable and distributed systems:** A Temporal workflow can retry, replay, and wait hours for an analyst. Each attempt may call vLLM or SGLang and several MCP tools. The interviewer wants a continuous causal chain and a distinction between active work and waiting ([L16](/lessons/16-temporal-argo-workflows), [L52](/lessons/52-mcp-a2a-gateways-fleet-scale)).
+- **Pricing shared hardware without double counting:** Continuous batching puts many tenants in the same forward pass. GPU utilization is diagnostic, while allocated GPU-time drives the bill. Every dollar needs one owner, including idle capacity ([L18](/lessons/18-gpu-node-pools-mig-timeslicing), [L23](/lessons/23-gpu-observability-dcgm-nccl-roofline)).
+- **Measuring cost per useful outcome:** A cheaper model that reopens cases or needs more analyst review can raise the total cost. Define the outcome, include retries and failures in the numerator, and optimize cost together with latency and quality ([L32](/lessons/32-offline-online-eval-consistency-llm-judge), [L93](/lessons/93-model-agent-registry-mlflow-regional-release-gates)).
+
+---
+
+## Core diagram
+
+![Agent telemetry flowing from Temporal, inference engines and MCP gateways into traces and a reconciled chargeback ledger](/agent-finops-cost-latency-telemetry.png)
+
+*How to read the diagram (top to bottom):* **Authenticated execution** (Stage 1) derives the tenant from identity and propagates trace context through Temporal activities, inference engines and MCP gateways. **Collection** (Stage 2) redacts traces near the source and keeps them regional, while trusted gateways write an unsampled usage ledger. **Attribution and reconciliation** (Stage 3) joins that ledger to GPU allocation and cloud billing, allocates each cost once, and records the residual. **Outcomes and control** (Stage 4) computes cost per training run and per resolved SOC case, serves each tenant its own statement, and feeds budgets and autoscaling.
+
+```mermaid
+flowchart TB
+    subgraph Exec["1. Authenticated execution"]
+        direction LR
+        EDGE["Edge gateway<br/>Tenant from verified identity"]
+        TEM["Temporal workflow<br/>Activities and retries"]
+        INF["vLLM and SGLang<br/>Prefill and decode pools"]
+        MCP["MCP gateway<br/>Paid and internal tools"]
+        EDGE --> TEM
+        TEM --> INF
+        TEM --> MCP
+    end
+    subgraph Collect["2. Collection"]
+        direction LR
+        COL["Regional OTel collectors<br/>Redact, then tail sample"]
+        TRACE["Regional trace store<br/>Diagnostic traces"]
+        USE["Unsampled usage ledger<br/>Deduplicated usage events"]
+        COL --> TRACE
+    end
+    subgraph Attr["3. Attribution and reconciliation"]
+        direction LR
+        GPU["GPU allocation and DCGM<br/>Kubernetes and training jobs"]
+        BILL["Cloud bill in FOCUS<br/>Versioned price catalog"]
+        LED["Chargeback ledger<br/>Active, idle and unattributed"]
+        GPU --> LED
+        BILL --> LED
+    end
+    subgraph Out["4. Outcomes and control"]
+        direction LR
+        UNIT["Unit economics<br/>Training run and resolved SOC case"]
+        STMT["Tenant-scoped statements"]
+        CTRL["Budgets, routing and autoscaling"]
+        UNIT --> STMT
+        UNIT --> CTRL
+    end
+    INF --> COL
+    MCP --> COL
+    TEM --> COL
+    INF --> USE
+    MCP --> USE
+    USE --> LED
+    LED --> UNIT
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. One trace explains a case; a separate ledger bills it
+
+Use OpenTelemetry GenAI spans: `invoke_agent` for the agent, `chat` for model calls, and `execute_tool` for tools. Record `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`. Attach the signed release digest from [L93](/lessons/93-model-agent-registry-mlflow-regional-release-gates) so a cost or latency regression points to a specific bundle. The GenAI conventions now live in their own repository and are still **Development**, so pin instrumentation versions and normalize fields in the ledger writer. Older deployments may emit `gen_ai.system` where newer ones emit `gen_ai.provider.name`.
+
+Don't sum token attributes across every span. The OpenTelemetry conventions warn that agent spans and their child inference spans can report the same tokens, as can the client and server layers of one call. Pick **one authoritative metering point**, such as the internal inference gateway, and use other spans only to diagnose differences.
+
+Write usage events directly from that metering point, independently of trace sampling. OpenTelemetry likewise recommends token metrics over sampled traces because metrics aren't affected by trace sampling. Trace tail sampling that keeps every error and every expensive case is especially biased: a sum over retained traces overrepresents costly work. If the usage ledger is unavailable, spool to a bounded encrypted local queue, and alert on its depth. Keep serving security cases while storing usage durably where possible; if durable storage fills, apply a predefined policy rather than silently dropping billable events.
+
+### 2. Temporal replays are not retries, but retries cost money
+
+- **Replay:** Temporal reconstructs workflow state by replaying history after a worker restart. Replay itself doesn't rerun completed activities, but custom workflow code that writes a usage event or increments an external counter can emit duplicates. Record usage inside activities or at the gateway. The Python tracing interceptor skips workflow spans during replay; `workflow.unsafe.is_replaying_history_events()` tells custom code whether it is replaying.
+- **Retries:** Each activity attempt that actually calls a model or tool consumes resources. Record the Temporal namespace, workflow ID, run ID, activity ID, attempt, and a unique call sequence. Deduplicate redelivery of the same event by that key plus the response ID. A new attempt is a new cost, even when the final business side effect is idempotent.
+- **Missing context:** In the Python SDK, configure `TracingInterceptor` on `Client.connect` so the client and workers use it. By default, workflow spans are created only when the client started an overarching span. Scheduled or CLI-started workflows need a root span or `always_create_workflow_spans=True`, otherwise an investigation finds disconnected activity traces.
+- **Long waits:** A case waiting hours for human approval outlives the tail sampler's decision window, which defaults to 30 seconds. Start a new trace segment for each active turn and use span links to connect segments; store a stable opaque case ID on every segment and usage event. Preserve that case ID across retries and continue-as-new, which changes the run ID.
+- **Cancellation:** A cancelled stream may already have consumed prefill and decode work. Record the known partial usage and mark unknown usage as unknown, not zero.
+
+### 3. Carry context through inference and MCP without trusting it
+
+Enable vLLM tracing with `--otlp-traces-endpoint` and SGLang tracing with `--enable-trace --otlp-traces-endpoint`; SGLang metrics need `--enable-metrics`. Engine-native spans don't necessarily emit the same attributes as your client SDK, so inspect a real trace after every engine upgrade and normalize in the collector or ledger writer.
+
+For MCP, the OpenTelemetry convention carries `traceparent`, `tracestate` and `baggage` in the JSON-RPC `params._meta`, which works across transports. Record `mcp.method.name` and a registered `gen_ai.tool.name`. The MCP gateway should authorize the call and record the tool's own price, if any. A tool such as an external threat-intelligence lookup can cost more than the model call that invoked it.
+
+Trace context is correlation, not identity. At the public edge, start a new trust boundary and derive the tenant from the authenticated token or workload identity ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L58](/lessons/58-agent-identity-delegated-authorization)). Overwrite any client-supplied tenant baggage. Downstream gateways still authenticate the caller.
+
+**Latency is the critical path, not the sum of spans.** Two parallel tool calls that each take 2 seconds add about 2 seconds to the wall clock, not 4. Split end-to-end time into Temporal scheduling queue, inference queue, prefill and TTFT, decode, tool calls, and human wait. Report both active processing time and total time to resolution. Don't average per-pod p95 values; aggregate histogram buckets first ([L21](/lessons/21-inference-serving-slos-ttft-tpot-kvcache)).
+
+### 4. Allocate GPU-time first; use utilization to investigate waste
+
+A dedicated GPU costs money for every hour it is provisioned, whether or not a kernel is running. Start from the Kubernetes allocation interval, joined by pod UID and GPU UUID, and finish with the actual bill. Use DCGM to explain inefficiency:
+
+- `DCGM_FI_DEV_GPU_UTIL` on dcgm-exporter 4.8.4 and earlier is a percentage; 4.9.0+ exposes `DCGM_FI_DEV_GPU_UTIL_RATIO` from 0 to 1. High activity doesn't mean high useful throughput: memory waits and small batches still register activity.
+- Profiling metrics such as `DCGM_FI_PROF_SM_ACTIVE` are optional and help diagnose waste. DCGM is device- or partition-level telemetry; it doesn't tell you which tenant's token ran in a shared batch.
+- MIG partitions have hardware isolation and can be charged as allocated fractions. Time-slicing shares a device without the same isolation, so don't price a time-sliced share as if it delivered a guaranteed fraction of performance ([L18](/lessons/18-gpu-node-pools-mig-timeslicing)).
+
+For a shared continuous-batching replica, divide each fixed interval's active cost among tenants by weighted work. An **illustrative** weighting is 1 per uncached input token, 0.1 per cached input token and 4 per output token. Calibrate these weights per SKU and model from load tests; they are an allocation policy, not a physical measurement. If nobody used the replica during an interval, put the whole cost into idle capacity instead of dividing by zero.
+
+Cost conventions for distributed serving ([L19](/lessons/19-gpu-topology-nvlink-rdma-nccl), [L22](/lessons/22-prefill-decode-disagg-moe-serving), [L86](/lessons/86-wide-ep-moe-serving-deepep-eplb-afd)):
+
+- Charge **all** tensor-, pipeline- and expert-parallel ranks for the time they are allocated. A rank waiting on NCCL or another MoE worker is still paid for.
+- With disaggregated serving, allocate prefill and decode pools separately, then distribute KV-transfer and network overhead under a declared rule. Different pools can use different SKUs and prices.
+- Shared prefix caching saves prefill work, but the first request pays to populate the cache. Decide whether that saving stays with the platform or passes to tenants, and keep tenant caches isolated where required ([L72](/lessons/72-kv-cache-tiering-prefix-aware-routing)).
+- Agent GPU costs include cold starts, warm replicas, and spare capacity reserved for SLOs. Show these as idle capacity. Either leave idle cost with the platform team or spread it across tenants by a published rule ([L28](/lessons/28-inference-autoscaling-scale-to-zero)).
+
+**Illustrative allocation:** a pool interval costs **$150**. The platform retains **$30** for idle warm capacity and distributes **$120** across three tenants with weights 6, 3 and 1. Their shares are **$72**, **$36** and **$12**. The four amounts add back to $150.
+
+### 5. Cost per training run
+
+Training cost = sum over allocation intervals of (GPU count × hours × GPU-hour price), plus storage, data transfer, data preparation, and evaluation. Label every job with run ID, parent run ID, team, dataset snapshot, and cost center at admission by Kueue or Volcano ([L20](/lessons/20-training-inference-scheduling-kueue-volcano), [L29](/lessons/29-training-reliability-checkpoint-elastic)).
+
+Count from GPU allocation, including weight or dataset staging, until release. With gang scheduling, count every worker in the gang. Separate useful steps from time lost to preemption, failed nodes, and recomputation after the last checkpoint. Count failed runs and hyperparameter sweeps when reporting the cost of producing a model; report them as a separate line so the successful run remains comparable. For RL post-training, include rollout, reward or verifier, and trainer pools ([L80](/lessons/80-post-training-rl-infrastructure-scale)).
+
+**Illustrative training run:** 8 GPUs at $3 per GPU-hour run for 10 useful hours, costing **$240**. A preemption and recomputation add 2 hours on the same 8 GPUs, costing **$48**. Storage and transfer add **$12**. Total training-run cost is **$300**, of which $48 was rework.
+
+If you amortize training into inference cost per case, show that amortization as its own line. Don't also leave it inside another line and count it twice.
+
+### 6. Cost per resolved SOC case
+
+Define **resolved** before measuring: for example, the case closed with a confirmed disposition and was not reopened within a fixed window, such as 7 days. Use a cohort of cases admitted in the same period, and wait until the closure window ends before publishing the final figure.
+
+**Cost per resolved SOC case = all costs of the cohort ÷ number of distinct verified resolved cases.** The numerator includes every attempt, failed and abandoned cases, escalations, retrieval embeddings, paid tools, online judges, and shadow traffic for that cohort. Report an automated cost and a fully loaded cost that also includes analyst time. If no case resolved, report the result as undefined.
+
+**Illustrative cohort:** 500 admitted cases, 400 verified resolved. Inference costs $600, tools $120, shadow and evaluation $80, and analyst time $200. Automated cost is $800, or **$2.00** per resolved case. Fully loaded cost is $1,000, or **$2.50** per resolved case. Dividing only the successful cases' cost would hide the cost of failures.
+
+### 7. Chargeback, prices and late corrections
+
+Start with **showback**, which reports costs to teams, before moving to **chargeback**, which transfers money between budgets or bills customers. Both need the same ledger.
+
+- Ingest cloud billing exports into a normalized schema such as **FOCUS**. `BilledCost` is the invoiced amount; `EffectiveCost` amortizes commitments and discounts. Use effective cost for internal unit economics, and use list price only if you explicitly publish a list-price tariff.
+- For **self-hosted** models, allocate GPU cost. For **hosted APIs**, price the returned tokens with the provider's tariff. Don't add a hypothetical token price on top of GPU cost for the same self-hosted call. If you sell tokens at a fixed tariff, keep that customer price and the underlying cost as separate columns.
+- Cache-read and cache-write tokens are subsets of input tokens; reasoning tokens are a subset of output tokens. Subtract the subsets before applying the base price, or you'll charge for them twice.
+- Store the price-catalog version with each ledger entry. Use integer micro-units or decimal arithmetic, and assign rounding remainders deterministically so the allocation still sums to the pool cost.
+- Publish provisional statements, accept late events for a defined window, then close the period. After closing, issue signed adjustment entries instead of rewriting history.
+- Reconcile per cloud account and region: **bill = tenant active + shared overhead + idle + unattributed + unexplained difference**. Investigate the unexplained difference. Keep unknown-tenant events in an unattributed bucket.
+
+At fleet scale, keep tenant, case and trace IDs in the ledger and traces. Prometheus labels should use bounded dimensions such as region, SKU, model and tenant tier ([L49](/lessons/49-fleet-observability-pipelines-scale)). Partition ledger writes by region and time, and process aggregates close to each cluster. Carbon or energy estimates from GPU power are useful diagnostics, but power is not the amount the cloud invoices.
+
+---
+## Concrete commands & config
+
+All prices, thresholds and identifiers below are illustrative. Pin image digests and validate collector configuration with the exact Collector version you deploy.
+
+### 1. Enable engine tracing and inspect metrics
+
+```bash
+# vLLM: send traces to the collector on the same node
+vllm serve /models/soc-triage \
+  --served-model-name soc-triage \
+  --otlp-traces-endpoint grpc://otel-agent.observability.svc:4317
+
+# SGLang: enable both Prometheus metrics and tracing
+python -m sglang.launch_server --model-path /models/soc-triage \
+  --enable-metrics --enable-trace \
+  --otlp-traces-endpoint otel-agent.observability.svc:4317
+
+# Inspect the metric names exposed by the deployed versions
+kubectl --context kind-hyperscale-labs -n agent-serve port-forward svc/vllm 8000:8000
+# In another terminal:
+curl -s http://localhost:8000/metrics | grep -E '^vllm:(prompt_tokens_total|generation_tokens_total|time_to_first_token_seconds_count|prefix_cache_hits|num_preemptions)'
+
+# GPU diagnostics on a host; not a per-tenant billing meter
+nvidia-smi --query-gpu=uuid,name,utilization.gpu,memory.used,power.draw --format=csv
+```
+
+These commands are illustrative. Production collectors require authenticated TLS; if an engine exporter cannot present client certificates, terminate its plaintext connection at a localhost sidecar and let that sidecar forward over mTLS. Don't expose an unauthenticated OTLP port across the cluster.
+
+### 2. Record Temporal attempts and propagate MCP context
+
+```python
+# Inside a Temporal activity, after one inference or tool call.
+from temporalio import activity
+from opentelemetry import trace
+from opentelemetry.propagate import inject
+
+def record_usage(ledger, trusted_tenant, call_seq, response):
+    info = activity.info()
+    usage = response.usage  # None when the provider returned no usage
+    span = trace.get_current_span()
+    span.set_attribute("finops.activity.attempt", info.attempt)
+    span.set_attribute("finops.activity.id", info.activity_id)
+    if usage is not None:
+        span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
+        span.set_attribute("gen_ai.usage.output_tokens", usage.completion_tokens)
+
+    # trusted_tenant comes from the server-side case record, never from the model.
+    ledger.put_if_absent({
+        "event_id": "/".join([
+            info.namespace or "", info.workflow_run_id or "",
+            info.activity_id, str(info.attempt), str(call_seq),
+        ]),
+        "tenant": trusted_tenant,
+        "input_tokens": None if usage is None else usage.prompt_tokens,
+        "output_tokens": None if usage is None else usage.completion_tokens,
+    })
+
+def mcp_request(tool_name, arguments):
+    meta = {}
+    inject(meta)  # W3C traceparent / tracestate
+    meta.pop("baggage", None)
+    return {
+        "jsonrpc": "2.0", "id": "1", "method": "tools/call",
+        "params": {"name": tool_name, "arguments": arguments, "_meta": meta},
+    }
+```
+
+Use this activity-side writer **or** the inference gateway as the authoritative source, not both. The gateway is harder for a compromised agent to bypass or alter, so prefer it in production. A retry that crashes before writing leaves a gap; reconcile engine totals against the ledger to detect it.
+
+### 3. Harden the regional collector
+
+```yaml
+# otel-agent.yaml -- OpenTelemetry Collector Contrib, one DaemonSet per region.
+extensions:
+  file_storage:
+    directory: /var/lib/otelcol/queue   # encrypted persistent volume
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 4
+        tls:
+          cert_file: /etc/otel/tls/tls.crt
+          key_file: /etc/otel/tls/tls.key
+          client_ca_file: /etc/otel/tls/ca.crt
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  transform/reset_identity:
+    error_mode: propagate
+    trace_statements:
+      - context: resource
+        statements:
+          - delete_key(resource.attributes, "k8s.namespace.name")
+          - delete_key(resource.attributes, "k8s.pod.name")
+          - delete_key(resource.attributes, "k8s.pod.uid")
+      - context: span
+        statements:
+          - set(span.status.message, "")
+          - set(span.name, "gen_ai.operation")
+      - context: spanevent
+        statements:
+          - set(spanevent.name, "event")
+  k8s_attributes:
+    passthrough: false
+    filter:
+      node_from_env_var: KUBE_NODE_NAME
+    pod_association:
+      - sources:
+          - from: connection
+    extract:
+      metadata:
+        - k8s.namespace.name
+        - k8s.pod.name
+        - k8s.pod.uid
+  redaction:
+    allow_all_keys: false
+    allowed_keys:
+      - service.name
+      - service.namespace
+      - k8s.namespace.name
+      - k8s.pod.name
+      - k8s.pod.uid
+      - gen_ai.operation.name
+      - gen_ai.provider.name
+      - gen_ai.request.model
+      - gen_ai.response.model
+      - gen_ai.response.id
+      - gen_ai.usage.input_tokens
+      - gen_ai.usage.output_tokens
+      - gen_ai.usage.cache_read.input_tokens
+      - gen_ai.usage.cache_write.input_tokens
+      - gen_ai.usage.reasoning.output_tokens
+      - gen_ai.tool.name
+      - mcp.method.name
+      - error.type
+      - finops.activity.attempt
+      - finops.release_digest
+    blocked_values:
+      - "AKIA[0-9A-Z]{16}"
+      - "eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"
+    summary: silent
+  batch:
+    timeout: 5s
+    send_batch_size: 1024
+exporters:
+  otlp/regional:
+    endpoint: otel-gateway.observability.svc:4317
+    tls:
+      ca_file: /etc/otel/tls/ca.crt
+      cert_file: /etc/otel/tls/tls.crt
+      key_file: /etc/otel/tls/tls.key
+    sending_queue:
+      enabled: true
+      storage: file_storage
+      queue_size: 5000
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 30m
+service:
+  extensions: [file_storage]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/reset_identity, k8s_attributes, redaction, batch]
+      exporters: [otlp/regional]
+```
+
+```bash
+otelcol-contrib validate --config=/etc/otel/otel-agent.yaml
+```
+
+This strict configuration rewrites every span name to a fixed value because span names and status messages can leak content; operators recover operation types from `gen_ai.operation.name` and `mcp.method.name`. A less strict deployment can preserve an allowlist of known span names. If you preserve names, test those fields with canary data too. The `k8s_attributes` processor doesn't overwrite resource attributes that already exist, which is why the preceding transform deletes client-supplied Kubernetes identity. It trusts the connection source, so don't place a proxy in front of this agent that hides the sender's address. Connection metadata identifies the sending workload; shared workers still need the gateway's authenticated tenant for each individual call.
+
+The regional gateway routes by trace ID to tail samplers, as in [L56](/lessons/56-agent-observability-evaluation). Block direct exports to the gateway with NetworkPolicy. If some service must export directly, require the same allowlist at the gateway. Apply an equivalent policy to logs and metrics in their own pipelines.
+
+### 4. Price usage and reconcile the ledger
+
+```sql
+-- Illustrative ledger query for one closed period.
+-- usage_events contains one row per authoritative call after deduplication.
+-- Rates are USD per million tokens from a versioned price catalog.
+
+SELECT u.tenant_id,
+       SUM(
+         (
+           (u.input_tokens - u.cache_read_tokens - u.cache_write_tokens) * p.input_rate
+           + u.cache_read_tokens  * p.cache_read_rate
+           + u.cache_write_tokens * p.cache_write_rate
+           + u.output_tokens      * p.output_rate
+         ) / 1000000.0
+       ) AS hosted_api_cost
+FROM usage_events u
+JOIN price_catalog p
+  ON p.model = u.response_model
+ AND p.version = u.price_version
+WHERE u.period = '2026-12'
+  AND u.provider_kind = 'hosted_api'
+  AND u.usage_known = TRUE
+GROUP BY u.tenant_id;
+
+-- Quarantine records that pricing would silently skip or misprice.
+SELECT u.event_id
+FROM usage_events u
+LEFT JOIN price_catalog p
+  ON p.model = u.response_model AND p.version = u.price_version
+WHERE u.period = '2026-12'
+  AND u.provider_kind = 'hosted_api'
+  AND (
+    p.version IS NULL OR u.usage_known = FALSE
+    OR u.input_tokens < 0 OR u.output_tokens < 0
+    OR u.cache_read_tokens < 0 OR u.cache_write_tokens < 0
+    OR u.cache_read_tokens + u.cache_write_tokens > u.input_tokens
+  );
+```
+
+Reasoning tokens are already included in `output_tokens`, so the query doesn't add them again. Normalize each provider's usage fields before inserting rows: a provider that reports uncached input separately must be converted to the inclusive definition first. If reasoning has a different tariff, split output into reasoning and non-reasoning tokens in the same way.
+
+### 5. Admit only workloads with cost ownership
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: gpu-cost-ownership
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: gpu-pod
+      expression: >-
+        object.spec.containers.exists(c,
+          has(c.resources.limits) && 'nvidia.com/gpu' in c.resources.limits)
+  validations:
+    - expression: >-
+        has(object.metadata.labels) &&
+        'finops.example.com/cost-center' in object.metadata.labels &&
+        'finops.example.com/run-or-service' in object.metadata.labels
+      message: "GPU pods require cost-center and run-or-service labels."
+    - expression: >-
+        !has(object.spec.containers) ||
+        object.spec.containers.all(c,
+          !has(c.env) || c.env.all(e,
+            e.name != 'OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT' ||
+            (has(e.value) && e.value == 'NO_CONTENT')))
+      message: "GenAI content capture must remain disabled."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: gpu-cost-ownership
+spec:
+  policyName: gpu-cost-ownership
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        finops.example.com/enforce: "true"
+```
+
+Labels are necessary but not authoritative: a submitter can type another team's cost center. Have the scheduler or admission webhook map the authenticated namespace or service account to allowed cost centers, and reject mismatches. Extend this policy to init containers, DRA resource claims, and other accelerator resource names used by your fleet. Likewise, content can be enabled through `envFrom` or image defaults, so pin approved images and collector redaction as the backstop.
+
+---
+
+## Failures & fixes
+
+| Failure Mode | Symptom / Telemetry | Root Cause | Concrete Fix |
+|---|---|---|---|
+| **Tokens counted twice** | Ledger tokens are roughly double engine counters | Summing agent, client and server spans for the same call | Choose one authoritative meter and deduplicate by event ID |
+| **Cache or reasoning surcharge** | Hosted API charges exceed the provider invoice | Subset tokens added to inclusive input or output totals | Normalize provider usage and price disjoint subsets |
+| **Retries look free or duplicated** | Cost stays flat during a retry storm, or jumps after worker restarts | Retry usage omitted, or workflow replay writes billing events | Record each executed attempt at the gateway; keep ledger writes out of replayed workflow code |
+| **Sampled traces underreport cost** | Dashboard cost falls when trace sampling falls | Billing computed from retained traces | Compute billing from the unsampled ledger |
+| **Broken traces after scheduling** | Scheduled workflows have no root; MCP tools appear as separate traces | Missing client tracing interceptor or missing MCP `_meta` context | Enable the interceptor on clients and workers; propagate context through `params._meta` |
+| **Long cases lose later spans** | Cases waiting for analysts have partial traces | Tail-sampling decision expires before the case finishes | Link shorter trace segments with a stable case ID |
+| **Cost rises while utilization looks high** | DCGM activity is high, useful tokens per dollar fall | Small batches, memory stalls, preemptions or communication waits | Inspect queue time, preemptions, prefix-cache hits and per-pool throughput before adding GPUs |
+| **Idle GPUs disappear from reports** | Sum of tenant charges is below the cloud bill | Only active intervals are charged, or unallocated nodes are omitted | Add explicit idle and unattributed lines and reconcile to the bill |
+| **Migration changes utilization by 100×** | GPU activity drops close to zero after dcgm-exporter upgrade | Percentage metric replaced by a ratio metric | Version queries and normalize both exporters during migration |
+| **Closed invoice changes** | Tenant sees a different total for a past month | Late events or a new price table recomputed old rows | Freeze closed periods and publish adjustment entries |
+| **Cheaper agent, more expensive SOC** | Token cost per case falls while fully loaded cost rises | More wrong dispositions, reopenings or analyst escalations | Gate releases on fully loaded cost per verified resolved case |
+| **Metrics backend overloaded** | Series count and collector memory climb | Tenant, case or tool arguments copied into metric labels | Keep high-cardinality fields in the ledger; enforce label allowlists |
+
+---
+## Security & hardening
+
+**Telemetry and the chargeback ledger are security-sensitive production systems.** SOC prompts can contain credentials, hostnames, personal data and evidence of an active intrusion. A forged usage event changes a customer's bill, and a cross-tenant cost report reveals another customer's activity. Protect the telemetry path, the ledger, and the artifacts whose usage they record ([L11](/lessons/11-cluster-security-pss-admission-rbac), [L12](/lessons/12-node-container-hardening-supply-chain), [L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening)).
+
+### Threat table
+
+| Surface | Attack / Failure Vector | Concrete Control |
+|---|---|---|
+| **Prompts and tool data in telemetry** | PII, credentials or incident evidence copied into spans, events, logs or traces | Disable content capture by default; redact with an allowlist before export; test every pipeline with canaries |
+| **Tenant identity and usage** | Caller forges tenant baggage or reports another tenant's usage | Derive tenant from authenticated identity; meter at trusted gateways; isolate ledger writes |
+| **Cost reports** | One tenant reads another's usage, discounts or traffic patterns | Tenant-scoped authorization on every query and export; separate encryption boundaries where required |
+| **Collectors** | Untrusted sender floods or injects telemetry; exporter credentials stolen | mTLS, sender authentication, quotas, minimal RBAC, restricted egress |
+| **Prices and closed statements** | Insider changes prices or deletes charges | Separate price approval, versioned signed price catalogs, append-only ledger and audit logs |
+| **Models, checkpoints and images** | Substituted model changes token consumption or exfiltrates data | Private registries, signed digests, provenance, encrypted private buckets, admission enforcement |
+
+### PII and prompt content in spans
+
+- Set `OTEL_INSTRUMENTATION_GENAI_CAPTURE_CONTENT=NO_CONTENT`, the default in the current GenAI conventions. Don't record `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.call.arguments`, `gen_ai.tool.call.result`, or retrieval documents in general-purpose telemetry.
+- Prefer an **allowlist** to a list of known bad keys. New instrumentation can add content fields that a denylist misses. Inspect resource attributes, scope attributes, span events, links, span names, status descriptions, logs, metric exemplars and baggage. Drop baggage at trust boundaries.
+- Don't put raw prompts into span names or hash them into supposedly anonymous identifiers. A plain hash of a predictable prompt can be guessed; if correlation needs a content identifier, use a keyed HMAC with a regional key and short rotation period.
+- If debugging requires content, require an approved, time-limited exception for one tenant. Store redacted content in a separate encrypted regional store with its own access controls and short retention, and audit every read. Never enable debug logging of full payloads in a production collector.
+- Send a synthetic canary containing a fake email address and a fake secret through each agent path. Search traces, logs, metrics and collector disk queues for the canary, and treat any match as a security incident. Deletion must also cover backups according to their documented retention.
+
+### Tenant isolation of cost data
+
+- The edge authenticates the user or agent; the inference gateway and MCP gateway bind usage to that identity. A tenant ID inside a model response, tool argument, trace attribute or baggage entry never authorizes a charge.
+- Give each trusted producer its own identity and restrict which event types it may write. Reject events whose tenant doesn't match the producer's authenticated scope. Shared services should attach identity at the gateway after authentication, and the ledger should verify that gateway's signature or mTLS identity.
+- Store cost data in regional partitions. Enforce tenant filters server-side in the statement API, database row-level security, and export jobs. Don't rely on a dashboard variable that the viewer can change. Apply the same isolation to caches, downloaded CSV files, dispute attachments and support tools.
+- Separate duties: agents produce work, metering gateways append usage, a pricing service calculates charges, finance approves price changes and adjustments, and tenants read their own statements. No agent identity can edit prices or close a billing period.
+- Append adjustments as new records. Keep an audit trail with actor, reason, previous value and price version; periodically sign ledger checkpoints and store them in write-once storage. Don't expose fleet-wide discount rates or other tenants' totals in tenant-facing statements, including through aggregated shared-overhead details.
+
+### OTel Collector hardening
+
+- Require mutual TLS or authenticated short-lived workload identity on receivers and exporters. Pin destinations to the same approved region. Disable unused receivers, exporters and debug endpoints; restrict the collector's internal metrics and health endpoints to the monitoring network.
+- Put `memory_limiter` first, then identity enforcement and redaction, before tail sampling and before any persistent queue. Limit request sizes, attribute counts and value lengths. Apply per-sender ingestion quotas so one tenant can't exhaust collector memory and hide other tenants' activity.
+- Run the collector as non-root with a read-only root filesystem, dropped capabilities, and the RuntimeDefault seccomp profile. Grant the collector service account only the pod reads it needs; don't grant access to all Secrets. If it watches only selected namespaces, use namespaced Roles.
+- Encrypt persistent queues and restrict access to their volumes. A queue must contain only already-redacted data. If redaction fails, drop or refuse the telemetry and raise an alert; don't bypass redaction to restore delivery.
+- Keep separate collector pools or routing policies for highly sensitive tenants, and prevent failover from sending EU telemetry to another jurisdiction.
+
+### Deployments, images, weights and storage
+
+- **Container images and registries:** mirror approved inference, training, MCP server and collector images into a private registry. Scan them, retain SBOMs, and deploy by digest. Sign images and attach SLSA provenance; admission verifies the signature, expected signer and provenance before scheduling. Use the same checks for custom collector builds, which contain sensitive processing code.
+- **Model weights and checkpoints:** store weights, adapters and training checkpoints in private buckets with public access blocked, customer-managed KMS encryption, versioning and access logs. Training can write only its own checkpoint prefix; serving can read only approved models in its region. Load safetensors for serving, disable `trust_remote_code`, and verify the artifact digest before loading. Authenticate and encrypt training checkpoints, because they can contain optimizer state and training data.
+- **Deployments and admission:** use GitOps with reviewed changes for inference deployments, collector configs and price catalogs. Enforce Pod Security restricted, signed-image policies and resource quotas with `failurePolicy: Fail`. Separate GPU node pools for mutually untrusted tenants when hardware isolation requires it; don't use time-slicing as a security boundary ([L25](/lessons/25-multi-tenant-gpu-isolation-quota)).
+- **Secrets:** use workload identity and short-lived credentials for buckets, registries, MCP tools and telemetry exporters. Mount secrets only into the workload that needs them, rotate them, and never place presigned bucket URLs or authorization headers in spans. Restrict Kubernetes RBAC for reading Secrets and for editing collector ConfigMaps.
+- **Network isolation:** default-deny ingress and egress. Allow inference and MCP traffic only through their gateways, allow workloads to send telemetry only to the regional collector, and allow the collector to reach only its regional backend. Use private endpoints for object storage and block direct internet egress from GPU pods. Keep billing databases unreachable from agent and tenant namespaces.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: otel-agent-ingress
+  namespace: observability
+spec:
+  podSelector:
+    matchLabels:
+      app: otel-agent
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              finops.example.com/telemetry: "allowed"
+      ports:
+        - protocol: TCP
+          port: 4317
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: otel-agent-pods
+  namespace: agent-serve
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: otel-agent-pods
+  namespace: agent-serve
+subjects:
+  - kind: ServiceAccount
+    name: otel-agent
+    namespace: observability
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: otel-agent-pods
+```
+
+Kubernetes NetworkPolicies are additive, so this allow rule only restricts traffic if a default-deny policy also exists. NetworkPolicy depends on a CNI that enforces it. Protect the namespace labels used by selectors with admission rules, so tenants can't label their own namespace into the allowed group. A collector limited to namespaced Roles must also be configured to watch only those namespaces and must not attempt to list resources elsewhere; check the collector's startup logs for forbidden requests.
+
+---
+
+## SRE focus: SLIs, SLOs & SLAs
+
+An agent can be **fast and available while its costs are wrong**, and a cost report can be complete while arriving too late to stop a runaway loop. Monitor inference latency, end-to-end agent latency, usage-ledger completeness, ledger freshness, trace coverage, and reconciliation separately. Cross-reference [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub](/sre-slis-slos-slas).
+
+*(Metrics prefixed `finops_` are **custom** telemetry emitted by the trusted metering gateways, ledger workers and case controller. `vllm:*` and `sglang:*` come from the inference engines, `DCGM_*` from dcgm-exporter, and `otelcol_*` from the Collector. Collector metric suffixes vary by version and Prometheus translation settings; confirm names against your scrape endpoint. Keep raw tenant IDs, case IDs and prompts out of Prometheus labels.)*
+
+```promql
+# 1. vLLM TTFT: share of requests with first token <= 1 s
+sum by (region, model_name) (
+  rate(vllm:time_to_first_token_seconds_bucket{namespace="agent-serve",le="1.0"}[15m])
+)
+/
+sum by (region, model_name) (
+  rate(vllm:time_to_first_token_seconds_count{namespace="agent-serve"}[15m])
+)
+
+# 2. SGLang TTFT p95, and vLLM inter-token latency p95
+histogram_quantile(
+  0.95,
+  sum by (le, region) (rate(sglang:time_to_first_token_seconds_bucket{namespace="agent-serve"}[15m]))
+)
+histogram_quantile(
+  0.95,
+  sum by (le, region) (rate(vllm:inter_token_latency_seconds_bucket{namespace="agent-serve"}[15m]))
+)
+
+# 3. Active agent turn: share completed within 60 s, excluding human wait
+sum by (region) (rate(finops_agent_turn_seconds_bucket{le="60"}[15m]))
+/
+sum by (region) (rate(finops_agent_turn_seconds_bucket{le="inf"}[15m]))
+
+# 4. Usage-ledger completeness: failed writes / all attempted unique usage events
+(
+  sum by (region) (rate(finops_usage_events_total{result="failed"}[15m]))
+  or
+  0 * sum by (region) (rate(finops_usage_events_total[15m]))
+)
+/
+clamp_min(sum by (region) (rate(finops_usage_events_total[15m])), 0.000001)
+
+# 5. Ledger freshness: seconds since the last successful ledger processing run
+time() - max by (region) (finops_ledger_last_success_timestamp_seconds)
+
+# 6. Reconciliation: unexplained difference / absolute cloud bill, closed periods
+abs(finops_reconciliation_difference_usd)
+/
+clamp_min(abs(finops_reconciled_bill_usd), 1)
+
+# 7. Fully loaded cost per verified resolved SOC case, from closed cohorts
+sum by (region) (finops_cohort_cost_usd)
+/
+(sum by (region) (finops_cohort_resolved_cases) > 0)
+
+# 8. GPU activity for diagnosis, dcgm-exporter 4.9.0+
+avg by (region) (DCGM_FI_DEV_GPU_UTIL_RATIO)
+
+# 9. Output throughput per dollar: vLLM generated tokens per second / pool dollars per hour
+sum by (region) (rate(vllm:generation_tokens_total{namespace="agent-serve"}[30m]))
+/
+sum by (region) (finops_pool_cost_usd_per_hour{pool="vllm"})
+
+# 10. Collector loss and queue pressure
+sum by (region) (rate(otelcol_exporter_send_failed_spans[15m]))
+sum by (region) (rate(otelcol_receiver_refused_spans[15m]))
+max by (region) (otelcol_exporter_queue_size)
+/
+clamp_min(max by (region) (otelcol_exporter_queue_capacity), 1)
+```
+
+The throughput-per-dollar query includes the idle capacity of that vLLM pool, which lowers efficiency when traffic is low; compare similar traffic periods. For a per-collector queue alert, divide each collector's queue by its own capacity with matching labels rather than comparing independent maxima. The collector counters describe trace delivery and don't measure ledger loss, which is why the ledger has its own SLI.
+
+Custom cohort gauges should be exported by one leader per region, or deduplicated with `max`, to avoid multiplying costs across replicas. Track the age of the oldest unprocessed usage event as well as the last successful run: a job can succeed repeatedly while skipping a stuck partition. When traffic is zero, suppress ratio alerts and rely on synthetic probes.
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** — calibrate to model size, traffic, regional architecture, and customer contracts.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **Usage-ledger completeness** | **99.99%** of unique usage events durably recorded over 28d | Billing disputes corrected under the contract's billing terms | Customers need accurate invoices; internal delivery metrics include recovered failures |
+| **Ledger freshness** | **99%** of usage events available in the ledger within **5 min** | Usage dashboard updated within **24 h**, if promised | Near-real-time data drives internal budget controls |
+| **Inference TTFT** | **99%** of requests receive first token within **1 s** | Only a separately contracted latency tier | Queueing and prompt length vary by workload |
+| **Active agent turn** | **95%** of turns complete within **60 s**, excluding human wait | SOC case acknowledgment or response time, if contracted | Human approval and external customer systems affect total resolution time |
+| **Trace coverage** | **99%** of eligible sampled diagnostic traces retained | Usually **never in the SLA** | Traces are diagnostic; the ledger is the billing record |
+| **Reconciliation** | Unexplained difference ≤ **1%** of each region's monthly bill | Final invoice issued on the contracted schedule | Cloud billing adjustments can arrive after internal estimates |
+| **Cost per resolved case** | Fully loaded cohort cost within **10%** of the approved budget | Contracted price per case or per token | Internal unit cost and customer pricing are different quantities |
+| **Cost-data isolation** | **Zero** cross-tenant disclosures | Confidentiality, security and breach-notification terms | A disclosure is a security incident, not a tolerable error budget |
+
+**How SLAs differ:** an SLO is an internal engineering target with an error budget. An SLA is a contract that defines the measurement point, monthly window, exclusions, and remedy. A typical availability remedy is tiered **service credits**, for example (illustrative) 10% of the monthly fee below 99.9%, 25% below 99.0%, and 50% below 95.0%, claimed within a specified period. Billing errors usually have a separate correction or refund process. Don't count a customer's time spent waiting to approve an action as platform downtime, but do count platform queueing. State these exclusions in the contract.
+
+### Error-budget burn-rate alerting & toil reduction
+
+```yaml
+# Sloth multi-window burn-rate spec for the regional usage ledger.
+version: "prometheus/v1"
+service: "agent-finops-eu-west-1"
+labels:
+  tier: "finops"
+slos:
+  - name: "usage-ledger-completeness"
+    objective: 99.9
+    description: "Unique usage events durably recorded in the ledger"
+    sli:
+      events:
+        error_query: |
+          sum(rate(finops_usage_events_total{region="eu-west-1",result="failed"}[{{.window}}]))
+          or vector(0)
+        total_query: |
+          sum(rate(finops_usage_events_total{region="eu-west-1"}[{{.window}}]))
+    alerting:
+      name: FinopsLedgerEUAvailabilityBurn
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+This second **example** alert uses a **99.9%** objective to show the arithmetic simply; its error budget is **0.1%**. If you use the stricter 99.99% example from the table, replace every threshold below with one tenth of its value. Page when the failure ratio exceeds **14.4 × 0.1% = 1.44%** over both **1 h and 5 m**, or **6 × 0.1% = 0.6%** over both **6 h and 30 m**. Open a ticket at **3× = 0.3%** over **1 d and 2 h**, or **1× = 0.1%** over **3 d and 6 h**. For the 99.99% objective, the fast-burn threshold is **14.4 × 0.01% = 0.144%**.
+
+```yaml
+groups:
+  - name: agent-finops-alerts
+    rules:
+      - alert: FinopsLedgerFastBurn
+        expr: |
+          (
+            sum by (region) (rate(finops_usage_events_total{result="failed"}[1h]))
+            / sum by (region) (rate(finops_usage_events_total[1h]))
+          ) > 0.00144
+          and
+          (
+            sum by (region) (rate(finops_usage_events_total{result="failed"}[5m]))
+            / sum by (region) (rate(finops_usage_events_total[5m]))
+          ) > 0.00144
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Usage ledger is losing events rapidly in {{ $labels.region }}"
+      - alert: FinopsLedgerStale
+        expr: |
+          (time() - max by (region) (finops_ledger_last_success_timestamp_seconds)) > 900
+          or absent(finops_ledger_last_success_timestamp_seconds)
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "Usage ledger processing is stale or missing"
+      - alert: FinopsSecurityViolation
+        expr: sum by (region) (increase(finops_security_violations_total[5m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Sensitive telemetry or cross-tenant cost access detected in {{ $labels.region }}"
+      - alert: FinopsUnattributedUsage
+        expr: |
+          sum by (region) (rate(finops_unattributed_usage_events_total[6h])) > 0
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Usage events cannot be attributed to a tenant in {{ $labels.region }}"
+```
+
+The fast-burn rule above uses the **example 99.99%** objective. Use either that Prometheus rule or the equivalent Sloth alert, not both, to avoid duplicate pages. `absent()` detects a metric missing everywhere; add per-region absence checks for each required region. If the ledger error budget is exhausted, hold final invoices for the affected period, backfill from durable spools, and freeze nonessential changes to metering.
+
+**Paging hygiene & toil signals:**
+- **Page immediately:** confirmed prompt or secret leakage, cross-tenant cost disclosure, rapid loss of billable usage, or a runaway agent exceeding a hard spending limit.
+- **Ticket, don't page:** a small unattributed balance, a diagnostic trace drop while the ledger remains healthy, slowly rising idle GPU cost, or one cohort slightly above its unit-cost budget.
+- **Automatic circuit breakers:** cap tokens, tool calls, retries and wall-clock time per case and per tenant. On a budget breach, stop optional shadow traffic first, then route to an approved cheaper configuration or pause low-priority work. Don't silently disable high-severity SOC investigations; escalate those to a human queue ([L88](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding)).
+- **Toil killer:** automate daily reconciliation, missing-label reports, idle-pool reports and backfills. Track manual billing corrections, disputed statements, pages, and operator hours spent closing each billing period. If operators repeatedly repair the same missing cost-center label, fix admission instead of repairing the ledger.
+
+---
+
+## Interview soundbites
+
+- *"Traces explain latency; an unsampled, deduplicated ledger produces the bill. I never compute chargeback from sampled traces."*
+- *"I propagate context through Temporal, inference and MCP, but tenant identity comes from authentication, not from baggage."*
+- *"I allocate every GPU-hour once, including retries, distributed ranks and idle capacity, and I reconcile the total to the cloud bill."*
+- *"DCGM tells me where GPUs are inefficient. It doesn't tell me which tenant owns a token in a shared batch."*
+- *"The SOC metric I optimize is fully loaded cost per verified resolved case, including failed attempts and analyst time."*
+- *"Prompts stay out of telemetry by default, and every tenant can read only its own cost data."*
+
+---
+
+## Watch (talks & demos)
+
+### 1. The Linux Foundation — Instrumenting AI-Native Applications: OpenTelemetry Semantic Conventions for GenAI
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/ZnJGe97Rn5o" title="Instrumenting AI-Native Applications: OpenTelemetry Semantic Conventions for GenAI - Jesús Espino" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=ZnJGe97Rn5o)
+
+*Why watch:* Introduces the GenAI semantic conventions used to describe model and agent operations consistently across services.
+
+### 2. PyTorch Foundation — Non-Invasive AI Agent Observability With OBI
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/Me88RYQ3Djg" title="Non-Invasive AI Agent Observability With OBI - Haibin Zhang, Alibaba Cloud &amp; Endre Sara, Causely" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=Me88RYQ3Djg)
+
+*Why watch:* Shows automatic instrumentation for LLM and MCP calls, and helps explain why auto-instrumented spans must be deduplicated against your authoritative meter.
+
+### 3. CNCF — Divide and Conquer: Master GPU Partitioning and Visualize Savings with OpenCost
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/sH699gmFC0o" title="Divide and Conquer: Master GPU Partitioning and Visualize Savings with OpenCost - Kaysie Yu" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=sH699gmFC0o)
+
+*Why watch:* Connects GPU partitioning to cost visibility, which is the infrastructure side of tenant chargeback.
+
+---
+
+## References
+
+- [OpenTelemetry — Generative AI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/README.md) — Content capture defaults and aggregation of token usage.
+- [OpenTelemetry — MCP semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/mcp/README.md) — MCP spans and context propagation through `params._meta`.
+- [Temporal Python SDK — Observability](https://docs.temporal.io/develop/python/observability) and [TracingInterceptor](https://python.temporal.io/temporalio.contrib.opentelemetry.TracingInterceptor.html) — Tracing durable workflows and activities.
+- [vLLM — Metrics and tracing](https://docs.vllm.ai/en/latest/design/metrics/) — Engine metrics and OpenTelemetry configuration.
+- [SGLang — Production Request Tracing](https://docs.sglang.io/references/production_request_trace.html) and [Production Metrics](https://docs.sglang.io/references/production_metrics.html) — SGLang tracing and metrics flags.
+- [NVIDIA dcgm-exporter](https://github.com/NVIDIA/dcgm-exporter) and [DCGM profiling metrics](https://docs.nvidia.com/datacenter/dcgm/latest/user-guide/feature-overview.html) — GPU telemetry and its interpretation.
+- [OpenTelemetry Collector — Redaction processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/redactionprocessor), [Kubernetes attributes processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/k8sattributesprocessor), and [Tail sampling processor](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/tailsamplingprocessor) — Collector filtering, Kubernetes metadata and sampling.
+- [FOCUS — Cost and Usage](https://focus.finops.org/docs/specification/v1-4/datasets/cost-and-usage/) and [Effective Cost](https://focus.finops.org/docs/specification/v1-4/columns/cost-and-usage/effective-cost/) — Normalized cloud billing data and amortized costs.
+- [OpenCost](https://www.opencost.io/) — Kubernetes cost allocation.
+- [Sigstore Cosign](https://docs.sigstore.dev/cosign/signing/overview/) and [SLSA provenance](https://slsa.dev/spec/v1.0/provenance) — Signing and provenance for deployed artifacts.
+- [Google SRE Workbook — Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/) — Multi-window burn-rate alerts.
+- [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Profiling, inference engines, and distributed inference bibliography.
+- Related lessons: [L16 — Temporal & Argo](/lessons/16-temporal-argo-workflows), [L18 — GPU pools](/lessons/18-gpu-node-pools-mig-timeslicing), [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L23 — GPU observability](/lessons/23-gpu-observability-dcgm-nccl-roofline), [L26 — GPU cost attribution](/lessons/26-gpu-cost-attribution-reclaim-spot), [L49 — Observability pipelines](/lessons/49-fleet-observability-pipelines-scale), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L52 — MCP & A2A gateways](/lessons/52-mcp-a2a-gateways-fleet-scale), [L56 — Agent observability](/lessons/56-agent-observability-evaluation), [L88 — Multi-tenant inference](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding), [L93 — Model & agent registry](/lessons/93-model-agent-registry-mlflow-regional-release-gates), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. Why can't sampled OpenTelemetry traces be the only source for tenant chargeback?
+2. How do you distinguish a redelivered usage event from a Temporal activity retry, and how should each affect cost?
+3. Which GPU metrics would you use for allocation, and which would you use only for diagnosis?
+4. How do you calculate cost per resolved SOC case when some cases fail or reopen?
+5. How would you prevent one tenant from reading or changing another tenant's cost data?
+6. What would you page on if the ledger stopped receiving events while inference remained healthy?
+
+## Hands-on lab
+
+Put this lesson into practice: [Lab 94 — Agent FinOps: usage deduplication, GPU chargeback and cost per resolved case](/labs/lessons/94-agent-finops-cost-latency-telemetry). It walks you through the setup, the exercises, a failure drill, a security-hardening step and an SRE check.

@@ -1,0 +1,568 @@
+---
+title: "Lab 94 — Agent FinOps: usage deduplication, GPU chargeback and cost per resolved case"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 94 — Agent FinOps: usage deduplication, GPU chargeback and cost per resolved case
+
+Lesson: [Lesson 94](/lessons/94-agent-finops-cost-latency-telemetry) · Learn: [Learn 94](/learn/94-agent-finops-cost-latency-telemetry) · Code: [labs/lessons/94-agent-finops-cost-latency-telemetry](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/94-agent-finops-cost-latency-telemetry) · About 60-90 minutes
+
+## Goal
+
+You'll implement 5 small functions that deduplicate usage events, allocate shared GPU cost, price a training run, calculate cost per resolved SOC case and isolate tenant statements. Then you'll break the system, harden it and check its SLIs. Optional steps sample your RTX 3090 and test tenant isolation on kind.
+
+## What this lab simulates, and what it doesn't
+
+The main lab is a **CPU simulation** of Temporal attempts and redeliveries, vLLM/SGLang token usage, MCP tool charges, shared GPU intervals and a chargeback ledger. Prices and token counts are **illustrative**. It doesn't run Temporal, an inference engine, an MCP gateway or an OpenTelemetry Collector. It doesn't reproduce continuous-batching interference, multi-GPU communication, MIG, cloud billing discounts or real tenant isolation in a shared inference server.
+
+Output for the CPU simulation was produced on a build machine without Docker or a GPU; test timings may differ. GPU and cluster output is marked **illustrative** because those steps weren't run on that machine.
+
+```mermaid
+flowchart LR
+  L["Lesson 94"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: retry and sampled billing"]
+  D --> S["Security hardening and kind RBAC"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The main lab uses only the standard library.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Optional: your RTX 3090 with `nvidia-smi`, within your 64GB RAM workstation. The main simulation needs only a small fraction of that memory.
+- Optional: the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) and `kubectl`.
+- Read [Lesson 94](/lessons/94-agent-finops-cost-latency-telemetry), especially its operator, security and SRE sections, or watch [Learn 94](/learn/94-agent-finops-cost-latency-telemetry).
+
+## Step 1 — Look around and run the failing tests
+```bash
+cd ~/hyperscale-prep/labs/lessons/94-agent-finops-cost-latency-telemetry
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet. The abridged output below shows the individual tests and the summary; each error ends in a `NotImplementedError`.
+
+```text
+Testing exercises.py
+test_conflict (test_exercises.Todo1.test_conflict) ... ERROR
+test_dedupe (test_exercises.Todo1.test_dedupe) ... ERROR
+test_retry (test_exercises.Todo1.test_retry) ... ERROR
+test_allocate (test_exercises.Todo2.test_allocate) ... ERROR
+test_cached (test_exercises.Todo2.test_cached) ... ERROR
+test_invalid (test_exercises.Todo2.test_invalid) ... ERROR
+test_rounding_and_idle (test_exercises.Todo2.test_rounding_and_idle) ... ERROR
+test_negative (test_exercises.Todo3.test_negative) ... ERROR
+test_training (test_exercises.Todo3.test_training) ... ERROR
+test_cost (test_exercises.Todo4.test_cost) ... ERROR
+test_zero (test_exercises.Todo4.test_zero) ... ERROR
+test_denied (test_exercises.Todo5.test_denied) ... ERROR
+test_own (test_exercises.Todo5.test_own) ... ERROR
+...
+NotImplementedError: TODO 1: implement dedupe in exercises.py
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.001s
+
+FAILED (errors=13)
+make: *** [Makefile:9: test] Error 1
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_conflict (test_exercises.Todo1.test_conflict) ... ok
+test_dedupe (test_exercises.Todo1.test_dedupe) ... ok
+test_retry (test_exercises.Todo1.test_retry) ... ok
+test_allocate (test_exercises.Todo2.test_allocate) ... ok
+test_cached (test_exercises.Todo2.test_cached) ... ok
+test_invalid (test_exercises.Todo2.test_invalid) ... ok
+test_rounding_and_idle (test_exercises.Todo2.test_rounding_and_idle) ... ok
+test_negative (test_exercises.Todo3.test_negative) ... ok
+test_training (test_exercises.Todo3.test_training) ... ok
+test_cost (test_exercises.Todo4.test_cost) ... ok
+test_zero (test_exercises.Todo4.test_zero) ... ok
+test_denied (test_exercises.Todo5.test_denied) ... ok
+test_own (test_exercises.Todo5.test_own) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.001s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `gpu_sample.py` | Optional local GPU sampler |
+| `k8s/isolation.yaml` | Optional kind namespaces and tenant RBAC |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+```bash
+make baseline REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: unique usage, shared GPU interval and unit costs
+==========================================================
+delivered=6 unique=5
+owner     GPU cost
+--------  --------
+__idle__  $30.00  
+tenant-a  $72.00  
+tenant-b  $36.00  
+tenant-c  $12.00  
+total     $150.00 
+GPU + tools + analyst = $172.50
+resolved cases: case-1, case-2, case-3
+cost per resolved case: $57.50
+training run: $300.00
+latency: sum of spans=5.5s critical path=4.5s total with human wait=124.5s
+```
+
+The first usage event was delivered twice and counted once. The GPU interval costs an illustrative $150, including $30 of idle capacity. Two parallel tool calls overlap, so the critical path is shorter than the sum of all spans.
+
+## Step 3 — TODO 1: `dedupe`
+
+```text
+TODO 1: Deduplicate redelivered usage events.
+
+events is a list of dicts, each with an event_id. Return a list of unique
+events in first-seen order. If the same event_id appears again with identical
+content, ignore the repeat. If the content differs, raise ValueError.
+Different attempts must have different event IDs and are all retained.
+```
+
+Edit `dedupe` in `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo1
+```
+
+**Expected output:** all tests in `Todo1` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Keep a dictionary keyed by event ID. Python dictionaries preserve insertion order.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def dedupe(events):
+    seen = {}
+    for event in events:
+        key = event["event_id"]
+        if key in seen:
+            if seen[key] != event:
+                raise ValueError(f"conflicting usage event: {key}")
+            continue
+        seen[key] = event
+    return list(seen.values())
+```
+
+</details>
+
+## Step 4 — TODO 2: `allocate`
+
+```text
+TODO 2: Allocate one GPU interval across tenants.
+
+Amounts are integer cents. Raise ValueError if total_cents < 0, idle_cents < 0
+or idle_cents > total_cents. Only events with kind == "inference" carry GPU
+work. For each, reject negative token counts or cache_read_tokens > input_tokens
+with ValueError. Weight = 10 * (input_tokens - cache_read_tokens)
++ cache_read_tokens + 40 * output_tokens (illustrative weights scaled by 10).
+Return {tenant: cents, ..., "__idle__": cents}. If total weight is zero, return
+{"__idle__": total_cents}. Otherwise active = total_cents - idle_cents.
+Give each tenant floor(active * weight / total_weight), then distribute the
+remaining cents one at a time by descending fractional remainder, breaking
+ties by tenant name. Include only tenants with positive weight.
+```
+
+Edit `allocate` in `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo2
+```
+
+**Expected output:** all tests in `Todo2` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Sum weights per tenant first, then use divmod to get whole cents and remainders.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def allocate(total_cents, idle_cents, events):
+    if total_cents < 0 or idle_cents < 0 or idle_cents > total_cents:
+        raise ValueError("invalid cost or idle amount")
+    weights = {}
+    for e in events:
+        if e["kind"] != "inference":
+            continue
+        inp, cached, out = e["input_tokens"], e["cache_read_tokens"], e["output_tokens"]
+        if min(inp, cached, out) < 0 or cached > inp:
+            raise ValueError("invalid token counts")
+        w = 10 * (inp - cached) + cached + 40 * out
+        if w > 0:
+            weights[e["tenant"]] = weights.get(e["tenant"], 0) + w
+    total_weight = sum(weights.values())
+    if total_weight == 0:
+        return {"__idle__": total_cents}
+    active = total_cents - idle_cents
+    result = {}
+    remainders = {}
+    for tenant, w in weights.items():
+        result[tenant], remainders[tenant] = divmod(active * w, total_weight)
+    left = active - sum(result.values())
+    for tenant in sorted(weights, key=lambda t: (-remainders[t], t))[:left]:
+        result[tenant] += 1
+    result["__idle__"] = idle_cents
+    return result
+```
+
+</details>
+
+## Step 5 — TODO 3: `training_cost`
+
+```text
+TODO 3: Compute the cost of a training run.
+
+intervals is a list of dicts with gpus, hours and cents_per_gpu_hour.
+Return the sum over intervals of gpus * hours * cents_per_gpu_hour, plus
+storage_cents, rounded to the nearest integer with round(). Include every
+interval: useful work, preemption and recomputation. Raise ValueError if
+storage_cents or any interval value is negative.
+```
+
+Edit `training_cost` in `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo3
+```
+
+**Expected output:** all tests in `Todo3` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Iterate over every interval, including the one caused by preemption.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def training_cost(intervals, storage_cents):
+    if storage_cents < 0:
+        raise ValueError("negative storage cost")
+    total = 0
+    for i in intervals:
+        if min(i["gpus"], i["hours"], i["cents_per_gpu_hour"]) < 0:
+            raise ValueError("negative training usage")
+        total += i["gpus"] * i["hours"] * i["cents_per_gpu_hour"]
+    return round(total + storage_cents)
+```
+
+</details>
+
+## Step 6 — TODO 4: `cost_per_resolved`
+
+```text
+TODO 4: Compute cost per verified resolved SOC case.
+
+case_costs maps an attempt or cost-entry ID to integer cents, including failed
+and abandoned cases. resolved_cases is a list of verified resolved case IDs,
+possibly containing repeats. Return sum(case_costs.values()) divided by the
+number of distinct resolved cases. Return None if there are no resolved cases.
+```
+
+Edit `cost_per_resolved` in `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo4
+```
+
+**Expected output:** all tests in `Todo4` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Convert the resolved case list to a set, and handle an empty set before dividing.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def cost_per_resolved(case_costs, resolved_cases):
+    n = len(set(resolved_cases))
+    if n == 0:
+        return None
+    return sum(case_costs.values()) / n
+```
+
+</details>
+
+## Step 7 — TODO 5: `tenant_view`
+
+```text
+TODO 5: Serve a tenant only its own cost data.
+
+Raise PermissionError if authenticated_tenant is empty, if it differs from
+requested_tenant, or if it starts with "__" (reserved ledger categories).
+Otherwise return {"tenant": authenticated_tenant,
+"cents": allocation.get(authenticated_tenant, 0)} and nothing else.
+```
+
+Edit `tenant_view` in `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo5
+```
+
+**Expected output:** all tests in `Todo5` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 5</summary>
+
+Check identity before reading the allocation, and return only the requested tenant's fields.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 5</summary>
+
+```python
+def tenant_view(authenticated_tenant, requested_tenant, allocation):
+    if (not authenticated_tenant or authenticated_tenant != requested_tenant
+            or authenticated_tenant.startswith("__")):
+        raise PermissionError("tenant cannot read this allocation")
+    return {"tenant": authenticated_tenant, "cents": allocation.get(authenticated_tenant, 0)}
+```
+
+</details>
+
+Run all of your tests and the compiler check:
+
+```bash
+make test
+make lint
+```
+
+**Expected output:** 13 tests pass with `OK`, and `make lint` compiles the Python files without errors.
+
+## Step 8 — Optional: sample the RTX 3090
+
+```bash
+python3 gpu_sample.py --samples 5 --interval 1
+cat .state/gpu.json
+```
+
+Run this once while the GPU is idle, then again while another terminal runs a GPU workload you already have, such as a local inference server. The sampler takes five readings and writes `.state/gpu.json`.
+
+**Expected output (illustrative; values depend on your GPU and workload):**
+
+```text
+{"time": 1800000000.0, "uuid": "GPU-xxxxxxxx", "name": "NVIDIA GeForce RTX 3090", "utilization_pct": 45.0, "memory_mib": 8192.0, "power_w": 160.0}
+...
+{"elapsed_seconds": 4.2, "average_utilization_pct": 45.0, "illustrative_cost_usd": 0.0035}
+```
+
+The price of $3 per GPU-hour is an invented allocation rate, not the cost of owning an RTX 3090. The cost depends on elapsed allocated time, even if utilization is zero. If `nvidia-smi` is absent, the script prints `nvidia-smi not found; use the CPU simulation (make baseline REFERENCE=1).` and exits with status 1; this fallback was observed on the build machine.
+
+## Step 9 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: a retry consumes more GPU work
+=======================================
+unique events after one retry and one redelivery: 6
+owner     GPU cost
+--------  --------
+__idle__  $30.00  
+tenant-a  $60.00  
+tenant-b  $30.00  
+tenant-c  $30.00  
+total     $150.00 
+
+Drill B: billing from sampled traces
+====================================
+GPU usage events in full ledger: 5
+GPU usage events in sampled traces: 1
+owner     GPU cost
+--------  --------
+__idle__  $30.00  
+tenant-a  $120.00 
+total     $150.00 
+The whole active cost is charged to tenant-a, although other tenants used the GPU.
+
+Drill C: conflicting redelivery and an idle interval
+====================================================
+REJECT: conflicting usage event: run-a/1/1
+owner     GPU cost
+--------  --------
+__idle__  $150.00 
+total     $150.00
+```
+
+The retry is a second execution and receives a share of the fixed interval cost. Redelivering that same retry doesn't add another event. Billing from the sampled trace charges tenant A for all active GPU time.
+
+Answer these in your notes:
+
+1. What changed between the baseline and the drill, and which number shows it?
+2. Why does the sampled-trace allocation still add up to $150 even though it is wrong?
+3. How would you detect missing usage events in production before sending statements?
+
+## Step 10 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security: redact content and isolate tenant statements
+======================================================
+retained attributes: gen_ai.operation.name, gen_ai.request.model, gen_ai.usage.input_tokens
+canary remains: False
+ALLOW: {'tenant': 'tenant-a', 'cents': 7200}
+REJECT tenant-a -> tenant-b: tenant cannot read this allocation
+REJECT __idle__ -> __idle__: tenant cannot read this allocation
+original ledger: signature valid=True
+modified ledger: signature valid=False
+```
+
+The HMAC key in `scenarios.py` is a fixed demonstration value. Production systems use managed keys. To inspect the redaction change, run the following command, which compares the original synthetic attributes with the redacted ones:
+
+```bash
+python3 -c 'from scenarios import redact; a = {"gen_ai.operation.name": "chat", "gen_ai.input.messages": "CANARY-PII"}; print("before:", a); print("after:", redact(a))'
+```
+
+```text
+before: {'gen_ai.operation.name': 'chat', 'gen_ai.input.messages': 'CANARY-PII'}
+after: {'gen_ai.operation.name': 'chat'}
+```
+
+### Optional: enforce the boundary in kind
+
+```bash
+kubectl --context kind-hyperscale-labs apply -f k8s/isolation.yaml
+kubectl --context kind-hyperscale-labs auth can-i get configmap/cost-report -n lab94-tenant-a --as=system:serviceaccount:lab94-tenant-a:reader
+kubectl --context kind-hyperscale-labs auth can-i get configmap/cost-report -n lab94-tenant-b --as=system:serviceaccount:lab94-tenant-a:reader
+kubectl --context kind-hyperscale-labs auth can-i update configmap/cost-report -n lab94-tenant-a --as=system:serviceaccount:lab94-tenant-a:reader
+```
+
+**Expected output (illustrative):** the three authorization checks print `yes`, `no` and `no`, in that order. `kubectl auth can-i` exits with status 1 when the answer is no. These ConfigMaps contain only illustrative reports; they demonstrate RBAC and aren't a secure store for real cost data.
+
+Compare this with the Security & hardening section of [Lesson 94](/lessons/94-agent-finops-cost-latency-telemetry).
+
+## Step 11 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: ledger completeness, burn rate and reconciliation
+======================================================
+normal: completeness=99.998% burn=0.2x ok
+ledger outage: completeness=99.700% burn=30.0x PAGE
+bill=$155.00 allocated=$150.00 unattributed=$3.00 unexplained=$2.00
+unexplained share=1.29%
+ledger age=1200s stale=yes
+no resolved cases: undefined
+```
+
+The scenario uses the **example** 99.99% ledger-completeness SLO. Its synthetic counts represent one snapshot; production burn-rate alerts also require the long and short windows to agree. The unexplained reconciliation difference exceeds the example 1% threshold, and the ledger is older than 900 seconds.
+
+Optional cluster check: query the DCGM utilization metric collected by [Lab 0](/labs/00-env).
+
+```bash
+kubectl --context kind-hyperscale-labs get --raw '/api/v1/namespaces/monitoring/services/monitoring-kube-prometheus-prometheus:9090/proxy/api/v1/query?query=DCGM_FI_DEV_GPU_UTIL_RATIO' | python3 -m json.tool
+```
+
+**Expected output (illustrative):** a JSON response with `"status": "success"` and a `result` entry whose value is between 0 and 1. On the CPU-only kind cluster, the result may be empty. Older dcgm-exporter versions expose `DCGM_FI_DEV_GPU_UTIL` instead.
+
+Compare this with the SRE focus section of [Lesson 94](/lessons/94-agent-finops-cost-latency-telemetry).
+
+## Step 12 — Clean up
+
+```bash
+kubectl --context kind-hyperscale-labs delete -f k8s/isolation.yaml --ignore-not-found
+make clean
+```
+
+Skip the `kubectl` command if you didn't apply the optional manifests. **Expected result:** the two lab namespaces and their objects are deleted, and local cache and GPU sample files are removed. Your edits to `exercises.py` stay in place.
+
+## Checklist
+
+<Checklist lab="lesson-94" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Deduplicate redelivered usage events"}, {"id": "3", "label": "TODO 2: Allocate one GPU interval across tenants"}, {"id": "4", "label": "TODO 3: Compute the cost of a training run"}, {"id": "5", "label": "TODO 4: Compute cost per verified resolved SOC case"}, {"id": "6", "label": "TODO 5: Serve a tenant only its own cost data"}, {"id": "7", "label": "Ran the failure drill and explained what happened"}, {"id": "8", "label": "Completed the security-hardening step"}, {"id": "9", "label": "Recorded the SRE/SLI check"}, {"id": "10", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why did reconciling to the total bill not catch the sampled-trace error?</summary>
+
+The full $150 was still allocated, including idle capacity. Only the distribution among tenants was wrong. Check completeness and attribution against an unsampled ledger as well as comparing totals.
+
+</details>
+
+<details>
+<summary>2. What does this simulation not reproduce?</summary>
+
+It doesn't run Temporal, vLLM, SGLang, MCP gateways or OpenTelemetry Collectors, and it doesn't reproduce contention between tenants in a real continuous batch or multi-GPU communication.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 94](/lessons/94-agent-finops-cost-latency-telemetry)
+- [Learn 94](/learn/94-agent-finops-cost-latency-telemetry)
+- [All lesson labs](/labs/lessons)
