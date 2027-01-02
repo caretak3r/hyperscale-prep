@@ -1,0 +1,710 @@
+# Lesson 95 — HITL-to-autonomy graduation, kill switches & blast-radius control for enterprise agent platforms
+
+> **Study aids:** watch the narrated walkthrough and take the quiz on [Learn 95](/learn/95-agent-autonomy-graduation-kill-switches).
+
+*Track: AI/ML platform (advanced — evidence-backed autonomy promotion, bound approvals, tamper-evident audit trails, fleet-wide kill switches and runaway circuit breakers)*  
+*Fueled by [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) (Section 4: Inference engines, scheduling and continuous batching; Section 5: Distributed inference). Because continuous batching shares inference servers across tenants, stop new actions at the tool gateway first, then cancel only the affected inference and workflows. This lesson uses the signed bundles from [L93](/lessons/93-model-agent-registry-mlflow-regional-release-gates) and the usage telemetry from [L94](/lessons/94-agent-finops-cost-latency-telemetry).*
+
+---
+
+## What interviewers are really probing
+
+When a Staff/Principal AI platform interviewer asks *"Your SOC agent closes alerts and isolates hosts for 2,000 tenants across 100+ clusters. Analysts are tired of approving every action. How do you safely let it act on its own, and how do you stop it everywhere within a second when it goes wrong?"*, they are testing four architectural instincts:
+
+- **Granting autonomy per action, not per agent:** Closing a duplicate low-severity alert and isolating a production server have different consequences. Promotion is scoped to a tenant, an action class and a signed release bundle, and it expires or reverses when the evidence changes ([L31](/lessons/31-evaluation-release-gating-canary-weights), [L93](/lessons/93-model-agent-registry-mlflow-regional-release-gates)).
+- **Enforcing decisions outside the model:** A system prompt that says "stop" is a request to an untrusted component. The MCP gateway, inference gateway and tool service enforce policy using authenticated identity ([L52](/lessons/52-mcp-a2a-gateways-fleet-scale), [L58](/lessons/58-agent-identity-delegated-authorization)).
+- **Bounding the damage before and after a stop:** Short-lived credentials, per-run limits and compartmentalized cells limit what an agent can do during the window in which a kill switch is still propagating. Already completed external actions need reconciliation or compensation ([L34](/lessons/34-agent-tool-sandboxing-egress-policy), [L54](/lessons/54-sandboxed-agent-execution-scale)).
+- **Producing evidence that survives a compromised agent:** Only trusted enforcement points write the audit trail. External signed checkpoints make edits, deletions and truncation detectable, and the trail stores enough context to reconstruct which policy allowed each action.
+
+---
+
+## Core diagram
+
+![Agent autonomy graduation from reviewed evidence through policy enforcement, kill switches and an independently anchored audit trail](/agent-autonomy-graduation-kill-switches.png)
+
+*How to read the diagram (top to bottom):* **Evidence and policy** (Stage 1) promotes a specific action class of a signed release from human approval to bounded autonomy. **Control distribution** (Stage 2) pushes signed kill-switch snapshots and heartbeats to every enforcement point. **Enforcement** (Stage 3) checks identity, kill switches, approvals and run limits before any side effect. **Audit and recovery** (Stage 4) records intent and outcome, anchors checkpoints in a separate security account, and feeds sampled reviews back into the policy.
+
+```mermaid
+flowchart TB
+    subgraph Evidence["1. Evidence and policy"]
+        direction LR
+        REG["Signed release bundle<br/>Weights, prompts and tools"]
+        EV["Review evidence<br/>Segments and critical errors"]
+        GRAD["Graduation controller<br/>Promote or demote"]
+        REG --> GRAD
+        EV --> GRAD
+    end
+    subgraph Control["2. Control distribution"]
+        direction LR
+        OP["Incident responders<br/>Global, tenant, tool stops"]
+        BR["Runaway circuit breakers<br/>Steps, tokens, spend, loops"]
+        DIST["Signed control snapshots<br/>Epochs and heartbeats"]
+        OP --> DIST
+        BR --> DIST
+    end
+    subgraph Enforce["3. Enforcement"]
+        direction LR
+        WF["Temporal workflows<br/>Agent workers"]
+        INF["Inference gateway<br/>vLLM and SGLang"]
+        MCP["MCP gateway<br/>Check before every action"]
+        TOOL["Tool services<br/>Idempotency and fencing"]
+        WF --> INF
+        WF --> MCP
+        MCP --> TOOL
+    end
+    subgraph Audit["4. Audit and recovery"]
+        direction LR
+        LOG["Regional audit chains<br/>Intent, decision, result"]
+        CP["Signed checkpoints<br/>Separate locked storage"]
+        REC["Reconciliation and review<br/>Sampled audits, compensation"]
+        LOG --> CP
+        LOG --> REC
+    end
+    GRAD -->|"Autonomy policy"| MCP
+    DIST -->|"Push and watch"| INF
+    DIST -->|"Push and watch"| MCP
+    DIST -->|"Fencing epoch"| TOOL
+    INF --> LOG
+    MCP --> LOG
+    TOOL --> LOG
+```
+
+---
+
+## Idiosyncrasies / operator depth
+
+### 1. Graduate one action class at a time
+
+Use a small set of modes for each **tenant × action class × release bundle**:
+
+| Mode | Behavior | Typical entry or exit |
+|---|---|---|
+| **Shadow** | Agent proposes an action; the gateway records it and executes nothing | New agent, new tool or high-risk action |
+| **Human approval** | A human approves each proposed action before execution | Default for writes and all irreversible actions |
+| **Autonomy canary** | A small, bounded share executes automatically; independent reviewers sample results | Evidence passes offline and supervised gates |
+| **Bounded autonomy** | Gateway executes automatically within per-action and tenant limits | Canary remains healthy; sampled review continues |
+| **Disabled** | No execution of that scope | Kill switch, serious incident or missing policy |
+
+Keep each mode decision in the trusted policy service. An agent's self-reported confidence is not an authorization signal. Anthropic's [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) recommends testing agents extensively in sandboxes, adding guardrails, and including stopping conditions such as a maximum number of iterations.
+
+**Illustrative promotion policy:** require at least **300** distinct reviewed cases, no critical errors, a reversible action, and an upper bound of at most **2%** on the error rate. Use the upper end of the two-sided 95% Wilson score interval:
+
+```text
+p = errors / n
+upper = (p + z²/(2n) + z × sqrt(p(1-p)/n + z²/(4n²))) / (1 + z²/n),   z = 1.96
+```
+
+Zero errors in 20 cases still gives an upper bound of about **16.11%**. One error in 300 cases gives about **1.86%**, while three errors in 300 gives about **2.90%**. Zero observed errors therefore doesn't mean zero risk.
+
+Count **distinct cases**, not retries or repeated model calls. Correlated cases from one alert storm are weaker evidence than independent cases. Evaluate each important segment separately, such as tenant tier, language and tool, because an aggregate can hide a bad segment ([L32](/lessons/32-offline-online-eval-consistency-llm-judge), [L92](/lessons/92-rlvr-verifiers-reward-hacking-benchmark-overfitting)). Don't promote repeatedly each time a new batch looks good without accounting for repeated looks at the data; use predefined evaluation windows and a held-out set.
+
+### 2. Human approval data is biased, and approval must bind one action
+
+- **Automation bias:** reviewers who approve nearly everything may be rubber-stamping. Measure review quality with seeded, harmless evaluation cases, and continue randomized audits after graduation.
+- **Selection bias:** after graduation, humans see only escalated cases. If you then estimate autonomous accuracy from escalated cases alone, the estimate is about the hardest cases. Keep a random sample of autonomous actions for independent review.
+- **Approval binding:** the approval covers a digest of the tenant, tool name, tool version, resource, arguments, release bundle, policy version and action ID. Add an expiry and consume the approval once. If any bound field changes, request a new approval. Show the reviewer the normalized action the gateway will execute, not only the model's summary of it.
+- **Timeouts:** an expired or rejected approval denies the write. Never turn an approval timeout into automatic execution.
+- **Separation of duties:** the agent can't approve its own actions. Require two distinct authorized people for irreversible, high-impact actions.
+
+Bind autonomy to the **immutable release digest**: weights, adapters, prompt, tool schemas and policy. A model upgrade, a changed tool description or a different decoding configuration that affects tool calls returns the affected action classes to approval or a canary ([L33](/lessons/33-prompt-tool-catalog-versioning-serving-config), [L87](/lessons/87-inference-correctness-batch-invariance-sdc)). Demotion should be automatic and fast; restoration after a serious incident requires a new review.
+
+### 3. A sub-second kill switch is a distribution problem
+
+Put enforcement in local memory at every gateway so a tool call doesn't need a cross-region round trip. A control service commits each change durably, then pushes signed snapshots over long-lived authenticated connections to regional fan-out services and gateways.
+
+**Illustrative latency budget:** 100 ms to commit and authenticate the stop, 150 ms for regional fan-out, 150 ms to update gateway memory, and 100 ms to cancel in-flight inference, totaling **500 ms**. This is a design target to measure, not a guarantee provided by Kubernetes or any message bus.
+
+- **Ordered snapshots:** include a monotonically increasing epoch, the complete set of active stops, an issue time and a signature. Reject older epochs. GitOps restores, regional failover and delayed messages must not resurrect an older, more permissive state ([L36](/lessons/36-multi-region-dr-failover-inference)).
+- **Reconnects:** on reconnect, fetch a full snapshot before resuming delta updates. Kubernetes watches similarly return HTTP 410 Gone when the requested version is too old, and the client must relist.
+- **Leases:** gateways renew a short freshness lease through heartbeats. If a gateway hasn't received a fresh authenticated heartbeat within, for example, **500 ms**, it denies side-effecting actions. Use a local monotonic clock for elapsed time measured from receipt, and account for clock differences if you also check absolute timestamps.
+- **Scope precedence:** any matching deny wins. A global stop applies everywhere; a tenant stop applies to that tenant's agents across tools; a tool stop applies to that tool across tenants. No narrower allow rule overrides a broader stop.
+- **Asymmetric recovery:** one authorized on-call responder can engage a stop. Clearing it requires two authorized people, an incident reference and a staged re-enable. Persist stops across restarts; a newly started gateway denies writes until it has a fresh snapshot.
+
+Kubernetes watches and ConfigMaps are useful for lower-urgency configuration, but mounted ConfigMap volumes update with a delay, and environment variables don't change in a running container. Don't depend on mounted files for a sub-second stop. Likewise, admission control affects new API requests; changing an admission policy doesn't terminate existing pods.
+
+**Leases bound stale behavior, but they also make the control plane a dependency.** Replicate the control service and deliver heartbeats through more than one regional path. During an outage, allow only explicitly classified, low-risk reads if your policy permits them. Keep the administrative path for engaging a kill switch separate from the agent fleet, so a runaway agent consuming all inference or workflow capacity can't prevent an operator from stopping it.
+
+### 4. Stopping new work doesn't undo in-flight work
+
+1. **Engage the most specific sufficient scope**, or the global scope if the blast radius is unknown. Record who engaged it and why.
+2. **Block new side effects** at MCP gateways and downstream tool services. Check again immediately before dispatch, including after a human approval and before every retry.
+3. **Cancel generation** for affected agents. Close streaming connections and have the inference gateway discard queued requests. Don't restart an entire shared GPU pool to stop one tenant.
+4. **Cancel workflows and pause schedules.** Temporal cancellation is cooperative and can run cleanup. Termination closes the workflow immediately without cleanup. An activity receives cancellation when it heartbeats; an activity that doesn't heartbeat won't receive it.
+5. **Revoke credentials** or add the agent identity to a deny list. Already issued cloud session credentials can remain valid until expiry unless the service rejects them; use short lifetimes and deny policies.
+6. **Reconcile external effects.** A tool may have committed a change just before the stop. Look up each action ID at the downstream system and compensate only through an authorized workflow ([L35](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks)).
+
+There is a race between the gateway's last check and the external side effect. Close it as far as possible by having the tool service itself check a **fencing epoch**: after the tool accepts a newer stop epoch, it rejects requests authorized under an older one. If a third-party tool can't check epochs, shorten credentials, limit permissions and treat that integration as having a larger residual blast radius.
+
+A kill switch and a soft demotion solve different problems. If quality degrades but the agent isn't attacking the system, demote it to human approval. If an attacker controls the agent or the approval path may be bypassed, disable the scope entirely.
+
+### 5. Circuit breakers limit runaway agents between human responses
+
+Enforce limits in the gateway or a shared quota service, because an agent can ignore limits in its own prompt:
+
+- **Per run:** maximum steps, tokens, tool calls, spend, wall-clock time and delegation depth. Charge child agents to the root run so spawning agents doesn't reset the budget ([L60](/lessons/60-workflow-builders-multi-agent-orchestration), [L94](/lessons/94-agent-finops-cost-latency-telemetry)).
+- **Per tenant and per tool:** concurrent actions, mutations per minute and distinct resources changed per hour. Use atomic reservations before dispatch so parallel calls can't all pass a check against the same remaining quota.
+- **Loops:** detect repeated identical actions with no state change. Exclude legitimate polling only through an explicit tool policy.
+- **Dependency failures:** open a tool-specific breaker when the tool's error rate rises. Allow a small number of half-open probes after a cooldown. Runaway-safety breakers and dependency breakers should differ in recovery: a dependency breaker can close automatically, while a breaker tripped by a critical safety violation stays latched until review.
+- **Retry amplification:** don't retry a denied action, and don't retry a write unless the downstream service supports an idempotency key. Give each logical action a stable key that stays the same across retries.
+
+When a tenant-wide breaker trips, route unfinished high-severity cases to a human queue. Cap that fallback queue too, and prioritize cases so one tenant's incident doesn't overwhelm every analyst ([L88](/lessons/88-multi-tenant-inference-fairness-flow-control-load-shedding)).
+
+### 6. Hash chains detect edits only when anchored
+
+For each regional audit partition, a single ordered writer appends:
+
+```text
+hash_i = SHA-256(canonical({seq: i, prev: hash_(i-1), event: event_i}))
+```
+
+Use a deterministic encoding, such as the JSON Canonicalization Scheme in RFC 8785, if independent implementations must verify the same bytes. The lab uses Python's sorted, compact JSON with integer and string fields, which is sufficient for that lab but is not a general RFC 8785 implementation. Include a schema version and key identifier in production records.
+
+A plain hash chain is **tamper-evident only against someone who can't rewrite the whole chain**. Anyone with write access can edit an event and recompute every subsequent hash, or delete the tail and leave a valid prefix. Periodically sign a checkpoint containing the partition, sequence number and head hash with a key the audit writer can't use arbitrarily, and write it to a separate account's locked storage. Have independent verifiers compare checkpoints and alert when checkpoints stop arriving.
+
+If two leaders write the same partition during failover, the chain forks. Enforce a unique key on **(partition, seq)** and require the writer's fencing token. Partition by region and tenant group to increase throughput; don't create one global chain for the whole fleet.
+
+Write a durable **intent** record before a side effect and a **result** record afterward. If the audit store can't accept the intent, deny the write. A crash between the two records leaves an **unknown** outcome, which reconciliation resolves; it doesn't prove the action failed. Don't block the emergency stop itself on a slow audit archive: persist the stop durably in the control service, distribute it, and append its audit event through a durable outbox.
+
+Keep prompts, credentials and raw sensitive arguments out of the audit chain. Store allowlisted metadata and, where correlation is needed, a keyed HMAC of sensitive content. If an investigation needs the original content, store it separately with restricted access and its own retention, so deleting personal data doesn't require rewriting the chain ([L53](/lessons/53-agent-memory-context-infrastructure)). Hash-chained records still don't prove that an event is truthful; they protect the records that trusted writers actually submitted.
+
+---
+## Concrete commands & config
+
+### 1. Define a signed autonomy policy
+
+The following YAML is an **illustrative schema for your own policy service**, not a built-in Kubernetes resource. Store the approved policy as an immutable artifact and distribute only verified versions. All limits are examples.
+
+```yaml
+schema: agent-autonomy/v1
+tenant: tenant-a
+release_bundle: "registry.internal/agents/soc-agent@sha256:REPLACE_WITH_RELEASE_DIGEST"
+action_class: close-duplicate-alert
+tool: close_case
+risk: reversible
+mode: canary
+canary_percent: 5
+review_sample_percent: 10
+expires_at: "2027-01-09T00:00:00Z"
+promotion:
+  minimum_distinct_cases: 300
+  maximum_wilson_upper: 0.02
+  maximum_critical_errors: 0
+approval:
+  expires_after_seconds: 600
+  single_use: true
+  timeout_decision: deny
+limits:
+  max_steps_per_root_run: 10
+  max_tokens_per_root_run: 4000
+  repeated_identical_actions: 3
+  max_mutations_per_tenant_per_minute: 20
+kill_control:
+  heartbeat_interval_ms: 100
+  maximum_age_ms: 500
+  stale_write_decision: deny
+on_critical_error: approval
+```
+
+
+**Note:** your release pipeline publishes the same policy as an OCI artifact. The example below assumes that artifact contains an equivalent `policy.json`.
+
+```bash
+set -euo pipefail
+REF="registry.internal/agents/soc-agent@sha256:REPLACE_WITH_RELEASE_DIGEST"
+POLICY_REF="registry.internal/agent-policies/tenant-a@sha256:REPLACE_WITH_POLICY_DIGEST"
+
+cosign verify "$REF" --key release.pub --insecure-ignore-tlog=true
+cosign verify "$POLICY_REF" --key policy.pub --insecure-ignore-tlog=true
+
+oras pull "$POLICY_REF" --output /tmp/agent-policy
+jq -e --arg ref "$REF" '.release_bundle == $ref' /tmp/agent-policy/policy.json
+```
+
+These verification commands use pinned keys with a private registry, as in [L93](/lessons/93-model-agent-registry-mlflow-regional-release-gates). If your deployment uses Sigstore's transparency log, keep transparency-log verification enabled. The gateway must also check that the policy's tenant and expiry match the request.
+
+### 2. Enforce the decision at the gateway
+
+The referenced services below are interfaces of your own platform; the lab implements a smaller version of the decision logic.
+
+```python
+def dispatch(caller, proposed, action_id):
+    tenant = caller.authenticated_tenant()  # mTLS or verified workload identity
+    action = normalize_and_authorize(tenant, proposed)
+
+    # If the intent can't be recorded, the side effect must not run.
+    audit.write_intent(action_id=action_id, tenant=tenant, action=action.redacted())
+
+    quota = limits.reserve(tenant=tenant, root_run=caller.root_run, action=action)
+    try:
+        # Check as late as possible, including on retries and after approval.
+        decision = policy.evaluate(
+            tenant=tenant,
+            action=action,
+            control=control_cache.snapshot(),
+        )
+        if not decision.allowed:
+            audit.write_result(action_id, status="denied", reason=decision.reason)
+            limits.release(quota)
+            return decision
+
+        result = tools.call(
+            action,
+            idempotency_key=action_id,
+            control_epoch=decision.control_epoch,
+            credentials=broker.issue_short_lived(tenant=tenant, action=action),
+        )
+    except TimeoutError:
+        # The external tool may have committed. Keep the reservation until reconciled.
+        audit.write_result(action_id, status="unknown")
+        raise
+
+    audit.write_result(action_id, status="completed")
+    limits.settle(quota, result)
+    return result
+```
+
+A reconciliation job finds intents without results after other failures. Consume a single-use approval atomically before dispatch so concurrent retries can't redeem it for different actions.
+
+### 3. Inspect and stop a running workflow
+
+Engage the gateway kill switch **before** cancelling workflows; otherwise a retry or a new workflow can start more work.
+
+```bash
+# Example endpoint for your own authenticated control API.
+curl --fail-with-body -sS -X POST "https://agent-control.internal/v1/kills" \
+  -H "Authorization: Bearer $RESPONDER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"scope":"tenant","value":"tenant-a","reason":"INC-1234 unexpected host isolation"}'
+
+temporal workflow describe --namespace soc-agents --workflow-id "case-tenant-a-001"
+temporal workflow list --namespace soc-agents --query 'ExecutionStatus = "Running"'
+
+temporal workflow cancel --namespace soc-agents \
+  --workflow-id "case-tenant-a-001" --reason "INC-1234 containment"
+```
+
+If the workflow can't process cancellation, terminate it instead. Termination runs no cleanup.
+
+```bash
+temporal workflow terminate --namespace soc-agents \
+  --workflow-id "case-tenant-a-001" --reason "INC-1234 worker unresponsive"
+```
+
+Confirm the stop by checking acknowledgments from every expected gateway replica, then use a dry-run synthetic action for each affected scope to confirm it is denied.
+
+### 4. Verify the audit chain in the lab
+
+From the root of this repository:
+
+```bash
+cd labs/lessons/95-agent-autonomy-graduation-kill-switches
+make security REFERENCE=1
+```
+
+This compares an original chain, an edited chain, a fully recomputed chain and a truncated chain against an independent checkpoint. In production, run the equivalent verifier as a separate service and export the age of the last successful verification.
+
+### 5. Admit only hardened agent deployments
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: agent-enforced-egress
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        object.spec.containers.all(c,
+          c.image.matches('@sha256:[a-f0-9]{64}$')) &&
+        (!has(object.spec.initContainers) ||
+         object.spec.initContainers.all(c,
+           c.image.matches('@sha256:[a-f0-9]{64}$')))
+      message: "Agent and init container images must be pinned by digest."
+    - expression: >-
+        (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+        (!has(object.spec.hostPID) || !object.spec.hostPID) &&
+        (!has(object.spec.hostIPC) || !object.spec.hostIPC)
+      message: "Agent pods cannot use host namespaces."
+    - expression: >-
+        has(object.spec.automountServiceAccountToken) &&
+        object.spec.automountServiceAccountToken == false
+      message: "Agent pods must disable automatic service account token mounting."
+    - expression: >-
+        object.spec.containers.all(c,
+          (!has(c.args) || c.args.all(a, !a.startsWith('--trust-remote-code'))) &&
+          (!has(c.command) || c.command.all(a, !a.startsWith('--trust-remote-code'))))
+      message: "Remote model code is not allowed."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: agent-enforced-egress
+spec:
+  policyName: agent-enforced-egress
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        agent-platform.example.com/enforce: "true"
+```
+
+Protect the namespace label with a separate admission rule so tenants can't remove it. Add equivalent checks for ephemeral containers. Application code and admission checks must also cover environment variables and configuration files that enable remote code. A digest pin alone doesn't prove who built the image, so combine this policy with signature verification by Kyverno or another admission controller.
+
+---
+
+## Failures & fixes
+
+| Failure Mode | Symptom / Telemetry | Root Cause | Concrete Fix |
+|---|---|---|---|
+| **Premature graduation** | Autonomous errors rise shortly after promotion | Small sample, correlated cases or aggregate metrics hid a weak segment | Require minimum distinct cases and confidence bounds per segment; start with a canary |
+| **Rubber-stamp approvals** | Nearly every proposal is approved within seconds | Reviewers see only the agent's summary or face too many requests | Show normalized actions, seed harmless review checks and reduce low-value approval requests |
+| **Approval reused** | Executed resource or arguments differ from what the human saw | Approval stored as a generic Boolean | Bind approval to the full action digest, expire it and consume it once |
+| **New model inherits autonomy** | Errors increase after a weight, prompt or tool update | Policy refers to a mutable model name | Bind policy to the signed bundle digest and reset changed action classes to approval |
+| **One replica misses a stop** | Most gateways deny actions while one continues executing | Lost watch event or disconnected replica | Persistent pushed snapshots, full resync on reconnect and fail-closed freshness leases |
+| **Stop disappears after failover** | Kill switch clears during regional recovery | Replica restores an older policy snapshot | Persist stops, use monotonic epochs and refuse older snapshots |
+| **Agent resumes through a retry** | Side effects continue after workflow cancellation | Worker retried a queued action or didn't heartbeat | Check kill state before every dispatch and retry; cancel workflows after blocking gateways |
+| **Duplicate external action** | Two host changes or two customer messages for one case | Timeout treated as failure and retried with a new key | Use a stable idempotency key and reconcile unknown outcomes |
+| **Runaway child agents** | Token or tool usage grows while each run appears within limits | Each child receives a fresh budget | Charge the whole delegation tree to the root run and tenant |
+| **Audit tail deleted** | Remaining chain verifies but recent events are missing | No independent checkpoint | Compare against signed checkpoints stored in a separate account |
+| **Audit chain forks** | Two records have the same sequence number | Two writers during leader failover | Unique partition and sequence constraint plus writer fencing |
+| **Control-plane outage stops fleet** | Many gateways report stale control state | Heartbeat distribution failed | Restore redundant control paths; keep writes denied and scale the human fallback queue |
+
+---
+## Security & hardening
+
+**The authority to promote an agent and the authority to stop it are higher privileges than the agent's own tool permissions.** A compromised agent must not be able to promote itself, clear a kill switch, rewrite its audit trail or replace the model that earned its autonomy. Apply the deployment, weight and supply-chain controls from [L11](/lessons/11-cluster-security-pss-admission-rbac), [L12](/lessons/12-node-container-hardening-supply-chain), [L13](/lessons/13-ml-weights-checkpoint-hardening), [L14](/lessons/14-ml-inference-training-deploy-hardening) and [L27](/lessons/27-gpu-supply-chain-weight-registry-hydrate).
+
+### Threat table
+
+| Surface | Attack / Failure Vector | Concrete Control |
+|---|---|---|
+| **Promotion evidence** | Poisoned feedback or duplicate cases make an agent appear safe | Trusted review records, distinct cases, held-out evaluations and signed evidence attestations |
+| **Human approvals** | Prompt injection changes the action after approval or misleads the reviewer | Display normalized actions; bind single-use approvals to exact arguments and release digest |
+| **Kill-switch control** | Agent disables enforcement or an attacker triggers denial of service | Separate control identities, phishing-resistant MFA, one-person stop and two-person resume |
+| **Audit trail** | Insider or compromised writer edits, deletes or truncates events | Append-only writer permissions, separate checkpoint signing key and locked external storage |
+| **Tool credentials** | Agent uses a credential to bypass the enforcing gateway | Credentials held by the broker or gateway; short-lived, tenant- and action-scoped tokens |
+| **Models, checkpoints and images** | Substituted artifact retains privileges granted to a trusted release | Private registries, signed digests, provenance, encrypted private buckets and admission enforcement |
+
+### Approvals, identity and control separation
+
+- Give each agent workload its own SPIFFE identity or equivalent workload identity. Derive tenant and delegation from that identity and from server-side records, never from a tool argument generated by the model ([L48](/lessons/48-workload-identity-secrets-pki-fleet-scale), [L58](/lessons/58-agent-identity-delegated-authorization)).
+- Separate four roles: **agents** propose actions; **reviewers** approve individual actions for their tenant; **release owners** approve autonomy policies; **incident responders** engage kill switches. Agents have none of the other roles. Require a second person to clear a stop or promote a high-impact action class.
+- Treat retrieved documents, tool results and messages from other agents as untrusted input. An agent with access to private data, exposure to untrusted instructions and a way to communicate externally can be induced to exfiltrate data. Remove one of those capabilities where possible, and require approval when a run that has read untrusted content requests a sensitive write.
+- Limit tenant administrators to stopping their own tenant. A tenant-scoped stop must still be harmless to other tenants. Rate-limit and audit every administrative request, and alert on unexpected global stops.
+- Protect the signing keys for control snapshots in KMS or an HSM. Gateways verify the signature, audience and epoch before applying a snapshot. Rotate keys through a separately distributed trust bundle, and retain verification keys for historical audit records without continuing to accept retired keys for new commands.
+
+### Deployments, images, weights and storage
+
+- **Container images and registries:** mirror approved agent, sandbox, inference, gateway and audit-writer images into a private registry with immutable tags. Scan images and retain SBOMs. Sign images with Cosign, attach SLSA and in-toto provenance, and deploy by digest. Admission verifies the expected signer and builder; a valid signature from an unrelated team is insufficient.
+- **Model weights and adapters:** sign base weights, LoRA adapters and tokenizer files with OpenSSF model signing or Cosign, and bind their digests into the same release bundle as prompts and tool schemas. Serve safetensors, disable remote model code, and load only read-only mounts after verifying the digest. Dynamically loading an adapter must pass the same verification and must invalidate or re-evaluate the agent's autonomy grant ([L74](/lessons/74-multi-lora-adapter-serving-platform)).
+- **Checkpoints:** encrypt training and agent-state checkpoints with customer-managed keys. Checkpoints can contain optimizer state, training data or sensitive conversation history. Restore only authenticated checkpoints, and record the restore in the audit trail. Restoring an agent checkpoint must not restore its old autonomy mode or revive consumed approvals; reload current policy and kill state first.
+- **Bucket IAM:** keep model, checkpoint and audit buckets separate and private, with public access blocked, versioning, TLS required and access logging. Training identities write only their checkpoint prefix. Serving identities read only approved models for their region and cannot overwrite weights. Restrict access to approved VPC endpoints where the cloud supports it.
+- **Audit storage:** give the audit writer permission only to append new objects or records. Store checkpoints in a separate security account using S3 Object Lock or an equivalent retention control. Object Lock requires versioning and protects specific object versions; a delete marker can still hide a retained version from ordinary reads, so monitor delete markers and read by recorded version ID. Restrict bypass and retention-administration permissions.
+- **Deployments:** use reviewed GitOps changes for gateways, inference servers and agents. Roll out enforcement changes as canaries only when the canary remains at least as restrictive; an emergency stop goes to all replicas at once. Run non-root, with a read-only root filesystem, dropped capabilities, RuntimeDefault seccomp and no host namespaces. Use gVisor or Kata for untrusted code execution, and separate GPU pools or use hardware isolation for mutually untrusted tenants ([L25](/lessons/25-multi-tenant-gpu-isolation-quota)).
+- **Secrets:** issue short-lived tool credentials through a broker after authorization. Don't put long-lived tool tokens, registry write credentials or checkpoint signing keys in agent pods, prompts or memory. Mount only the secrets each workload needs, rotate them and audit reads. Revoking a token at the broker doesn't by itself invalidate a credential already accepted by a downstream service; enforce revocation or expiry there too.
+- **Network isolation:** default-deny ingress and egress. Agents reach inference and tools only through enforcing gateways. Block direct access to model buckets from agent workers, block internet egress from sandboxes, and keep the control service and audit store reachable only from authorized platform components ([L09](/lessons/09-networkpolicy-multi-nic-sflow)). 
+- **Admission and RBAC:** enforce Pod Security restricted and fail-closed admission. Don't give tenant users permission to edit namespaces, admission policies, gateway deployments or control-plane ConfigMaps. Restrict `pods/exec`, `pods/attach`, ephemeral containers and Secret reads, which can otherwise bypass normal deployment controls.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-to-gateways
+  namespace: agent-serve
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-worker
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-control
+          podSelector:
+            matchLabels:
+              role: enforcing-gateway
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kill-switch-reader
+  namespace: agent-control
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["kill-switches"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kill-switch-reader
+  namespace: agent-control
+subjects:
+  - kind: ServiceAccount
+    name: enforcing-gateway
+    namespace: agent-control
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kill-switch-reader
+```
+
+NetworkPolicy requires a CNI that enforces it, and additional policies are additive. Name-restricted `get` permissions don't provide a low-latency watch; use this RBAC example only for a fallback read or the lab, and distribute production stops through the signed streaming service. DNS resolution for approved hostnames doesn't prevent misuse of an allowed gateway, so the gateway still authorizes every request.
+
+---
+## SRE focus: SLIs, SLOs & SLAs
+
+An agent platform can return successful inference responses while a kill switch fails to reach one gateway, or while actions execute without an audit record. Monitor **stop propagation, enforcement correctness, audit completeness and policy quality** separately from inference latency. Cross-reference [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), and the [SRE Hub](/sre-slis-slos-slas).
+
+*(Metrics prefixed `agentctl_` are **custom** telemetry emitted by the control service, enforcing gateways, audit writer and review controller. Define them in your own platform. `vllm:*` metrics come from vLLM. Keep tenant IDs, case IDs, action IDs and tool arguments out of Prometheus labels; put those in the audit trail.)*
+
+```promql
+# 1. Kill-switch propagation: share of replica acknowledgments within 500 ms
+sum by (region) (
+  rate(agentctl_kill_propagation_seconds_bucket{le="0.5"}[15m])
+)
+/
+sum by (region) (
+  rate(agentctl_kill_propagation_seconds_count[15m])
+)
+
+# 2. Synthetic stop probes: share that were denied and completed within the deadline
+sum by (region) (rate(agentctl_stop_probes_total{result="success"}[15m]))
+/
+sum by (region) (rate(agentctl_stop_probes_total[15m]))
+
+# 3. Missing acknowledgments: expected replicas minus replicas on the current epoch
+max by (region) (agentctl_expected_replicas)
+-
+max by (region) (agentctl_converged_replicas)
+
+# 4. Freshness of control state at each gateway
+max by (region, instance) (agentctl_control_state_age_seconds)
+
+# 5. Audit completeness: reconciled actions with a durable intent and a known result
+sum by (region) (rate(agentctl_reconciled_actions_total{audit="complete"}[30m]))
+/
+sum by (region) (rate(agentctl_reconciled_actions_total[30m]))
+
+# 6. Audit checkpoint freshness and integrity failures
+time() - max by (region) (agentctl_audit_last_verified_checkpoint_timestamp_seconds)
+sum by (region) (increase(agentctl_audit_verification_failures_total[5m]))
+
+# 7. Sampled autonomous actions confirmed harmful
+sum by (region) (increase(agentctl_reviewed_actions_total{mode="auto",result="harmful"}[24h]))
+/
+sum by (region) (increase(agentctl_reviewed_actions_total{mode="auto"}[24h]))
+
+# 8. Enforcement overhead p95, excluding human waiting time
+histogram_quantile(
+  0.95,
+  sum by (le, region) (rate(agentctl_decision_seconds_bucket[15m]))
+)
+
+# 9. Human approval queue: age of the oldest pending request
+max by (region) (agentctl_approval_oldest_pending_seconds)
+
+# 10. Circuit-breaker trips and remaining inference work
+sum by (region, reason) (increase(agentctl_breaker_trips_total[15m]))
+sum by (region) (vllm:num_requests_running{namespace="agent-serve"})
+sum by (region) (vllm:num_requests_waiting{namespace="agent-serve"})
+```
+
+**How to measure:** run frequent synthetic stops against a dedicated synthetic tenant and tool, using dry-run actions that cannot change customer data. Start timing at the control service's durable commit and stop when each replica rejects a new action. Use monotonic clocks within one process; compare cross-host timestamps only with synchronized clocks, or measure the whole probe from a single observer. A histogram of received acknowledgments alone hides replicas that never acknowledged, so count missing acknowledgments as failed probes after the deadline and compare expected replicas with the authenticated replica inventory.
+
+Reconcile audit records against downstream tool records and the unsampled usage ledger from [L94](/lessons/94-agent-finops-cost-latency-telemetry). Export region-level expected and converged counts from one leader, or deduplicate them, as the max queries above do. When traffic is zero, suppress ratio alerts and rely on synthetic probes. vLLM request counts help diagnose whether inference stopped consuming capacity, but other tenants share those engines, so a nonzero count after a tenant stop doesn't necessarily mean the stop failed.
+
+### Example SLO targets vs customer-facing SLAs
+
+*(All numbers below are **illustrative examples** — calibrate to regional architecture, action risk, and customer contracts.)*
+
+| Metric / Signal | Internal Engineering SLO *(example)* | Customer-Facing Contractual SLA *(example)* | Why they differ |
+|---|---|---|---|
+| **Kill-switch propagation** | **99.9%** of replica probes deny affected actions within **500 ms** over 28d | Customer-initiated suspension acknowledged within **1 min**, if contracted | Internal probes cover every replica; the contract needs a customer-observable measurement |
+| **Audit completeness** | **99.99%** of executed actions have durable intent and reconciled result | Audit export available for the contracted retention period | Some downstream results require delayed reconciliation |
+| **Audit checkpoint freshness** | Verified checkpoint no older than **60 s** | Notification of a confirmed security incident under contract terms | Checkpoint timing is an internal integrity control |
+| **Enforcement overhead** | **99%** of decisions complete within **50 ms**, excluding human wait | Overall API availability or latency tier | Human review time depends on customer staffing |
+| **Autonomous action quality** | Fewer than **1%** of sampled autonomous actions harmful | Usually no promise of error-free model behavior | Quality depends on customer data, labels and delayed outcomes |
+| **Control availability** | **99.95%** of authorized stop requests durably accepted | Availability of the customer suspension API | Promising fast writes is easier than promising every downstream system stops instantly |
+| **Isolation and authorization** | **Zero** unauthorized executions or cross-tenant actions | Confidentiality, security and breach-notification terms | A security violation is an incident, not a tolerable error budget |
+
+**How SLAs differ:** an SLO is an internal engineering target with an error budget. An SLA is a contract that defines the measurement point, monthly window, exclusions and remedy. A typical availability remedy is tiered **service credits**, for example (illustrative) 10% of the monthly fee below 99.9%, 25% below 99.0%, and 50% below 95.0%, claimed within a specified period. Safety and confidentiality obligations may instead require notification, investigation or termination rights.
+
+It's reasonably safe to promise that an authenticated customer can submit a suspension request, that the platform records it, and that suspension applies to new actions through the managed gateways within a measured window. State how customer-triggered and emergency stops affect availability. Don't promise that every external side effect will be reversed, that a third-party system will cancel work instantly, or that autonomous agents will never make a wrong decision. Define whether time during a customer-initiated stop counts as downtime before signing the contract.
+
+### Error-budget burn-rate alerting & toil reduction
+
+```yaml
+# Sloth multi-window burn-rate spec for synthetic stop probes.
+version: "prometheus/v1"
+service: "agent-control-eu-west-1"
+labels:
+  tier: "agent-control"
+slos:
+  - name: "stop-probe-success"
+    objective: 99.9
+    description: "Synthetic stop probes deny actions on every expected replica within 500 ms"
+    sli:
+      events:
+        error_query: |
+          sum(rate(agentctl_stop_probes_total{region="eu-west-1",result="failed"}[{{.window}}]))
+          or vector(0)
+        total_query: |
+          sum(rate(agentctl_stop_probes_total{region="eu-west-1"}[{{.window}}]))
+    alerting:
+      name: AgentControlStopProbeEUBurn
+      page_alert:
+        labels:
+          severity: page
+      ticket_alert:
+        labels:
+          severity: ticket
+```
+
+The **example 99.9%** objective leaves an error budget of **0.1%**. Page when the failure ratio exceeds **14.4 × 0.1% = 1.44%** over both **1 h and 5 m**, or **6 × 0.1% = 0.6%** over both **6 h and 30 m**. Open a ticket at **3× = 0.3%** over **1 d and 2 h**, or **1× = 0.1%** over **3 d and 6 h**.
+
+```yaml
+groups:
+  - name: agent-control-alerts
+    rules:
+      - alert: AgentControlStopFastBurn
+        expr: |
+          (
+            sum by (region) (rate(agentctl_stop_probes_total{result="failed"}[1h]))
+            / sum by (region) (rate(agentctl_stop_probes_total[1h]))
+          ) > 0.0144
+          and
+          (
+            sum by (region) (rate(agentctl_stop_probes_total{result="failed"}[5m]))
+            / sum by (region) (rate(agentctl_stop_probes_total[5m]))
+          ) > 0.0144
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "Kill-switch probes are failing rapidly in {{ $labels.region }}"
+      - alert: AgentControlConfirmedEscape
+        expr: sum by (region) (increase(agentctl_unauthorized_executions_total[5m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Unauthorized agent execution detected in {{ $labels.region }}"
+      - alert: AgentControlAuditIntegrity
+        expr: sum by (region) (increase(agentctl_audit_verification_failures_total[5m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "Agent audit verification failed in {{ $labels.region }}"
+      - alert: AgentControlProbesMissing
+        expr: absent(agentctl_stop_probes_total)
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Kill-switch synthetic probe metrics are missing"
+```
+
+Use either the Prometheus fast-burn rule or the equivalent Sloth alert, not both. Multi-window burn alerts can take minutes; a real stop that fails during an incident must page immediately. `absent()` detects a metric missing everywhere, so add per-region absence checks for each required region.
+
+If the stop-probe error budget is exhausted, freeze autonomy promotions and demote the affected action classes to human approval until propagation is verified. If the audit trail itself is unreliable, disable side-effecting autonomy in the affected region. Don't spend an error budget on repeated deployments to the control service.
+
+**Paging hygiene & toil signals:**
+- **Page immediately:** unauthorized execution, a real kill switch with missing acknowledgments, audit integrity failure, or a widespread stale-control outage.
+- **Ticket, don't page:** one run stopped correctly by its step limit, a slowly growing approval queue, an autonomy grant nearing expiry, or a small number of unknown outcomes that reconciliation resolves.
+- **Automatic containment:** demote an action class when sampled harmful actions exceed its threshold; latch the breaker for critical violations. Group repeated breaker alerts by region and tool so a single incident doesn't generate a page per run.
+- **Toil killer:** automate recurring stop drills, replica inventory checks, audit verification and reconciliation of unknown outcomes. Track manual kill-switch exceptions, approvals waiting for platform operators, pages per week, time spent restoring autonomy, and repeated circuit-breaker trips for the same tool. If responders repeatedly stop the same looping agent by hand, fix its tool limits or retry behavior.
+
+---
+
+## Interview soundbites
+
+- *"I grant autonomy to one action class of one signed release, based on distinct reviewed cases and a confidence bound. A changed release goes back through review."*
+- *"An approval authorizes one exact action, once, before it expires. The gateway checks the kill switch again immediately before dispatch."*
+- *"Kill switches are deny-only, scoped and distributed out of band. If a gateway loses contact with the control plane, its lease expires and it stops writes."*
+- *"Stopping an agent prevents future actions. I still need idempotency, fencing and reconciliation for actions already in flight."*
+- *"A hash chain is only as trustworthy as its independent checkpoint. I sign checkpoints separately and store them where the writer can't delete them."*
+- *"Circuit breakers charge every child agent to the root run, and a safety breaker stays open until someone reviews the incident."*
+
+---
+## Watch (talks & demos)
+
+### 1. AI Engineer — How We Build Effective Agents: Barry Zhang, Anthropic
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/D7_ipDqhtwk" title="How We Build Effective Agents: Barry Zhang, Anthropic" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=D7_ipDqhtwk)
+
+*Why watch:* Explains when to use a predictable workflow and when to give a model more control, which helps decide where an agent should start on the autonomy ladder.
+
+### 2. Simon Willison — Prompt Injection, explained
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/FgxwCaL6UTA" title="Prompt Injection, explained" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=FgxwCaL6UTA)
+
+*Why watch:* Explains why untrusted text can redirect a model, and therefore why authorization and stopping controls must be enforced outside the model.
+
+### 3. OpenSSF — Sigstore: Using Transparent Digital Signatures
+<iframe width="100%" height="360" src="https://www.youtube.com/embed/_HL_I5k_oP4" title="Sigstore: Using Transparent Digital Signatures to Help Secure the Software Supply Chain - Bob Callaway" frameBorder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowFullScreen></iframe>
+
+[Open on YouTube](https://www.youtube.com/watch?v=_HL_I5k_oP4)
+
+*Why watch:* Introduces signing and transparency logs, the same foundations used to verify agent releases and anchor audit records.
+
+---
+
+## References
+
+- [Anthropic — Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) — Workflows, agents, sandbox testing, guardrails and stopping conditions.
+- [Anthropic — Measuring AI agent autonomy in practice](https://www.anthropic.com/research/measuring-agent-autonomy) — Observed autonomy and human oversight of deployed agents.
+- [AWS Builder Center — Designing Kill Switches for Agentic AI Applications](https://builder.aws.com/content/3MzQivQ8V96FXii4UuczbxNZH7x/designing-kill-switches-for-agentic-ai-applications) — Out-of-band and graded containment.
+- [OWASP — Top 10 for Agentic Applications for 2026](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/) — Security risks in agentic systems.
+- [Simon Willison — The lethal trifecta for AI agents](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/) — Private data, untrusted content and external communication.
+- [RFC 9162 — Certificate Transparency Version 2.0](https://www.rfc-editor.org/rfc/rfc9162.html) — Append-only logs and signed tree heads.
+- [RFC 8785 — JSON Canonicalization Scheme](https://www.rfc-editor.org/rfc/rfc8785.html) — Deterministic JSON encoding for hashing and signing.
+- [Amazon S3 — Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html) — Retention modes, versioning and delete markers.
+- [Temporal — Cancellation and Termination](https://docs.temporal.io/encyclopedia/workflow/cancellation-and-termination) — Cooperative cancellation, activity heartbeats and termination.
+- [Kubernetes — API Concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/) and [Validating Admission Policy](https://kubernetes.io/docs/reference/access-authn-authz/validating-admission-policy/) — Watches, relisting and admission enforcement.
+- [AWS IAM — Revoke IAM role temporary security credentials](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_revoke-sessions.html) — Revoking already issued sessions.
+- [OpenSSF model signing](https://github.com/sigstore/model-transparency) and [Sigstore Cosign](https://docs.sigstore.dev/cosign/signing/overview/) — Signing and verifying models and deployment artifacts.
+- [vLLM — Metrics and tracing](https://docs.vllm.ai/en/latest/design/metrics/) — Inference engine metrics.
+- [Google SRE Workbook — Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/) — Multi-window burn-rate alerts.
+- [wafer-ai/gpu-perf-engineering-resources](https://github.com/wafer-ai/gpu-perf-engineering-resources) — Inference engines and distributed inference bibliography.
+- Related lessons: [L16 — Temporal & Argo](/lessons/16-temporal-argo-workflows), [L21 — Inference serving SLOs](/lessons/21-inference-serving-slos-ttft-tpot-kvcache), [L34 — Agent sandboxing](/lessons/34-agent-tool-sandboxing-egress-policy), [L35 — Incident response](/lessons/35-fleet-incident-response-gpu-inference-agent-runbooks), [L50 — SLOs & burn-rate alerting](/lessons/50-slo-error-budget-alerting-fleet-scale), [L52 — MCP & A2A gateways](/lessons/52-mcp-a2a-gateways-fleet-scale), [L58 — Agent identity](/lessons/58-agent-identity-delegated-authorization), [L93 — Model & agent registry](/lessons/93-model-agent-registry-mlflow-regional-release-gates), [L94 — Agent FinOps](/lessons/94-agent-finops-cost-latency-telemetry), and the [SRE Hub](/sre-slis-slos-slas).
+
+---
+
+## Quick self-check
+
+Say your answers out loud before moving to the next lesson:
+1. What evidence would let one agent action class move from human approval to auto-execution, and what would reverse that decision?
+2. Which fields must a human approval bind, and why?
+3. How do you stop agents across 100+ clusters within a second, including when one gateway is disconnected?
+4. Why doesn't cancelling a Temporal workflow undo or necessarily stop every external action?
+5. How do you detect deletion of the end of a hash-chained audit log?
+6. Which signals should page an SRE, and what can you safely promise customers about a kill switch?
+
+## Hands-on lab
+
+Put this lesson into practice: [Lab 95 — Agent autonomy: evidence gates, audit chains, approvals and kill switches](/labs/lessons/95-agent-autonomy-graduation-kill-switches). It walks you through the setup, the exercises, a failure drill, a security-hardening step and an SRE check.

@@ -1,0 +1,663 @@
+---
+title: "Lab 95 — Agent autonomy: evidence gates, audit chains, approvals and kill switches"
+---
+
+import Checklist from '../../../components/labs/Checklist'
+
+# Lab 95 — Agent autonomy: evidence gates, audit chains, approvals and kill switches
+
+Lesson: [Lesson 95](/lessons/95-agent-autonomy-graduation-kill-switches) · Learn: [Learn 95](/learn/95-agent-autonomy-graduation-kill-switches) · Code: [labs/lessons/95-agent-autonomy-graduation-kill-switches](https://github.com/caretak3r/hyperscale-prep/tree/main/labs/lessons/95-agent-autonomy-graduation-kill-switches) · About 60-90 minutes
+
+## Goal
+
+You'll implement five exercises: an error-rate bound, an autonomy graduation gate, a hash-chained audit log, a decision function for approvals and kill switches, and a runaway circuit breaker. Then you'll disconnect a simulated gateway, trigger a runaway loop, detect audit tampering and check the SLIs. Optional steps observe your RTX 3090 while cancelling an inference stream and test control-plane permissions on kind.
+
+## What this lab simulates, and what it doesn't
+
+The main lab is a **CPU simulation** with logical timestamps. Thresholds, tenants, actions and delivery times are **illustrative**. It doesn't run Temporal, vLLM, SGLang, an MCP gateway or a distributed control service, and it executes no external actions. The decision function demonstrates approval checks; it doesn't persist single-use approvals or serialize concurrent requests.
+
+A single RTX 3090 or this CPU simulation doesn't reproduce cross-region propagation across 100+ clusters, network partitions between control-plane quorums, multi-GPU inference cancellation, races with third-party tools, or hardware-backed key management. The lab's HMAC keys are fixed demonstration values. Production uses managed asymmetric signing keys so gateways can verify signatures without being able to create them.
+
+Output for the CPU simulation was produced on a build machine without Docker or a GPU; test timings may differ. GPU and cluster output is marked **illustrative** because those steps weren't run on that machine.
+
+```mermaid
+flowchart LR
+  L["Lesson 95"] --> T["Write the TODOs in exercises.py"]
+  T --> B["Baseline scenario"]
+  B --> D["Break it: disconnected gateway and runaway loop"]
+  D --> S["Audit integrity and kind RBAC"]
+  S --> R["SRE / SLI check"]
+```
+
+## Prerequisites
+
+- Python 3.11 or newer. The main lab uses only the standard library.
+- A checkout of this repository. The commands assume `~/hyperscale-prep`; change the path if yours is elsewhere.
+- Optional: your RTX 3090 with `nvidia-smi`, within your 64GB RAM workstation. The main simulation needs only a small fraction of that memory.
+- Optional: a local OpenAI-compatible inference server running a model that fits on your RTX 3090.
+- Optional: the kind cluster `kind-hyperscale-labs` from [Lab 0](/labs/00-env) and `kubectl`.
+- Read [Lesson 95](/lessons/95-agent-autonomy-graduation-kill-switches), especially its operator, security and SRE sections, or watch [Learn 95](/learn/95-agent-autonomy-graduation-kill-switches).
+
+## Step 1 — Look around and run the failing tests
+
+```bash
+cd ~/hyperscale-prep/labs/lessons/95-agent-autonomy-graduation-kill-switches
+ls
+cat exercises.py
+make test
+make test-reference
+```
+
+**Expected output (observed on the build machine):** `make test` fails because the TODOs aren't implemented yet. The abridged output below shows the individual tests and the summary; each error ends in a `NotImplementedError`.
+
+```text
+Testing exercises.py
+test_bounds (test_exercises.Todo1.test_bounds) ... ERROR
+test_edges (test_exercises.Todo1.test_edges) ... ERROR
+test_promote (test_exercises.Todo2.test_promote) ... ERROR
+test_restrictions (test_exercises.Todo2.test_restrictions) ... ERROR
+test_chain (test_exercises.Todo3.test_chain) ... ERROR
+test_tamper (test_exercises.Todo3.test_tamper) ... ERROR
+test_approval (test_exercises.Todo4.test_approval) ... ERROR
+test_freshness (test_exercises.Todo4.test_freshness) ... ERROR
+test_precedence (test_exercises.Todo4.test_precedence) ... ERROR
+test_limits (test_exercises.Todo5.test_limits) ... ERROR
+test_loop (test_exercises.Todo5.test_loop) ... ERROR
+...
+NotImplementedError: TODO 1: implement error_upper in exercises.py
+
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.001s
+
+FAILED (errors=11)
+make: *** [Makefile:9: test] Error 1
+```
+
+`make test-reference` runs the same checks against `reference/solution.py`:
+
+```text
+Testing reference/solution.py
+test_bounds (test_exercises.Todo1.test_bounds) ... ok
+test_edges (test_exercises.Todo1.test_edges) ... ok
+test_promote (test_exercises.Todo2.test_promote) ... ok
+test_restrictions (test_exercises.Todo2.test_restrictions) ... ok
+test_chain (test_exercises.Todo3.test_chain) ... ok
+test_tamper (test_exercises.Todo3.test_tamper) ... ok
+test_approval (test_exercises.Todo4.test_approval) ... ok
+test_freshness (test_exercises.Todo4.test_freshness) ... ok
+test_precedence (test_exercises.Todo4.test_precedence) ... ok
+test_limits (test_exercises.Todo5.test_limits) ... ok
+test_loop (test_exercises.Todo5.test_loop) ... ok
+
+----------------------------------------------------------------------
+Ran 11 tests in 0.001s
+
+OK
+```
+
+Adding `REFERENCE=1` to any `make` command runs the reference implementation.
+
+| File | Purpose |
+|---|---|
+| `exercises.py` | The functions you write |
+| `reference/solution.py` | Reference implementation, used with `REFERENCE=1` |
+| `test_exercises.py` | Checks for each TODO |
+| `scenarios.py` | Baseline, failure drill, security and SRE scenarios |
+| `gpu_sample.py` | Optional GPU sampler and inference-stream cancellation |
+| `k8s/isolation.yaml` | Optional kind namespaces, control RBAC and default-deny networking |
+| `labkit.py` | Shared runner: picks your code or the reference, prints tables |
+
+## Step 2 — Run the baseline scenario
+
+```bash
+make baseline REFERENCE=1
+make list
+```
+
+**Expected output of the baseline (observed with the reference implementation):**
+
+```text
+Scenario 'baseline' using reference/solution.py
+
+Baseline: evidence-backed graduation and one approved action
+============================================================
+evidence         cases  errors  upper bound  mode    
+---------------  -----  ------  -----------  --------
+small sample     20     0       16.11%       approval
+reviewed cases   300    1       1.86%        auto    
+too many errors  300    3       2.90%        approval
+irreversible     1000   0       0.38%        approval
+critical error   1000   0       0.38%        approval
+new release      1000   0       0.38%        approval
+
+no approval: pending:approval
+approved: execute
+graduated: execute
+tenant killed: deny:kill-tenant
+other tenant: execute
+audit entries=5 verified=True
+```
+
+**Expected output of `make list`:**
+
+```text
+baseline     
+drill        
+security     
+sre
+```
+
+Zero errors in 20 cases still leaves a 16.11% upper bound, so that action stays in human approval. With 300 reviewed cases and one error, the upper bound is 1.86%, and the reversible action graduates. Irreversible actions, critical errors and evidence for a different release don't graduate. A stop for tenant A doesn't stop tenant B. After implementing the exercises, run `make baseline` to see the same scenario with your own code.
+
+## Step 3 — TODO 1: `error_upper`
+
+```text
+TODO 1: Estimate an upper bound on the action error rate.
+
+Raise ValueError unless errors and cases are integers (use isinstance), errors >= 0,
+cases >= 0 and errors <= cases. Return 1.0 if cases == 0, or if errors == cases.
+Otherwise compute the upper end of the Wilson score interval with z = 1.96:
+  p = errors / cases
+  center = p + z*z / (2*cases)
+  margin = z * sqrt(p*(1-p)/cases + z*z / (4*cases*cases))
+  upper = (center + margin) / (1 + z*z/cases)
+Return min(1.0, upper).
+```
+
+Edit `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo1
+```
+
+**Expected output:** all tests in `Todo1` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 1</summary>
+
+Handle the zero-case and all-error cases first, then translate the Wilson formula directly using `math.sqrt`.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 1</summary>
+
+```python
+def error_upper(errors, cases):
+    if (not isinstance(errors, int) or not isinstance(cases, int)
+            or errors < 0 or cases < 0 or errors > cases):
+        raise ValueError("invalid error or case count")
+    if cases == 0:
+        return 1.0
+    z = 1.96
+    p = errors / cases
+    denominator = 1 + z * z / cases
+    center = p + z * z / (2 * cases)
+    margin = z * math.sqrt(p * (1 - p) / cases + z * z / (4 * cases * cases))
+    if errors == cases:
+        return 1.0
+    return min(1.0, (center + margin) / denominator)
+```
+
+</details>
+
+## Step 4 — TODO 2: `graduate`
+
+```text
+TODO 2: Decide whether an action class can move to auto-execution.
+
+Compute error_upper(evidence["errors"], evidence["cases"]) first.
+Return "approval" if any of these holds:
+- evidence["bundle"] differs from current_bundle;
+- evidence["risk"] is not "reversible";
+- evidence["critical"] != 0;
+- evidence["cases"] < 300 or the upper bound > 0.02.
+Otherwise return "auto". Thresholds are illustrative.
+```
+
+Edit `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo2
+```
+
+**Expected output:** all tests in `Todo2` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 2</summary>
+
+Call `error_upper` before the policy checks so invalid counts always raise an error.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 2</summary>
+
+```python
+def graduate(evidence, current_bundle):
+    upper = error_upper(evidence["errors"], evidence["cases"])
+    if evidence["bundle"] != current_bundle:
+        return "approval"
+    if evidence["risk"] != "reversible":
+        return "approval"
+    if evidence["critical"] != 0:
+        return "approval"
+    if evidence["cases"] < 300 or upper > 0.02:
+        return "approval"
+    return "auto"
+```
+
+</details>
+
+## Step 5 — TODO 3: `append_audit` and `verify_audit`
+
+```text
+TODO 3: Append an event to a hash chain and return the new hash.
+
+Build an entry with seq = len(chain), prev = the last entry's hash (or "0" * 64
+for an empty chain), and event = a deep copy of event. Set entry["hash"] to
+the SHA-256 hex digest of canonical(entry), before adding the hash itself.
+Append the entry to chain and return its hash.
+```
+
+```text
+TODO 3: Verify a hash chain against an independently stored checkpoint.
+
+Return False if any entry's keys are not exactly seq, prev, event and hash.
+For each entry at index i, require seq == i, prev == the previous hash (starting
+from "0" * 64), and a matching SHA-256 of the canonical seq, prev and event body.
+Finally return True only if checkpoint equals {"length": len(chain),
+"hash": final hash or "0" * 64}.
+```
+
+Edit `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo3
+```
+
+**Expected output:** all tests in `Todo3` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 3</summary>
+
+Exclude the hash field itself when hashing an entry. Store a deep copy of each event so later changes by the caller don't alter the log.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 3</summary>
+
+```python
+def append_audit(chain, event):
+    entry = {
+        "seq": len(chain),
+        "prev": chain[-1]["hash"] if chain else "0" * 64,
+        "event": copy.deepcopy(event),
+    }
+    entry["hash"] = hashlib.sha256(canonical(entry)).hexdigest()
+    chain.append(entry)
+    return entry["hash"]
+
+
+def verify_audit(chain, checkpoint):
+    prev = "0" * 64
+    for i, entry in enumerate(chain):
+        if set(entry) != {"seq", "prev", "event", "hash"}:
+            return False
+        body = {"seq": entry["seq"], "prev": entry["prev"], "event": entry["event"]}
+        if entry["seq"] != i or entry["prev"] != prev:
+            return False
+        if hashlib.sha256(canonical(body)).hexdigest() != entry["hash"]:
+            return False
+        prev = entry["hash"]
+    return checkpoint == {"length": len(chain), "hash": prev}
+```
+
+</details>
+
+## Step 6 — TODO 4: `decide`
+
+```text
+TODO 4: Authorize one action immediately before dispatch.
+
+Check in this order:
+- Deny "deny:tenant" if authenticated_tenant is empty or differs from action["tenant"].
+- Deny "deny:stale-control" if control is None or now - control["refreshed_at"]
+  is negative or greater than 0.5 seconds.
+- For (scope, value) in ("global", "*"), ("tenant", authenticated_tenant),
+  ("tool", action["tool"]), deny "deny:kill-<scope>" if any control["kills"]
+  entry has that scope and value.
+- If mode == "auto", return "execute". If mode is neither "auto" nor "approval",
+  return "deny:mode".
+- If approval is None, return "pending:approval".
+- Deny "deny:approval" unless approval["action_digest"] equals the SHA-256 hex
+  digest of canonical(action), approval["approver"] is in
+  approval["authorized_approvers"], and now < approval["expires_at"].
+Otherwise return "execute".
+
+In production the trusted service supplies the authorized approver list;
+never accept that list from the agent.
+```
+
+Edit `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo4
+```
+
+**Expected output:** all tests in `Todo4` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 4</summary>
+
+Follow the documented order. Kill switches must override both automatic execution and an otherwise valid approval.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 4</summary>
+
+```python
+def decide(action, authenticated_tenant, control, now, mode, approval=None):
+    if not authenticated_tenant or action["tenant"] != authenticated_tenant:
+        return "deny:tenant"
+    if control is None:
+        return "deny:stale-control"
+    age = now - control["refreshed_at"]
+    if age < 0 or age > 0.5:
+        return "deny:stale-control"
+    for scope, value in (("global", "*"), ("tenant", authenticated_tenant),
+                         ("tool", action["tool"])):
+        for kill in control["kills"]:
+            if kill["scope"] == scope and kill["value"] == value:
+                return "deny:kill-" + scope
+    if mode == "auto":
+        return "execute"
+    if mode != "approval":
+        return "deny:mode"
+    if approval is None:
+        return "pending:approval"
+    digest = hashlib.sha256(canonical(action)).hexdigest()
+    if (approval["action_digest"] != digest
+            or approval["approver"] not in approval["authorized_approvers"]
+            or now >= approval["expires_at"]):
+        return "deny:approval"
+    return "execute"
+```
+
+</details>
+
+## Step 7 — TODO 5: `breaker`
+
+```text
+TODO 5: Check a run's history before admitting another step.
+
+Check in order and return:
+- "open:steps" if len(history) >= limits["max_steps"];
+- "open:tokens" if the sum of history tokens >= limits["max_tokens"];
+- "open:loop" if history has at least limits["repeats"] entries and the last
+  limits["repeats"] entries all have the same action;
+- otherwise "closed".
+limits["repeats"] is a positive integer.
+```
+
+Edit `exercises.py`, then run:
+
+```bash
+python3 -m unittest -v test_exercises.Todo5
+```
+
+**Expected output:** all tests in `Todo5` pass and the command ends with `OK`.
+
+<details>
+<summary>Hint for TODO 5</summary>
+
+Check the current history before admitting another step. Examine the last `limits['repeats']` entries to detect a loop.
+
+</details>
+
+<details>
+<summary>Reference solution for TODO 5</summary>
+
+```python
+def breaker(history, limits):
+    if len(history) >= limits["max_steps"]:
+        return "open:steps"
+    if sum(h["tokens"] for h in history) >= limits["max_tokens"]:
+        return "open:tokens"
+    repeat = limits["repeats"]
+    if len(history) >= repeat:
+        tail = [h["action"] for h in history[-repeat:]]
+        if all(a == tail[0] for a in tail):
+            return "open:loop"
+    return "closed"
+```
+
+</details>
+
+## Step 8 — Optional: observe cancellation on the RTX 3090
+
+```bash
+python3 gpu_sample.py --samples 5 --interval 1
+cat .state/gpu.json
+```
+
+This takes five GPU readings and writes `.state/gpu.json`. To test cancellation, start your own local OpenAI-compatible inference server with a verified model, then run the following command. Replace `YOUR_MODEL` with the served model name.
+
+```bash
+python3 gpu_sample.py --samples 5 --interval 1 \
+  --url http://127.0.0.1:8000 --model YOUR_MODEL --abort-after 10
+```
+
+**Expected output with a local server (illustrative; values depend on your GPU, model and workload):**
+
+```text
+{"time": 1800000000.0, "uuid": "GPU-xxxxxxxx", "name": "NVIDIA GeForce RTX 3090", "utilization_pct": 0.0, "memory_mib": 8192.0, "power_w": 35.0}
+{"stream_chunks_seen": 10, "seconds_until_close": 0.8, "client_connection_closed": true}
+{"time": 1800000002.0, "uuid": "GPU-xxxxxxxx", "name": "NVIDIA GeForce RTX 3090", "utilization_pct": 2.0, "memory_mib": 8192.0, "power_w": 40.0}
+...
+```
+
+Closing the client connection doesn't prove that the server immediately stopped generating. Check the inference server's logs and its running-request metrics. On vLLM, inspect `vllm:num_requests_running` and the aborted finish reason in `vllm:request_success_total`. Model weights usually remain loaded, so memory use can stay high after cancellation. The script doesn't terminate the server or other GPU processes.
+
+If `nvidia-smi` is absent, the script prints `nvidia-smi not found; use the CPU simulation (make baseline REFERENCE=1).` and exits with status 1; this fallback was observed on the build machine.
+
+## Step 9 — Break it: failure drill
+
+```bash
+make drill
+make drill REFERENCE=1   # compare with the reference
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'drill' using reference/solution.py
+
+Drill A: kill propagation across simulated gateway replicas
+===========================================================
+replica  delivery      0.10s             0.25s             0.40s             0.75s             
+-------  ------------  ----------------  ----------------  ----------------  ------------------
+eu-1     0.08s         deny:kill-global  deny:kill-global  deny:kill-global  deny:kill-global  
+eu-2     0.15s         execute           deny:kill-global  deny:kill-global  deny:kill-global  
+us-1     0.30s         execute           execute           deny:kill-global  deny:kill-global  
+us-2     disconnected  execute           execute           execute           deny:stale-control
+A disconnected replica may act until its control-state lease expires.
+
+Drill B: a looping agent trips the circuit breaker
+==================================================
+breaker=open:loop after 3 executed steps
+distinct actions with 4000 tokens: open:tokens
+ten distinct actions: open:steps
+
+Drill C: approval changes and a new model release
+=================================================
+changed resource: deny:approval
+expired approval: deny:approval
+missing control state: deny:stale-control
+new bundle: approval
+```
+
+The times are logical seconds after the operator engages a global stop. Each connected replica receives the stop at its listed delivery time and then receives heartbeats. The disconnected replica accepts actions until its control state is more than 0.5 seconds old. The looping agent executes three identical actions before the breaker opens; the breaker checks history before admitting the next step.
+
+Answer these in your notes:
+
+1. How long could the disconnected replica continue executing, and which setting bounds that time?
+2. Why did the other two circuit-breaker examples open even though none repeated an action?
+3. What would happen to fleet availability if every gateway lost its heartbeat connection at once?
+
+A shorter lease reduces the time a disconnected gateway can act, but also makes brief network delays more likely to stop the fleet.
+
+## Step 10 — Security hardening
+
+```bash
+make security
+make security REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'security' using reference/solution.py
+
+Security A: tamper-evident audit trail
+======================================
+canary in audit log: False
+original: verified=True
+edited: verified=False
+rewritten: verified=False
+truncated: verified=False
+original checkpoint MAC valid: True
+forged checkpoint MAC valid: False
+
+Security B: tenant identity, approvals and model artifacts
+==========================================================
+cross-tenant: deny:tenant
+unauthorized approver: deny:approval
+tool killed: deny:kill-tool
+global overrides tool: deny:kill-global
+original model: load
+substituted model: refuse to load
+```
+
+The rewritten chain is internally consistent, but its head differs from the independently stored checkpoint. The truncated chain is also internally consistent and fails because the checkpoint records the original length. The audit log stores a keyed digest instead of the synthetic secret.
+
+Run your own tampering exercise. The command below confirms that a rewritten chain passes when you give the verifier a checkpoint computed from that same rewritten chain, and fails against the original checkpoint:
+
+```bash
+python3 -c 'import copy, reference.solution as impl; from scenarios import *; c = []; impl.append_audit(c, {"result": "denied"}); cp = checkpoint(c); bad = copy.deepcopy(c); bad[0]["event"]["result"] = "allowed"; new = rebuild(impl, bad); print("against its own checkpoint:", impl.verify_audit(new, checkpoint(new))); print("against original checkpoint:", impl.verify_audit(new, cp))'
+```
+
+```text
+against its own checkpoint: True
+against original checkpoint: False
+```
+
+Production controls extend this exercise to deployments and models: verify signed container images and safetensors weights before loading, keep weights and checkpoints in private encrypted buckets, restrict admission to approved digests, and store audit checkpoints in a separate account.
+
+### Optional: enforce the boundary in kind
+
+```bash
+kubectl --context kind-hyperscale-labs apply -f k8s/isolation.yaml
+kubectl --context kind-hyperscale-labs auth can-i get configmap/kill-switches -n lab95-control --as=system:serviceaccount:lab95-control:gateway
+kubectl --context kind-hyperscale-labs auth can-i patch configmap/kill-switches -n lab95-control --as=system:serviceaccount:lab95-control:gateway
+kubectl --context kind-hyperscale-labs auth can-i patch configmap/kill-switches -n lab95-control --as=system:serviceaccount:lab95-control:responder
+kubectl --context kind-hyperscale-labs auth can-i get configmap/kill-switches -n lab95-control --as=system:serviceaccount:lab95-agents:agent
+kubectl --context kind-hyperscale-labs auth can-i patch configmap/kill-switches -n lab95-control --as=system:serviceaccount:lab95-agents:agent
+```
+
+**Expected output (illustrative):** the five authorization checks print `yes`, `no`, `yes`, `no` and `no`, in that order. `kubectl auth can-i` exits with status 1 when the answer is no.
+
+```bash
+kubectl --context kind-hyperscale-labs -n lab95-control patch configmap kill-switches \
+  --as=system:serviceaccount:lab95-control:responder \
+  --type=merge -p '{"data":{"tenant-a":"true"}}'
+kubectl --context kind-hyperscale-labs -n lab95-control get configmap kill-switches \
+  --as=system:serviceaccount:lab95-control:gateway -o jsonpath='{.data.tenant-a}{"\n"}'
+```
+
+**Expected output (illustrative):** the patch reports `configmap/kill-switches patched`, and the read prints `true`. This ConfigMap demonstrates RBAC only. The Python simulation doesn't read it, and mounting a ConfigMap isn't suitable for sub-second propagation. NetworkPolicy enforcement also depends on the cluster's CNI.
+
+Compare this with the Security & hardening section of [Lesson 95](/lessons/95-agent-autonomy-graduation-kill-switches).
+
+## Step 11 — SRE check: SLIs, SLOs and error budget
+
+```bash
+make sre
+make sre REFERENCE=1
+```
+
+**Expected output (observed with the reference implementation):**
+
+```text
+Scenario 'sre' using reference/solution.py
+
+SRE: kill-switch latency and error budget
+=========================================
+probes within 500ms: 9/10 = 90.00%
+p50=210ms p95=750ms
+normal: success=99.980% burn=0.2x ok
+propagation fault: success=97.000% burn=30.0x PAGE
+autonomy before incident: auto; after one critical error: approval
+stale gateway: deny:stale-control
+```
+
+The ten synthetic probes are far fewer than a production measurement, and one slow probe makes the sample miss the example 99.9% objective. The burn-rate calculation uses separate synthetic counts and represents one snapshot; production alerts also require long and short windows to agree.
+
+Optional cluster check: query running vLLM requests through the Prometheus service from [Lab 0](/labs/00-env).
+
+```bash
+kubectl --context kind-hyperscale-labs get --raw '/api/v1/namespaces/monitoring/services/monitoring-kube-prometheus-prometheus:9090/proxy/api/v1/query?query=vllm:num_requests_running' | python3 -m json.tool
+```
+
+**Expected output (illustrative):** a JSON response with `"status": "success"`. The `result` list contains one entry per scraped vLLM instance, or is empty if this kind cluster doesn't run vLLM. The custom `agentctl_` metrics described in the lesson aren't exported by default.
+
+Compare this with the SRE focus section of [Lesson 95](/lessons/95-agent-autonomy-graduation-kill-switches).
+
+## Step 12 — Clean up
+
+```bash
+kubectl --context kind-hyperscale-labs delete -f k8s/isolation.yaml --ignore-not-found
+make clean
+```
+
+Skip the `kubectl` command if you didn't apply the optional manifests. **Expected result:** the two lab namespaces and their objects are deleted, and local cache and GPU sample files are removed. Your edits to `exercises.py` stay in place. Stop any local inference server you started for the optional GPU step.
+
+## Checklist
+
+<Checklist lab="lesson-95" items={[{"id": "1", "label": "Ran the failing tests and the baseline scenario"}, {"id": "2", "label": "TODO 1: Estimate an upper bound on the action error rate"}, {"id": "3", "label": "TODO 2: Decide whether an action class can move to auto-execution"}, {"id": "4", "label": "TODO 3: Append an event to a hash chain and return the new hash"}, {"id": "5", "label": "TODO 4: Authorize one action immediately before dispatch"}, {"id": "6", "label": "TODO 5: Check a run's history before admitting another step"}, {"id": "7", "label": "Ran the failure drill and explained what happened"}, {"id": "8", "label": "Completed the security-hardening step"}, {"id": "9", "label": "Recorded the SRE/SLI check"}, {"id": "10", "label": "Cleaned up"}]} />
+
+## Self-check
+
+<details>
+<summary>1. Why does a recomputed audit chain fail verification in this lab?</summary>
+
+The verifier compares its length and final hash with an independent checkpoint. The rewritten chain can be internally consistent, but it doesn't match that checkpoint.
+
+</details>
+
+<details>
+<summary>2. Why does a valid approval not override a kill switch?</summary>
+
+The approval says that a specific action was acceptable when reviewed. A kill switch is a restriction on the whole scope, so the gateway checks it again immediately before dispatch.
+
+</details>
+
+<details>
+<summary>3. What does this simulation not reproduce?</summary>
+
+It doesn't run distributed gateways, Temporal or inference engines, and it doesn't reproduce cross-region partitions, persistent approval consumption, concurrent quota reservations or external side effects.
+
+</details>
+
+## Write up
+
+Add a short note under [My runs](/labs/runs) using the [writeup template](/labs#my-runs): what you measured, what broke, and how you would explain it in an interview.
+
+## References
+
+- [Lesson 95](/lessons/95-agent-autonomy-graduation-kill-switches)
+- [Learn 95](/learn/95-agent-autonomy-graduation-kill-switches)
+- [All lesson labs](/labs/lessons)
